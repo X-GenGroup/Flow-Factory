@@ -177,9 +177,9 @@ through the shared framework contracts instead of adding ad-hoc trainer-local or
     `validate_context_parallel_module`, `compose_context_parallel_sequence_boundaries`, and
     `supports_sharded_target_materialization`) instead of inventing model-private parallelism paths.
 - **Explicit, fail-fast, documented exceptions only**: When a genuine algorithmic or architectural
-  constraint prevents supporting a combination along any of the four axes (for example,
-  `DiffusionOPD` requiring `finetune_type="lora"` because teacher checkpoints are LoRA adapters
-  loaded into the student's LoRA slot), the incompatibility MUST:
+  constraint prevents supporting a combination along any of the four axes (for example, an
+  offline-incompatible model adapter without a lossless output-state codec), the incompatibility
+  MUST:
   1. fail fast during pre-load validation (`TrainingArguments.validate_configuration` or
      `BaseTrainer.validate_adapter_class_execution_contract`) with an actionable reason explaining
      *why* it is unsupported;

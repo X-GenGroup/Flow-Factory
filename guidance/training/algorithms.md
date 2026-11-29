@@ -1011,20 +1011,40 @@ Which denoising steps are distilled is set by `train.timestep_range` (default `0
 
 ### Teacher loading
 
-Teachers are **LoRA-only** (full-parameter teachers are deferred). Each teacher checkpoint is loaded into a named-parameter snapshot and **must share the student's LoRA architecture** (same `target_components` / target modules, compatible rank/alpha), because it is loaded into the student's active adapter slot. Local paths and Hugging Face Hub repo ids are both accepted.
+DiffusionOPD supports all four **`student × teacher`** combinations (`lora+lora`, `full+full`,
+`lora+full`, and `full+lora`), and a single run may mix LoRA and full-weight teachers across
+datasets. Each teacher specifies `path`, optional `checkpoint_type` (`"auto"`, `"lora"`, or
+`"full"`), and optional `base_model_path` (used only when merging a LoRA teacher into a
+full-weight student; defaults to `model.model_name_or_path`). Local paths and Hugging Face Hub
+repo ids are both accepted.
 
-Teacher loading copies values into the existing prepared LoRA parameters, preserving wrapped module
-identities and distributed placements. Flow-Factory/PEFT component exports and component-prefixed
-Diffusers tensor exports are supported. The complete parameter names, shapes and finite values are
-validated before any component is changed; PEFT configuration must match the student's rank, scaling
-and LoRA operator settings. Raw tensor exports retain the student's scaling. Missing or extra weights,
-ambiguous canonical names and destination-dtype overflow fail before writes. The student values are
-restored after each named teacher snapshot is captured.
+- **`lora` student + `lora` teacher**: strict LoRA value import copies teacher LoRA weights into
+  the student's prepared adapter slot (preserving wrapped module identities and distributed
+  DTensor placements), captures the `trainable`-scope named snapshot, and restores the student.
+  Flow-Factory/PEFT exports and component-prefixed Diffusers LoRA exports are supported.
+- **`full` student + `full` teacher** and **`lora` student + `full` teacher**: sharded slice
+  loading reads only each rank's local DTensor slice directly from disk (`safetensors`, sharded
+  `*.safetensors.index.json`, Diffusers `model_index.json` component directories, or `.bin`
+  fallback) without mutating live student parameters. Under `lora` student + `full` teacher,
+  PASS 1 automatically disables the student's LoRA adapters and swaps only base weights
+  (`parameter_scope="base"`). Under `full` student + `full` teacher, all component parameters
+  (`parameter_scope="all"`) are swapped so frozen layers in partial full-FT match the teacher.
+- **`full` student + `lora` teacher**: reads each rank's local slice of `base_model_path` and
+  merges the teacher's LoRA delta in local slice space (`W_local + scale * (B_slice @ A_slice)`)
+  into an `all`-scope snapshot without materializing a full merged model.
+
+Complete parameter names, global shapes, floating-point dtypes, finite values, and destination
+dtype bounds are validated before constructing snapshots or mutating any weights.
 
 DiffusionOPD explicitly admits the bounded [context-parallel training contract](../../docs/reference/parallelism/context-parallel.md#diffusionopd-teacher-lifecycle).
-Teacher snapshots keep their existing runtime-state owner and are restored from exact checkpoints;
-an exact resume does not reload the original teacher files. Teacher targets remain acquisition-local
-caches and are regenerated at the next rollout. CP does not add a training reward or overlap stage.
+For `lora+lora` teachers, snapshots are serialized into exact-state checkpoints and restored
+without needing the external teacher files on resume. For external `full` or merged `full+lora`
+teachers, exact-state checkpoints record a lightweight SHA-256 file and parameter-schema
+fingerprint (`ExternalSnapshotIdentityChild` + `external_teacher_fingerprints` in runtime
+identity) instead of duplicating multi-gigabyte teacher weights into every checkpoint; resume
+reloads the external slices and fails fast before mutating student or optimizer state if any
+external teacher file is missing or modified. Teacher targets remain acquisition-local caches
+and are regenerated at the next rollout. CP does not add a training reward or overlap stage.
 
 To use this algorithm, set:
 
@@ -1036,6 +1056,8 @@ train:
     - name: "geneval-teacher"                            # unique id (named snapshot + log keys)
       path: "quanhaol/DiffusionOPD/GenEvalTeacher/lora"  # local path or HF spec owner/repo[/subfolder][@rev]
       applicable_datasets: [geneval]                     # distill on geneval rollouts
+      # checkpoint_type: "auto"                          # (optional) auto | lora | full
+      # base_model_path: null                            # (optional) base checkpoint when merging a LoRA teacher into a full student
       # guidance_scale: 4.5                              # (optional) per-teacher CFG override (null = student CFG)
     - name: "ocr-teacher"
       path: "quanhaol/DiffusionOPD/OCRTeacher/lora"

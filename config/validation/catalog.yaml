@@ -7875,6 +7875,7 @@ cases:
   - src/flow_factory/trainers/distillation/opd/common.py
   - src/flow_factory/hparams/training_args/opd.py
   - src/flow_factory/models/lora_parameter_loading.py
+  - src/flow_factory/models/full_parameter_loading.py
   command:
   - python3
   - -m
@@ -7886,6 +7887,7 @@ cases:
   - tests/trainers/test_runtime_snapshot_lifecycle.py
   - tests/distributed/test_opd_objective_reference.py
   - tests/models/test_lora_parameter_loading.py
+  - tests/models/test_full_parameter_loading.py
   fixture: Real OPD two-pass objective and named snapshot owners, independent analytic CP derivatives,
     immutable caches/replay, strict prepared teacher imports and native observer corruption controls.
   fixture_kind: synthetic
@@ -7916,7 +7918,8 @@ cases:
   - tests/distributed/opd_objective_reference.py
   - tests/distributed/test_opd_objective_reference.py
   - tests/models/test_lora_parameter_loading.py
-  cost_seconds: 15
+  - tests/models/test_full_parameter_loading.py
+  cost_seconds: 20
   resources:
     gpus: 0
     packages: [pytest, torch, accelerate, diffusers, transformers, peft]
@@ -8005,6 +8008,116 @@ cases:
     environment: {OMP_NUM_THREADS: '1'}
     model_paths: []
   execution_scope: runtime
+- id: prepared-full-strided-placement
+  covers: [loading.prepared_full_placements]
+  facets: [model_adapter, distributed, runtime_state, checkpoint]
+  owners: [src/flow_factory/models/full_parameter_loading.py]
+  command:
+  - python3
+  - -m
+  - pytest
+  - -q
+  - tests/distributed/test_full_parameter_placement.py
+  fixture: Four CPU/Gloo ranks import sharded full-weight and locally-merged LoRA teachers into a
+    2x2 DTensor mesh with strided-shard and shard placements for full and LoRA students.
+  fixture_kind: synthetic
+  qa: Q0
+  backend: gloo
+  topology: {nodes: 1, ranks_per_node: 4, dp_replicate: 1, dp_shard: 2, tp: 2, cp: 1, ep: 1}
+  oracle:
+    kind: assertions
+    reward: none
+    description: Local-slice full and merged-LoRA teacher snapshots preserve parameter identities,
+      global teacher values, local student restoration, mesh and placements without mutating live weights.
+  artifacts:
+  - tests/distributed/conftest.py
+  - tests/distributed/test_full_parameter_placement.py
+  - tests/models/test_full_parameter_loading.py
+  cost_seconds: 20
+  resources:
+    gpus: 0
+    packages: [pytest, torch, accelerate, diffusers, transformers, peft, numpy, safetensors]
+    environment: {OMP_NUM_THREADS: '1'}
+    model_paths: []
+  execution_scope: runtime
+- id: opd-full-teacher-backends
+  covers: [algorithm.opd.full_teacher_backends]
+  facets: [model_runtime, objective, trajectory, distributed, runtime_state, parity]
+  owners:
+  - src/flow_factory/trainers/distillation/opd/trainer.py
+  - src/flow_factory/trainers/distillation/opd/common.py
+  - src/flow_factory/models/full_parameter_loading.py
+  command:
+  - python3
+  - -m
+  - pytest
+  - -q
+  - -s
+  - tests/distributed/test_opd_full_teacher.py::test_cuda_opd_full_teacher_backends_and_matrix
+  fixture: Native tiny Wan T2V exercising full+full, lora+full, full+lora, and mixed multi-teacher
+    OPD across 2-GPU DDP and DeepSpeed ZeRO-2 against standalone teacher forward oracles.
+  fixture_kind: model_structure
+  qa: Q2
+  backend: ddp
+  topology: {nodes: 1, ranks_per_node: 2, dp_replicate: 2, dp_shard: 1, tp: 1, cp: 1, ep: 1}
+  oracle:
+    kind: numerical
+    reward: none
+    description: Standalone teacher forward oracle matches PASS 1 cached targets across all 2x2
+      student/teacher modes and DDP/ZeRO-2, followed by two finite student updates preserving frozen base weights.
+  artifacts:
+  - tests/distributed/conftest.py
+  - tests/distributed/test_opd_full_teacher.py
+  - tests/distributed/test_model_preparation.py
+  - tests/distributed/wan_sft_fixture.py
+  cost_seconds: 300
+  resources:
+    gpus: 2
+    packages: [pytest, torch, accelerate, deepspeed, diffusers, transformers, peft, av, numpy, safetensors, tokenizers]
+    environment: {OMP_NUM_THREADS: '1', MKL_NUM_THREADS: '1'}
+    model_paths: []
+  execution_scope: runtime
+- id: wan-cp-opd-full-teacher
+  covers: [algorithm.opd.full_teacher_cp]
+  facets: [model_runtime, objective, trajectory, distributed, runtime_state, checkpoint, parity]
+  owners:
+  - src/flow_factory/trainers/distillation/opd/trainer.py
+  - src/flow_factory/trainers/distillation/opd/common.py
+  - src/flow_factory/models/full_parameter_loading.py
+  command:
+  - python3
+  - -m
+  - pytest
+  - -q
+  - -s
+  - tests/distributed/test_opd_full_teacher.py::test_cuda_wan_opd_full_teacher_tp_cp_lifecycle
+  fixture: Native tiny Wan T2V with two full-weight teachers under 8-GPU FSDP2 DP2 x TP2/SP x CP2
+    for both full and LoRA students, with lightweight fingerprint exact resume and tamper rejection.
+  fixture_kind: model_structure
+  qa: Q2
+  backend: fsdp2
+  topology: {nodes: 1, ranks_per_node: 8, dp_replicate: 1, dp_shard: 2, tp: 2, cp: 2, ep: 1}
+  oracle:
+    kind: numerical
+    reward: none
+    description: Sharded CPU full-teacher snapshots drive two TP/SP/CP cycles, write JSON-only
+      external fingerprint children, restore bit-exact checkpoint-1 state, match continued updates,
+      and reject tampered external teacher files before mutating prepared state.
+  artifacts:
+  - tests/distributed/conftest.py
+  - tests/distributed/test_opd_full_teacher.py
+  - tests/distributed/test_context_parallel_state.py
+  - tests/distributed/test_context_parallel_training.py
+  - tests/distributed/test_model_preparation.py
+  - tests/distributed/wan_sft_fixture.py
+  cost_seconds: 600
+  resources:
+    gpus: 8
+    packages: [pytest, torch, accelerate, diffusers, transformers, peft, av, numpy, safetensors, tokenizers]
+    environment: {OMP_NUM_THREADS: '1', MKL_NUM_THREADS: '1'}
+    model_paths: []
+  execution_scope: runtime
+  execution_capability: wan-opd-full-cp-v1
 - owners: &tdm_owners
   - src/flow_factory/trainers/distillation/tdm.py
   - src/flow_factory/trainers/distillation/tdm_trajectory.py

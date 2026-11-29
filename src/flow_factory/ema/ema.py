@@ -116,6 +116,62 @@ class EMAModuleWrapper:
             update_step_interval >= 0
         ), f"update_step_interval must be >= 0, got {update_step_interval}"
 
+    @classmethod
+    def from_tensors(
+        cls,
+        tensors: Iterable[torch.Tensor],
+        *,
+        decay: float = 0.0,
+        update_step_interval: int = 0,
+        device: Optional[torch.device] = None,
+        prepare_parameter_write: Optional[Callable[[], None]] = None,
+    ) -> "EMAModuleWrapper":
+        """Build a snapshot wrapper directly from pre-materialized detached tensors.
+
+        Unlike ``__init__``, this avoids cloning live model parameters first and moves
+        each tensor only when its current device differs from ``device``.
+
+        Args:
+            tensors: Ordered detached snapshot tensors matching target parameters.
+            decay: Target EMA decay rate (``0.0`` for immutable snapshots).
+            update_step_interval: Update cadence (``0`` disables EMA updates).
+            device: Optional destination device for stored tensors.
+            prepare_parameter_write: Optional backend callback releasing cached views
+                before installing or restoring live parameters.
+
+        Returns:
+            Initialized ``EMAModuleWrapper`` holding ``tensors``.
+        """
+        if not 0.0 <= decay <= 1.0:
+            raise ValueError(f"Decay must be in [0, 1], got {decay}")
+        if type(update_step_interval) is not int or update_step_interval < 0:
+            raise ValueError(
+                f"update_step_interval must be a non-negative int, got {update_step_interval!r}"
+            )
+        target_device = torch.device(device) if device is not None else None
+        stored = [
+            (
+                tensor.detach().to(target_device)
+                if target_device is not None and tensor.device != target_device
+                else tensor.detach()
+            )
+            for tensor in tensors
+        ]
+        if not stored:
+            raise ValueError("EMAModuleWrapper.from_tensors requires at least one tensor")
+        instance = cls.__new__(cls)
+        instance.ema_parameters = stored
+        instance.temp_stored_parameters = None
+        instance._prepare_parameter_write = prepare_parameter_write
+        instance.decay = decay
+        instance.update_step_interval = update_step_interval
+        instance.device = target_device if target_device is not None else stored[0].device
+        instance.num_updates = 0
+        instance._schedule_params = {}
+        instance.decay_fn = create_decay_fn(schedule_type="power", decay=decay)
+        instance._decay_schedule = "power"
+        return instance
+
     def get_current_decay(self, step: int) -> float:
         """Get decay value at given step."""
         return self.decay_fn(step)
@@ -180,7 +236,8 @@ class EMAModuleWrapper:
         if self._prepare_parameter_write is not None:
             self._prepare_parameter_write()
         for temp_param, param in zip(self.temp_stored_parameters, parameters, strict=True):
-            param.data.copy_(temp_param.to(param.device).data)
+            if param.numel() > 0:
+                param.data.copy_(temp_param.to(param.device).data)
         self.temp_stored_parameters = None
 
     @contextmanager

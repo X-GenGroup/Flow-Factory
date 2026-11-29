@@ -58,8 +58,8 @@ belong to the baseline Wan T2V recipe; other model layouts use their own linked 
   equal input/output channels, text conditioning without added image KV projections.
 - Algorithm admission follows the concrete trainer declaration; native intersections are recorded
   by each algorithm guide and validation case, not a full algorithm-by-model matrix.
-  The Wan layout permits full or LoRA tuning; the DiffusionOPD teacher witness uses
-  LoRA student/teachers. All require one `transformer` target, one example per device,
+  The Wan layout permits full or LoRA tuning for both single-policy trainers and DiffusionOPD
+  student/teacher compositions. All require one `transformer` target, one example per device,
   BF16 mixed precision and AdamW. Backend activation checkpointing may be enabled.
   SFT/Offline DPO/DMD2/TDM/TDM-R1 use explicit gradient accumulation; online reward algorithms
   may derive it from logical sampling geometry.
@@ -91,28 +91,29 @@ for every checkpoint in the model family.
 
 DiffusionOPD keeps `generation + none`: training constructs no reward buffer or advantage processor,
 and reward/optimization overlap is inapplicable. Its two-pass objective queries fixed named LoRA
-teachers on source-routed stored states, caches detached projected targets, then updates only the
-student through the shared full-output CP backward boundary. Metrics count logical DP replicas.
-The existing `xt` ODE/SDE and ODE-only `v`/`x0` target contracts remain unchanged.
+or full-weight teachers on source-routed stored states, caches detached projected targets, then
+updates only the student through the shared full-output CP backward boundary. Metrics count logical
+DP replicas. The existing `xt` ODE/SDE and ODE-only `v`/`x0` target contracts remain unchanged.
 
-Teacher import validates the complete checkpoint before copying into existing prepared LoRA
-parameters. It preserves activation-checkpoint wrappers, registered parameter identities and the
-live DTensor mesh/placements; the existing snapshot owner captures each teacher and restores the
-student. [Teacher loading formats and compatibility](../../../guidance/training/algorithms.md#teacher-loading) apply here too.
+For `lora+lora`, teacher import validates the complete checkpoint before copying into existing
+prepared LoRA parameters; it preserves activation-checkpoint wrappers, registered parameter
+identities and live DTensor mesh/placements, and restores the student. For `full+full`,
+`lora+full`, and `full+lora`, sharded slice loading reads only each rank's local DTensor slice
+directly from disk (merging LoRA deltas in local slice space for `full+lora`) without mutating live
+student parameters, and exact-state checkpoints record a lightweight SHA-256 external fingerprint
+validated before mutating prepared state on resume.
+[Teacher loading formats and compatibility](../../../guidance/training/algorithms.md#teacher-loading) apply here too.
 
-The bounded native witness uses Wan LoRA with DP2 × TP2/SP × CP2, two serialized teachers, two
-sources, distinct teacher guidance, two acquisition cycles and evaluation. It verifies actual
-teacher weights, raw scheduler inputs and projected caches, analytic target/velocity derivatives,
-frozen snapshots, clipping/Adam/EMA equations and logical per-teacher metrics. Fresh processes
-restore a drained checkpoint after the external teacher files become unavailable; loaded state is
-exact and subsequent updates retain the shared numerical continuation bounds. The selector is
-`tests/distributed/test_opd_context_parallel.py::test_cuda_wan_opd_lora_tp_cp_lifecycle`.
+The native witnesses cover:
+- Wan LoRA + LoRA teachers with DP2 × TP2/SP × CP2 (`tests/distributed/test_opd_context_parallel.py::test_cuda_wan_opd_lora_tp_cp_lifecycle`), verifying exact resume after external LoRA files become unavailable;
+- Wan full+full and lora+full teachers with DP2 × TP2/SP × CP2 (`tests/distributed/test_opd_full_teacher.py::test_cuda_wan_opd_full_teacher_tp_cp_lifecycle`), verifying sharded CPU snapshots, exact fingerprint-verified continuation, and fail-fast rejection on mutated external teacher files;
+- Multi-backend DDP and DeepSpeed ZeRO-2 `2×2` combinations (`full+full`, `lora+full`, `full+lora`, and mixed teachers) in `tests/distributed/test_opd_full_teacher.py::test_cuda_opd_full_teacher_backends_and_matrix`.
 
-CPU projection/gradient, cache-corruption and strict-import controls, plus a four-rank CPU/Gloo
-strided-placement check, complement this one eight-device composition;
-the unchanged Wan model, optimizer and checkpoint owners retain their separate native evidence.
-This does not qualify full-parameter teachers, mixed scheduler dynamics, other model families,
-in-flight target-cache recovery or topology-changing continuation.
+CPU projection/gradient, cache-corruption, strict-import, and local-merge controls, plus four-rank
+CPU/Gloo strided-placement checks, complement these GPU compositions; the unchanged Wan model,
+optimizer and checkpoint owners retain their separate native evidence.
+This does not qualify mixed scheduler dynamics, in-flight target-cache recovery or
+topology-changing continuation.
 
 TDM-R1 adds reward-driven three-role trajectory training on the same model layouts. See
 [TDM-R1 context parallelism](algorithms/tdm-r1.md) for group identity, acquisition-wide
