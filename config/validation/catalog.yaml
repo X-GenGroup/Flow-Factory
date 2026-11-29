@@ -603,6 +603,48 @@ cases:
     model_paths: []
   execution_scope: runtime
   execution_capability: sd3-5-itdm-cp-v1
+- id: itdm-general-models
+  covers: [algorithm.itdm.models]
+  facets: [objective, roles, distributed, parity]
+  owners:
+  - src/flow_factory/trainers/rl/itdm.py
+  - src/flow_factory/hparams/training_args/itdm.py
+  command: [python3, -m, pytest, -q, tests/distributed/test_itdm_models.py]
+  fixture: Native tiny LTX-2 I2AV (LoRA, masked multi-guidance AV), MiniMax-H3 T2VA (full,
+    data-ward AV), FLUX.1 (LoRA, CPS stochastic rollout), and Wan2.1 T2V (full, 5D FSDP2 CP2).
+  fixture_kind: model_structure
+  qa: Q2
+  backend: fsdp2
+  topology: {nodes: 1, ranks_per_node: 4, dp_replicate: 1, dp_shard: 2, tp: 1, cp: 2, ep: 1}
+  oracle:
+    kind: numerical
+    reward: varying
+    description: Verify multi-modal AV masking, data-ward velocities, full/LoRA role seeding,
+      stochastic rollout compatibility, drained checkpoint resume, and FSDP2 CP1 vs CP2 parity
+      for model-agnostic iTDM across image, video, and joint audio-video adapters.
+  artifacts:
+  - tests/distributed/conftest.py
+  - tests/distributed/flux_online_reward.py
+  - tests/distributed/flux_sft_fixture.py
+  - tests/distributed/h3_coupled_fixture.py
+  - tests/distributed/h3_coupled_observations.py
+  - tests/distributed/h3_cp_fixture.py
+  - tests/distributed/ltx2_coupled_fixture.py
+  - tests/distributed/ltx2_coupled_observations.py
+  - tests/distributed/ltx2_cp_fixture.py
+  - tests/distributed/test_context_parallel_state.py
+  - tests/distributed/test_itdm_models.py
+  - tests/distributed/test_model_preparation.py
+  - tests/distributed/wan_online_reward.py
+  - tests/distributed/wan_sft_fixture.py
+  cost_seconds: 210
+  resources:
+    gpus: 4
+    packages: [pytest, torch, accelerate, diffusers, transformers, peft, numpy, tokenizers, Pillow]
+    environment: {OMP_NUM_THREADS: '1', TOKENIZERS_PARALLELISM: 'false'}
+    model_paths: []
+  execution_scope: runtime
+  execution_capability: wan-itdm-cp-v1
 - id: sparse-adamw-checkpoint-cpu
   covers: [checkpoint.fsdp2_sparse_adamw.contracts]
   facets: [checkpoint, distributed]

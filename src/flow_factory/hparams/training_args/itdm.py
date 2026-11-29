@@ -12,10 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""SD3.5 instantaneous trajectory distribution matching configuration."""
+"""Model-agnostic instantaneous trajectory distribution matching configuration."""
 
 from dataclasses import dataclass
-from typing import ClassVar, Literal
+from typing import ClassVar, Literal, Optional
 
 from ..optimizer_args import AdamWOptimizerArguments
 from ._base import TrainingArguments
@@ -34,18 +34,17 @@ class ITDMTrainingArguments(TrainingArguments):
     unique_sample_num_per_epoch: int = 24
     gradient_step_per_epoch: int = 1
     num_train_timesteps: int = 4
-    max_timestep_index: int = 8
+    max_timestep_index: Optional[int] = None
     ttur: int = 1
     kl_beta: float = 0.001
     advantage_clip_range: float = 5.0
 
     def validate_configuration(self, args):
-        if args.model_args.model_type != "sd3-5" or args.model_args.finetune_type != "lora":
-            raise ValueError("iTDM requires an sd3-5 LoRA model")
-        if args.scheduler_args.dynamics_type != "ODE":
-            raise ValueError("iTDM requires ODE dynamics")
         if not args.reward_args or self.group_size < 2:
             raise ValueError("iTDM requires a training reward and group_size >= 2")
+        if self.max_timestep_index is None:
+            # Skip only the near-clean final rollout step by default (index 8 for 10 steps).
+            self.max_timestep_index = max(0, self.num_inference_steps - 2)
         for name in ("num_train_timesteps", "max_timestep_index", "ttur"):
             if type(getattr(self, name)) is not int:
                 raise TypeError(f"train.{name} must be an integer")
@@ -55,7 +54,12 @@ class ITDMTrainingArguments(TrainingArguments):
             <= self.max_timestep_index + 1
             <= self.num_inference_steps
         ):
-            raise ValueError("iTDM timestep count and index must fit the rollout schedule")
+            raise ValueError(
+                "iTDM timestep count and index must fit the rollout schedule: expected "
+                f"1 <= num_train_timesteps({self.num_train_timesteps}) <= "
+                f"max_timestep_index + 1({self.max_timestep_index + 1}) <= "
+                f"num_inference_steps({self.num_inference_steps})"
+            )
         if self.ttur < 1:
             raise ValueError("iTDM ttur must be positive")
         self.kl_beta = _finite_float(self.kl_beta, "kl_beta", allow_zero=True)
