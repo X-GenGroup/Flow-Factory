@@ -72,6 +72,7 @@ from huggingface_hub.errors import HfHubHTTPError, RepositoryNotFoundError
 from peft import LoraConfig, PeftModel, get_peft_model
 from PIL import Image
 from safetensors.torch import load_file, save_file
+from torch.distributed.tensor import DTensor
 
 import diffusers
 
@@ -125,6 +126,7 @@ from .condition_state import (
     PreparedConditionState,
     validate_condition_preparer_required_components,
 )
+from .full_parameter_loading import ParameterScope, iter_scoped_component_parameters
 from .latent_geometry import LatentAxes, infer_latent_axes
 from .model_bundle import RoutedComponentProxy
 from .output_state import (
@@ -180,6 +182,9 @@ class NamedParametersInfo:
 
     target_components: List[str]
     ema_wrapper: EMAModuleWrapper
+    parameter_scope: ParameterScope = "trainable"
+    disable_adapters: bool = False
+    external_fingerprint: Optional[Dict[str, Any]] = None
 
 
 @dataclass(frozen=True)
@@ -2109,14 +2114,28 @@ class BaseAdapter(ABC):
         attach no meaning to the names.
     """
 
-    def _get_component_parameters(self, component_names: List[str]) -> List[torch.nn.Parameter]:
-        """Get trainable parameters from specified components."""
+    def _get_component_parameters(
+        self,
+        component_names: List[str],
+        scope: ParameterScope = "trainable",
+    ) -> List[torch.nn.Parameter]:
+        """Get parameters from specified components under ``scope``."""
+        if scope not in ("trainable", "base", "all"):
+            raise ValueError(
+                f"expected parameter scope in ('trainable', 'base', 'all'), received {scope!r}"
+            )
         self._prepare_parameter_write()
         params = []
         for comp_name in component_names:
             if self.has_component(comp_name):
                 component = self._require_component(comp_name)
-                params.extend(p for p in component.parameters() if p.requires_grad)
+                if scope == "trainable":
+                    params.extend(p for p in component.parameters() if p.requires_grad)
+                else:
+                    unwrapped = self._unwrap(component)
+                    params.extend(
+                        p for _, p in iter_scoped_component_parameters(unwrapped, scope=scope)
+                    )
             else:
                 logger.warning(f"Component '{comp_name}' not found in the model. Skipping.")
         return params
@@ -2127,8 +2146,10 @@ class BaseAdapter(ABC):
         target_components: Optional[Union[str, List[str]]] = None,
         device: Optional[Union[torch.device, str]] = None,
         overwrite: bool = True,
+        parameter_scope: ParameterScope = "trainable",
+        disable_adapters: bool = False,
     ) -> None:
-        """Store a snapshot of the current trainable parameters under a name.
+        """Store a snapshot of the current parameters under a name.
 
         Args:
             name: Identifier for this parameter snapshot.
@@ -2136,6 +2157,10 @@ class BaseAdapter(ABC):
                 trainable parameters.
             device: Storage device (defaults to ``'cpu'``).
             overwrite: Whether to overwrite an existing snapshot.
+            parameter_scope: Which parameters to track: ``"trainable"``, ``"base"``,
+                or ``"all"``.
+            disable_adapters: Whether activating this snapshot also disables active
+                LoRA adapters via :meth:`use_ref_parameters`.
         """
         if name in self._named_parameters and not overwrite:
             raise KeyError(f"Named parameters '{name}' exists. Use overwrite=True.")
@@ -2155,13 +2180,19 @@ class BaseAdapter(ABC):
             )
 
         device = torch.device(device) if device else torch.device("cpu")
-        params = self._get_component_parameters(target_components)
+        params = (
+            self._get_component_parameters(target_components)
+            if parameter_scope == "trainable"
+            else self._get_component_parameters(target_components, scope=parameter_scope)
+        )
 
         if not params:
-            raise ValueError(f"No trainable parameters found in {target_components}")
+            raise ValueError(
+                f"No parameters found in {target_components} for scope={parameter_scope!r}"
+            )
 
         self._named_parameters[name] = NamedParametersInfo(
-            target_components=target_components,
+            target_components=list(target_components),
             ema_wrapper=EMAModuleWrapper(
                 parameters=params,
                 decay=0.0,
@@ -2169,8 +2200,114 @@ class BaseAdapter(ABC):
                 device=device,
                 prepare_parameter_write=self._prepare_parameter_write,
             ),
+            parameter_scope=parameter_scope,
+            disable_adapters=disable_adapters,
         )
-        logger.info(f"Stored named parameters '{name}' for {target_components} on {device}")
+        logger.info(
+            f"Stored named parameters '{name}' for {target_components} "
+            f"(scope={parameter_scope!r}, disable_adapters={disable_adapters}) on {device}"
+        )
+
+    def add_named_parameters_from_values(
+        self,
+        name: str,
+        tensors: Sequence[torch.Tensor],
+        target_components: Union[str, List[str]],
+        *,
+        device: Optional[Union[torch.device, str]] = None,
+        parameter_scope: ParameterScope = "trainable",
+        disable_adapters: bool = False,
+        external_fingerprint: Optional[Dict[str, Any]] = None,
+        overwrite: bool = True,
+    ) -> None:
+        """Register pre-materialized snapshot tensors without mutating live weights.
+
+        Args:
+            name: Identifier for this parameter snapshot.
+            tensors: Ordered detached tensors matching live parameters in ``parameter_scope``.
+            target_components: Component names covered by ``tensors``.
+            device: Optional destination device for stored tensors.
+            parameter_scope: Parameter selection scope (``"trainable"``, ``"base"``, or ``"all"``).
+            disable_adapters: Whether activating this snapshot also disables LoRA adapters.
+            external_fingerprint: Optional deterministic external checkpoint fingerprint for
+                fingerprint-verified exact resume.
+            overwrite: Whether to overwrite an existing snapshot with the same name.
+        """
+        if name in self._named_parameters and not overwrite:
+            raise KeyError(f"Named parameters '{name}' exists. Use overwrite=True.")
+        if isinstance(target_components, str):
+            target_components = [target_components]
+        else:
+            target_components = list(target_components)
+        invalid = set(target_components) - set(self.target_module_map.keys())
+        if invalid:
+            raise ValueError(
+                f"expected target_components to name declared components "
+                f"{list(self.target_module_map.keys())}, received unknown {sorted(invalid)}"
+            )
+        live_params = (
+            self._get_component_parameters(target_components)
+            if parameter_scope == "trainable"
+            else self._get_component_parameters(target_components, scope=parameter_scope)
+        )
+        if not live_params:
+            raise ValueError(
+                f"No live parameters found in {target_components} for scope={parameter_scope!r}"
+            )
+        if len(tensors) != len(live_params):
+            raise ValueError(
+                f"Named snapshot {name!r} tensor count mismatch: expected {len(live_params)} "
+                f"live parameters for scope={parameter_scope!r}, received {len(tensors)}"
+            )
+        for index, (tensor, param) in enumerate(zip(tensors, live_params, strict=True)):
+            if not isinstance(tensor, torch.Tensor):
+                raise TypeError(
+                    f"Named snapshot {name!r} entry {index} expected torch.Tensor, "
+                    f"received {type(tensor).__name__}"
+                )
+            if tuple(tensor.shape) != tuple(param.shape) or tensor.dtype != param.dtype:
+                raise ValueError(
+                    f"Named snapshot {name!r} entry {index} mismatch: expected "
+                    f"shape={tuple(param.shape)}, dtype={param.dtype}; received "
+                    f"shape={tuple(tensor.shape)}, dtype={tensor.dtype}"
+                )
+            if isinstance(param, DTensor):
+                if (
+                    not isinstance(tensor, DTensor)
+                    or tensor.device_mesh != param.device_mesh
+                    or tensor.placements != param.placements
+                    or tuple(tensor.to_local().shape) != tuple(param.to_local().shape)
+                ):
+                    raise ValueError(
+                        f"Named snapshot {name!r} entry {index} DTensor layout mismatch: "
+                        f"expected mesh={param.device_mesh}, placements={param.placements!r}, "
+                        f"local_shape={tuple(param.to_local().shape)}"
+                    )
+            elif isinstance(tensor, DTensor):
+                raise ValueError(
+                    f"Named snapshot {name!r} entry {index} received DTensor for a plain "
+                    f"live parameter of shape={tuple(param.shape)}"
+                )
+
+        resolved_device = torch.device(device) if device is not None else None
+        self._named_parameters[name] = NamedParametersInfo(
+            target_components=target_components,
+            ema_wrapper=EMAModuleWrapper.from_tensors(
+                tensors,
+                decay=0.0,
+                update_step_interval=0,
+                device=resolved_device,
+                prepare_parameter_write=self._prepare_parameter_write,
+            ),
+            parameter_scope=parameter_scope,
+            disable_adapters=disable_adapters,
+            external_fingerprint=external_fingerprint,
+        )
+        logger.info(
+            f"Registered named parameters '{name}' from values for {target_components} "
+            f"(scope={parameter_scope!r}, disable_adapters={disable_adapters}) on "
+            f"{self._named_parameters[name].ema_wrapper.device}"
+        )
 
     @contextmanager
     def use_named_parameters(self, name: str):
@@ -2190,9 +2327,13 @@ class BaseAdapter(ABC):
             raise KeyError(f"'{name}' not found. Available: {self.list_named_parameters()}")
 
         info = self._named_parameters[name]
-        params = self._get_component_parameters(info.target_components)
-
-        with info.ema_wrapper.use_ema_parameters(params):
+        params = (
+            self._get_component_parameters(info.target_components)
+            if info.parameter_scope == "trainable"
+            else self._get_component_parameters(info.target_components, scope=info.parameter_scope)
+        )
+        adapter_context = self.use_ref_parameters() if info.disable_adapters else nullcontext()
+        with adapter_context, info.ema_wrapper.use_ema_parameters(params):
             yield
 
     def update_named_parameters(
@@ -2228,7 +2369,11 @@ class BaseAdapter(ABC):
 
         # Resolve parameters
         if new_parameters is None:
-            new_parameters = self._get_component_parameters(target_components)
+            new_parameters = (
+                self._get_component_parameters(target_components)
+                if info.parameter_scope == "trainable"
+                else self._get_component_parameters(target_components, scope=info.parameter_scope)
+            )
         else:
             new_parameters = list(new_parameters)
 
@@ -2269,6 +2414,9 @@ class BaseAdapter(ABC):
             "target_components": info.target_components,
             "num_params": len(info.ema_wrapper.ema_parameters),
             "device": str(info.ema_wrapper.device),
+            "parameter_scope": info.parameter_scope,
+            "disable_adapters": info.disable_adapters,
+            "has_external_fingerprint": info.external_fingerprint is not None,
         }
 
     def get_named_parameters(self, name: str) -> List[torch.nn.Parameter]:

@@ -290,6 +290,7 @@ def validate_topology(case: dict) -> None:
                     "ltx2-euler-reward-cp-v1",
                     "wan-dgpo-cp-v1",
                     "wan-opd-cp-v1",
+                    "wan-opd-full-cp-v1",
                     "wan-tdm-cp-v1",
                     "wan-i2v-tdm-cp-v1",
                     "wan-tdm-r1-cp-v1",

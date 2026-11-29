@@ -16,8 +16,8 @@
 
 DiffusionOPD distills several task-specialized teachers into a single
 student along the student's own rollout trajectories. Each teacher is a
-LoRA checkpoint routed to one or more training datasets (``data.datasets``
-entries) via :class:`TeacherConfig.applicable_datasets`.
+LoRA or full-weight checkpoint routed to one or more training datasets
+(``data.datasets`` entries) via :class:`TeacherConfig.applicable_datasets`.
 """
 
 from __future__ import annotations
@@ -60,10 +60,8 @@ class TeacherConfig(ArgABC):
     """Configuration for a single DiffusionOPD teacher.
 
     Attributes:
-        path: Path or HuggingFace repo id of the teacher LoRA checkpoint.
-            Must share the student's LoRA architecture (target modules;
-            rank/alpha compatible) since it is loaded into the student's
-            active adapter slot.
+        path: Path or HuggingFace repo id of the teacher LoRA or full-weight
+            checkpoint.
         name: Unique teacher identifier (used for the named-parameter
             snapshot and log keys). Defaults to ``opd_teacher_{i}``.
         applicable_datasets: Dataset names (matching ``data.datasets[*].name``)
@@ -78,10 +76,15 @@ class TeacherConfig(ArgABC):
             ``guidance_scale`` (e.g. a GenEval teacher queried at its
             no-CFG training distribution while the student rolls out at a
             higher scale).
+        checkpoint_type: Teacher weight format: ``'auto'`` (detect from
+            checkpoint layout), ``'lora'``, or ``'full'``.
+        base_model_path: Optional base checkpoint path used when merging a LoRA
+            teacher into a full-weight student. ``None`` defaults to
+            ``model.model_name_or_path``.
     """
 
     path: str = field(
-        metadata={"help": "Path or HF repo id of the teacher LoRA checkpoint."},
+        metadata={"help": "Path or HF repo id of the teacher LoRA or full-weight checkpoint."},
     )
     name: Optional[str] = field(
         default=None,
@@ -97,6 +100,21 @@ class TeacherConfig(ArgABC):
         default=None,
         metadata={
             "help": "Per-teacher CFG override for the teacher forward (None = student guidance_scale)."
+        },
+    )
+    checkpoint_type: Literal["auto", "lora", "full"] = field(
+        default="auto",
+        metadata={
+            "help": "Teacher checkpoint format: 'auto' (detect from files), 'lora', or 'full'."
+        },
+    )
+    base_model_path: Optional[str] = field(
+        default=None,
+        metadata={
+            "help": (
+                "Optional base checkpoint path for merging a LoRA teacher into a full-weight "
+                "student (defaults to model.model_name_or_path)."
+            )
         },
     )
 
@@ -116,12 +134,14 @@ class DiffusionOPDTrainingArguments(TrainingArguments):
 
     teachers: List[TeacherConfig] = field(
         default_factory=list,
-        metadata={"help": "List of teacher configs; each maps a LoRA checkpoint -> dataset(s)."},
+        metadata={
+            "help": "List of teacher configs; each maps a LoRA or full checkpoint -> dataset(s)."
+        },
     )
     teacher_param_device: Literal["cpu", "cuda"] = field(
         default="cuda",
         metadata={
-            "help": "Device to store teacher LoRA snapshots ('cuda' = fast swaps, 'cpu' = lower VRAM)."
+            "help": "Device to store teacher parameter snapshots ('cuda' = fast swaps, 'cpu' = lower VRAM)."
         },
     )
     timestep_range: Union[float, Tuple[float, float]] = field(
@@ -197,6 +217,7 @@ class DiffusionOPDTrainingArguments(TrainingArguments):
                 "got an empty `train.teachers` list."
             )
 
+        valid_checkpoint_types = ("auto", "lora", "full")
         seen_names: set[str] = set()
         for i, teacher in enumerate(self.teachers):
             if not teacher.path:
@@ -207,6 +228,25 @@ class DiffusionOPDTrainingArguments(TrainingArguments):
                     f"teacher[{i}] (path={teacher.path!r}) has none. Each teacher must declare "
                     "which `data.datasets[*].name` dataset(s) it is distilled on."
                 )
+            if teacher.checkpoint_type not in valid_checkpoint_types:
+                raise ValueError(
+                    f"train.teachers[{i}].checkpoint_type must be one of {valid_checkpoint_types}, "
+                    f"got {teacher.checkpoint_type!r}."
+                )
+            if teacher.base_model_path is not None:
+                if (
+                    not isinstance(teacher.base_model_path, str)
+                    or not teacher.base_model_path.strip()
+                ):
+                    raise ValueError(
+                        f"train.teachers[{i}].base_model_path must be a non-empty string or None, "
+                        f"got {teacher.base_model_path!r}."
+                    )
+                if teacher.checkpoint_type == "full":
+                    raise ValueError(
+                        f"train.teachers[{i}].base_model_path is only valid for LoRA teachers "
+                        "merged into a full-weight student, not checkpoint_type='full'."
+                    )
             if teacher.name is None:
                 teacher.name = f"opd_teacher_{i}"
             if teacher.name in seen_names:
@@ -218,13 +258,19 @@ class DiffusionOPDTrainingArguments(TrainingArguments):
                 teacher.guidance_scale = float(teacher.guidance_scale)
 
     def validate_configuration(self, args: Any) -> None:
-        """Fail fast before model loading when DiffusionOPD's LoRA-teacher contract is violated."""
-        if args.model_args.finetune_type != "lora":
+        """Validate DiffusionOPD student/teacher configuration before model loading."""
+        if args.model_args.finetune_type not in ("lora", "full"):
             raise ValueError(
-                "DiffusionOPD loads teacher LoRA checkpoints into the student's LoRA adapter "
-                "slot and requires model.finetune_type='lora', received "
+                "DiffusionOPD supports model.finetune_type in ('lora', 'full'), received "
                 f"{args.model_args.finetune_type!r}"
             )
+        if args.model_args.finetune_type == "lora":
+            for i, teacher in enumerate(self.teachers):
+                if teacher.base_model_path is not None:
+                    raise ValueError(
+                        f"train.teachers[{i}].base_model_path is only used when merging a LoRA "
+                        "teacher into a full-weight student (model.finetune_type='full')."
+                    )
 
     def get_preprocess_guidance_scale(self) -> float:
         """Encode negative prompts if the student OR any teacher uses CFG > 1.

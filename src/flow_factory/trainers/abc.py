@@ -879,6 +879,12 @@ class BaseTrainer(MultiRoleCheckpointingMixin, MultiRoleBackendValidationMixin, 
             name
             for name, info in named_parameters.items()
             if id(getattr(info, "ema_wrapper", None)) not in tracked_identities
+            and not (
+                getattr(info, "external_fingerprint", None) is not None
+                and name in tracked_children
+                and getattr(tracked_children[name], "external_fingerprint", None)
+                == info.external_fingerprint
+            )
         )
         if untracked_names:
             raise RuntimeError(

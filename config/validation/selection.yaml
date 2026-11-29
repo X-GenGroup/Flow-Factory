@@ -602,17 +602,36 @@ owners:
     requires: [algorithm.opd.contracts, algorithm.opd.wan_lifecycle, loading.prepared_lora_placements]
     reason: Strict teacher imports preserve live prepared identities, complete checkpoint validation
       and exact native DTensor placements before existing named-snapshot capture.
+  - paths: [src/flow_factory/models/full_parameter_loading.py,
+            tests/models/test_full_parameter_loading.py,
+            tests/distributed/test_full_parameter_placement.py,
+            tests/distributed/test_opd_full_teacher.py]
+    requires: [algorithm.opd.contracts, loading.prepared_full_placements,
+               algorithm.opd.full_teacher_backends, algorithm.opd.full_teacher_cp]
+    reason: Sharded full-weight and merged-LoRA teacher loading must preserve live student weights,
+      exact 2D DTensor placements, DDP/ZeRO-2 oracle parity, and FSDP2 TP/SP/CP fingerprint resume.
   - paths: [src/flow_factory/models/abc.py]
     symbols: [BaseAdapter.load_lora_parameter_values]
     requires: [algorithm.opd.contracts, algorithm.opd.wan_lifecycle, loading.prepared_lora_placements]
     reason: The opt-in prepared-value facade reaches OPD teacher loading without replacing runtime components.
+  - paths: [src/flow_factory/models/abc.py]
+    symbols: [NamedParametersInfo, BaseAdapter._get_component_parameters,
+              BaseAdapter.add_named_parameters, BaseAdapter.add_named_parameters_from_values,
+              BaseAdapter.use_named_parameters, BaseAdapter.update_named_parameters,
+              BaseAdapter.get_named_parameters_info]
+    requires: [algorithm.opd.contracts, loading.prepared_full_placements,
+               algorithm.opd.full_teacher_backends, algorithm.opd.full_teacher_cp]
+    reason: Scoped named-parameter snapshots serve full+full, lora+full, and full+lora teacher swaps
+      without mutating live student parameters.
   - paths: [src/flow_factory/trainers/distillation/opd/trainer.py,
             src/flow_factory/trainers/distillation/opd/common.py,
             src/flow_factory/hparams/training_args/opd.py]
     requires: [parallel.cp_contracts, optimization.full_output_backward,
-               algorithm.opd.contracts, algorithm.opd.wan_lifecycle]
-    reason: OPD owns source-routed immutable teacher snapshots and two-pass replay caches;
-      qualify reward-free TP/SP/CP updates, logical metrics, evaluation and drained exact resume.
+               algorithm.opd.contracts, algorithm.opd.wan_lifecycle,
+               loading.prepared_full_placements, algorithm.opd.full_teacher_backends,
+               algorithm.opd.full_teacher_cp]
+    reason: OPD owns source-routed immutable LoRA/full teacher snapshots and two-pass replay caches;
+      qualify reward-free DDP/ZeRO-2/FSDP2 TP/SP/CP updates, logical metrics, evaluation and exact resume.
   - paths: [src/flow_factory/trainers/abc.py, src/flow_factory/trainers/common/context_parallel.py]
     symbols: [BaseTrainer._backward_full_output_loss, full_output_context_parallel_loss]
     requires: [algorithm.opd.contracts, algorithm.opd.wan_lifecycle]

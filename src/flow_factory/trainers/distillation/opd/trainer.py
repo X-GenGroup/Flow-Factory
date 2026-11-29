@@ -15,11 +15,12 @@
 # src/flow_factory/trainers/distillation/opd/trainer.py
 """DiffusionOPD on-policy distillation trainer.
 
-Distills several task-specialized LoRA teachers into a single student along
-the student's own rollout trajectories. The target space is configurable as
-the one-step transition mean (``xt``), velocity (``v``), or predicted clean
-latent (``x0``), with optional detached self-normalization. The transition-mean
-target supports ODE and SDE dynamics; velocity-derived targets are ODE-only.
+Distills several task-specialized LoRA or full-weight teachers into a single
+LoRA or full-weight student along the student's own rollout trajectories. The
+target space is configurable as the one-step transition mean (``xt``), velocity
+(``v``), or predicted clean latent (``x0``), with optional detached
+self-normalization. The transition-mean target supports ODE and SDE dynamics;
+velocity-derived targets are ODE-only.
 
 The distilled denoising steps are selected by ``train.timestep_range`` (a
 fraction band of the trajectory step indices; default 0.99 = upstream
@@ -54,7 +55,9 @@ from typing import Any, ClassVar, Dict, List, Mapping, Optional, Tuple, Union, c
 
 import torch
 import tqdm as tqdm_
+from torch.nn.parallel import DistributedDataParallel
 
+from ....models.model_bundle import composed_forward
 from ....utils.dist import reduce_across_replicas
 
 tqdm = partial(tqdm_.tqdm, dynamic_ncols=True)
@@ -65,6 +68,7 @@ from ....contracts.execution import (
 )
 from ....hparams import DiffusionOPDTrainingArguments
 from ....hparams.training_args.opd import resolve_distill_step_band
+from ....models.full_parameter_loading import detect_teacher_checkpoint_type
 from ....samples import (
     BaseSample,
     LatentState,
@@ -79,7 +83,9 @@ from ...common.context_parallel import ContextParallelTrainingCapability
 from ...common.forward_kwargs import replay_forward_kwargs
 from .common import (
     TARGET_REQUEST_FIELDS,
+    ExternalSnapshotIdentityChild,
     compute_structured_distillation_loss,
+    load_one_configured_teacher,
     load_teachers,
     project_distillation_target_state,
     resolve_scheduler_group_dynamics,
@@ -109,49 +115,80 @@ class DiffusionOPDTrainer(BaseTrainer):
     def _initialize_snapshots(self) -> None:
         """Realize every teacher snapshot before exact-state compatibility checks.
 
-        Exact resume creates shape-compatible placeholders rather than loading the
-        external teacher checkpoints and mutating the prepared student before the
-        runtime manifest has passed preflight. The checkpoint payload replaces those
-        placeholders after Accelerator restores the core state.
+        For ``lora student + lora teacher``, exact resume creates shape-compatible LoRA
+        placeholders without reading external teacher files or mutating the student; the
+        checkpoint payload restores the exact teacher LoRA weights after preflight.
+
+        For external full-weight or LoRA-merged-into-full teachers, snapshots are streamed
+        directly from disk without mutating live student parameters, and a lightweight
+        :class:`ExternalSnapshotIdentityChild` locks their SHA-256 content fingerprints so
+        exact resume avoids duplicating full teacher weights into every checkpoint while
+        still failing fast on any external file drift.
         """
         teacher_names = self._algorithm_runtime_child_names()
+        teachers = self.training_args.teachers
         state_resume = bool(self.model_args.resume_path and self.model_args.resume_type == "state")
-        if state_resume:
-            if self.model_args.finetune_type != "lora":
-                raise ValueError(
-                    "DiffusionOPD teacher snapshots require LoRA finetuning, but "
-                    f"model_args.finetune_type={self.model_args.finetune_type!r}."
-                )
-            target_components = [
-                component
-                for component, modules in self.adapter.target_module_map.items()
-                if modules
-            ]
-            if not target_components:
-                raise ValueError(
-                    "DiffusionOPD adapter has no trainable LoRA components for "
-                    "teacher snapshot placeholders."
-                )
-            snapshot_device = (
-                self.accelerator.device
-                if self.training_args.teacher_param_device == "cuda"
-                else torch.device("cpu")
+        target_components = [
+            component for component, modules in self.adapter.target_module_map.items() if modules
+        ]
+        if not target_components:
+            raise ValueError(
+                "DiffusionOPD adapter has no trainable components for teacher snapshots."
             )
-            for teacher_name in teacher_names:
-                self.adapter.add_named_parameters(
-                    teacher_name,
-                    target_components=target_components,
-                    device=snapshot_device,
-                    overwrite=True,
-                )
-            loaded_names = list(teacher_names)
+        snapshot_device = (
+            self.accelerator.device
+            if self.training_args.teacher_param_device == "cuda"
+            else torch.device("cpu")
+        )
+
+        if state_resume:
+            loaded_names: List[str] = []
+            for teacher_name, teacher in zip(teacher_names, teachers, strict=True):
+                checkpoint_type = getattr(teacher, "checkpoint_type", "auto")
+                base_model_path = getattr(teacher, "base_model_path", None)
+                use_lora_placeholder = False
+                if self.model_args.finetune_type == "lora":
+                    if checkpoint_type == "lora":
+                        use_lora_placeholder = True
+                    elif checkpoint_type == "auto":
+                        expanded = os.path.expanduser(teacher.path)
+                        if not os.path.exists(expanded):
+                            use_lora_placeholder = True
+                        else:
+                            resolved_kind = detect_teacher_checkpoint_type(
+                                self.adapter,
+                                expanded,
+                                target_components,
+                                requested="auto",
+                            )
+                            use_lora_placeholder = resolved_kind == "lora"
+
+                if use_lora_placeholder:
+                    self.adapter.add_named_parameters(
+                        teacher_name,
+                        target_components=target_components,
+                        device=snapshot_device,
+                        overwrite=True,
+                    )
+                else:
+                    load_one_configured_teacher(
+                        self.adapter,
+                        name=teacher_name,
+                        path=teacher.path,
+                        target_components=target_components,
+                        device=self.training_args.teacher_param_device,
+                        checkpoint_type=checkpoint_type,
+                        base_model_path=base_model_path,
+                    )
+                loaded_names.append(teacher_name)
         else:
-            teachers = self.training_args.teachers
             loaded_names = load_teachers(
                 self.adapter,
                 [teacher.path for teacher in teachers],
                 self.training_args.teacher_param_device,
                 [teacher.name for teacher in teachers],
+                [getattr(teacher, "checkpoint_type", "auto") for teacher in teachers],
+                [getattr(teacher, "base_model_path", None) for teacher in teachers],
             )
             if tuple(loaded_names) != teacher_names:
                 raise RuntimeError(
@@ -161,7 +198,28 @@ class DiffusionOPDTrainer(BaseTrainer):
 
         self._teacher_names = loaded_names
         for teacher_name in teacher_names:
-            self._register_named_parameter_runtime_child(teacher_name)
+            info = self.adapter._named_parameters[teacher_name]
+            if info.external_fingerprint is not None:
+                self.register_runtime_child(
+                    teacher_name,
+                    ExternalSnapshotIdentityChild(teacher_name, info.external_fingerprint),
+                )
+            else:
+                self._register_named_parameter_runtime_child(teacher_name)
+
+    def runtime_execution_identity_payload(self) -> Dict[str, Any]:
+        """Lock external full/merged teacher fingerprints into the exact-resume identity."""
+        identity = super().runtime_execution_identity_payload()
+        named_parameters = getattr(self.adapter, "_named_parameters", {})
+        teacher_names = getattr(self, "_teacher_names", self._algorithm_runtime_child_names())
+        external_fingerprints = {
+            name: named_parameters[name].external_fingerprint
+            for name in teacher_names
+            if name in named_parameters and named_parameters[name].external_fingerprint is not None
+        }
+        if external_fingerprints:
+            identity["external_teacher_fingerprints"] = external_fingerprints
+        return identity
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
@@ -569,6 +627,42 @@ class DiffusionOPDTrainer(BaseTrainer):
         # guidance_scale overrides the training_args value; adapters whose
         # forward() does not accept it drop it in the bridge's filter step.
         forward_kwargs["guidance_scale"] = guidance_scale
+        if torch.is_grad_enabled() and isinstance(
+            getattr(self, "model_bundle", None), DistributedDataParallel
+        ):
+            captured: Dict[str, Any] = {}
+            component_order = self.adapter.trajectory_component_order
+
+            def _composed() -> Tuple[torch.Tensor, ...]:
+                step_output = self.adapter.forward_state(
+                    batch=batch,
+                    state=replay.state,
+                    times=replay.times,
+                    next_state=replay.next_state,
+                    compute_log_prob=False,
+                    return_fields=return_fields,
+                    noise_level=self._student_noise_level,
+                    **forward_kwargs,
+                )
+                step_target = project_distillation_target_state(
+                    self.adapter,
+                    loss_target=self.training_args.loss_target,
+                    state=replay.state,
+                    output=step_output,
+                    times=replay.times,
+                    context=f"{context} pass at step_index={step_index}",
+                )
+                captured["output"] = step_output
+                captured["target"] = step_target
+                return tuple(step_target.components[name] for name in component_order)
+
+            values = composed_forward(self.model_bundle, _composed)
+            target = LatentState(
+                dict(zip(component_order, values, strict=True)),
+                active_masks=captured["target"].active_masks,
+            )
+            return replay, target, captured["output"]
+
         output = self.adapter.forward_state(
             batch=batch,
             state=replay.state,

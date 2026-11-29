@@ -3089,19 +3089,25 @@ def test_opd_leaf_selects_one_reward_free_native_witness():
     before = (ROOT / path).read_text()
     after = _insert_owner_probe(before, "DiffusionOPDTrainer", "_distill")
     required = _real_source_requirements(path, before, after)
-    assert {"algorithm.opd.contracts", "algorithm.opd.wan_lifecycle"} <= set(
-        required["obligations"]
-    )
+    assert {
+        "algorithm.opd.contracts",
+        "algorithm.opd.wan_lifecycle",
+        "algorithm.opd.full_teacher_backends",
+        "algorithm.opd.full_teacher_cp",
+    } <= set(required["obligations"])
     catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
     selected, missing = planner.select_cases(catalog, required, [])
     assert not missing
     assert {case["id"] for case in selected if case["selected"] and case["resources"]["gpus"]} == {
-        "wan-cp-opd-tp2-lora"
+        "wan-cp-opd-tp2-lora",
+        "opd-full-teacher-backends",
+        "wan-cp-opd-full-teacher",
     }
-    case = next(row for row in selected if row["id"] == "wan-cp-opd-tp2-lora")
-    assert case["oracle"]["reward"] == "none"
-    assert case["topology"]["dp_shard"] == case["topology"]["tp"] == case["topology"]["cp"] == 2
-    validator.validate_topology(case)
+    for case_id in ("wan-cp-opd-tp2-lora", "wan-cp-opd-full-teacher"):
+        case = next(row for row in selected if row["id"] == case_id)
+        assert case["oracle"]["reward"] == "none"
+        assert case["topology"]["dp_shard"] == case["topology"]["tp"] == case["topology"]["cp"] == 2
+        validator.validate_topology(case)
 
 
 def test_shared_full_output_owner_retains_opd_lifecycle():

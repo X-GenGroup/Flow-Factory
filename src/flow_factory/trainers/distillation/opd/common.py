@@ -25,11 +25,17 @@ checkpoint in a named-parameter snapshot using the adapter primitives in
 
 from __future__ import annotations
 
+import copy
 import os
-from typing import TYPE_CHECKING, Dict, List, Mapping, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Literal, Mapping, Optional, Tuple
 
 import torch
 
+from ....models.full_parameter_loading import (
+    detect_teacher_checkpoint_type,
+    load_full_teacher_snapshot,
+    load_merged_lora_teacher_snapshot,
+)
 from ....samples import ComponentTimes, LatentState, MultiModalStepOutput
 from ....utils.base import to_broadcast_tensor
 from ....utils.logger_utils import setup_logger
@@ -650,57 +656,140 @@ def compute_structured_distillation_loss(
     return per_sample_loss
 
 
+EXTERNAL_TEACHER_CHILD_KIND = "external_teacher_fingerprint"
+EXTERNAL_TEACHER_CHILD_VERSION = 1
+_EXTERNAL_TEACHER_CHILD_KEYS = frozenset({"kind", "version", "teacher_name", "fingerprint"})
+
+
+class ExternalSnapshotIdentityChild:
+    """Lightweight checkpoint child locking an immutable external teacher's fingerprint.
+
+    Instead of duplicating multi-gigabyte frozen full-model teacher weights inside every
+    training-state checkpoint, DiffusionOPD stores this tiny JSON-only fingerprint child
+    and reloads the external teacher from disk on resume, failing fast before mutating
+    student or optimizer state if any source file or schema drifted.
+    """
+
+    def __init__(self, teacher_name: str, external_fingerprint: Mapping[str, Any]) -> None:
+        if not isinstance(teacher_name, str) or not teacher_name:
+            raise ValueError(f"expected non-empty teacher_name, received {teacher_name!r}")
+        if not isinstance(external_fingerprint, Mapping):
+            raise TypeError(
+                "expected mapping external_fingerprint, received "
+                f"{type(external_fingerprint).__name__}"
+            )
+        self.teacher_name = teacher_name
+        self.external_fingerprint: Dict[str, Any] = copy.deepcopy(dict(external_fingerprint))
+
+    def state_dict(self) -> Dict[str, Any]:
+        """Return the serializable fingerprint identity payload."""
+        return {
+            "kind": EXTERNAL_TEACHER_CHILD_KIND,
+            "version": EXTERNAL_TEACHER_CHILD_VERSION,
+            "teacher_name": self.teacher_name,
+            "fingerprint": copy.deepcopy(self.external_fingerprint),
+        }
+
+    def validate_state_dict(self, state_dict: Mapping[str, Any]) -> None:
+        """Verify that the checkpoint's recorded external teacher matches the loaded files."""
+        if not isinstance(state_dict, Mapping):
+            raise TypeError(
+                f"expected mapping state_dict for external teacher {self.teacher_name!r}, "
+                f"received {type(state_dict).__name__}"
+            )
+        if frozenset(state_dict) != _EXTERNAL_TEACHER_CHILD_KEYS:
+            raise ValueError(
+                f"external teacher {self.teacher_name!r} checkpoint keys mismatch: expected "
+                f"{sorted(_EXTERNAL_TEACHER_CHILD_KEYS)!r}, received {sorted(state_dict)!r}"
+            )
+        if state_dict["kind"] != EXTERNAL_TEACHER_CHILD_KIND:
+            raise ValueError(
+                f"external teacher {self.teacher_name!r} expected kind "
+                f"{EXTERNAL_TEACHER_CHILD_KIND!r}, received {state_dict['kind']!r}"
+            )
+        if (
+            type(state_dict["version"]) is not int
+            or state_dict["version"] != EXTERNAL_TEACHER_CHILD_VERSION
+        ):
+            raise ValueError(
+                f"external teacher {self.teacher_name!r} expected version "
+                f"{EXTERNAL_TEACHER_CHILD_VERSION}, received {state_dict['version']!r}"
+            )
+        if state_dict["teacher_name"] != self.teacher_name:
+            raise ValueError(
+                f"external teacher checkpoint name mismatch: expected {self.teacher_name!r}, "
+                f"received {state_dict['teacher_name']!r}"
+            )
+        if state_dict["fingerprint"] != self.external_fingerprint:
+            raise ValueError(
+                f"external teacher {self.teacher_name!r} fingerprint mismatch on exact resume: "
+                "the external checkpoint files or parameter schema changed since the checkpoint "
+                f"was saved (checkpoint={state_dict['fingerprint']!r}, "
+                f"loaded={self.external_fingerprint!r})"
+            )
+
+    def load_state_dict(self, state_dict: Mapping[str, Any]) -> None:
+        """Validate the external fingerprint; weights were already loaded from disk."""
+        self.validate_state_dict(state_dict)
+
+
+def _resolve_snapshot_device(adapter: "BaseAdapter", teacher_param_device: str) -> torch.device:
+    """Resolve ``'cpu'`` or ``'cuda'`` to a concrete ``torch.device``."""
+    if teacher_param_device == "cuda":
+        accelerator = getattr(adapter, "accelerator", None)
+        if accelerator is not None and getattr(accelerator, "device", None) is not None:
+            return torch.device(accelerator.device)
+        return torch.device("cuda")
+    if teacher_param_device == "cpu":
+        return torch.device("cpu")
+    return torch.device(teacher_param_device)
+
+
 def load_teachers(
     adapter: "BaseAdapter",
     teacher_paths: List[str],
     teacher_param_device: str,
     teacher_names: Optional[List[Optional[str]]] = None,
+    teacher_checkpoint_types: Optional[List[Literal["auto", "lora", "full"]]] = None,
+    teacher_base_model_paths: Optional[List[Optional[str]]] = None,
 ) -> List[str]:
-    """Load each teacher LoRA checkpoint into a named-parameter snapshot.
+    """Load each teacher (LoRA or full-weight) into a named-parameter snapshot.
 
-    For every teacher the live student LoRA tensors are snapshotted, the
-    teacher checkpoint is loaded into the active adapter slot via
-    :meth:`BaseAdapter.load_lora_parameter_values`, captured
-    into a named snapshot via :meth:`BaseAdapter.add_named_parameters`, and the
-    student weights are then restored. Swap a teacher in at run time with
-    ``with adapter.use_named_parameters(name): ...``.
+    Supports all four ``student × teacher`` combinations as well as mixed teacher lists:
 
-    Because the values load into the student's active ``"default"`` adapter
-    slot, every teacher checkpoint MUST share the student's LoRA architecture
-    (same ``target_components`` / target modules and rank-compatible weights).
-    Incompatible checkpoints raise a clear error pointing at this constraint.
+    - ``lora student + lora teacher``: strict LoRA value import into the student's
+      adapter slot, captured as a ``trainable``-scope snapshot and restored.
+    - ``lora student + full teacher``: sharded slice read of the external full checkpoint
+      into a ``base``-scope snapshot with ``disable_adapters=True`` (zero mutation of
+      live student weights).
+    - ``full student + full teacher``: sharded slice read of the external full checkpoint
+      into an ``all``-scope snapshot (zero mutation of live student weights).
+    - ``full student + lora teacher``: sharded slice read of the base model merged with
+      the LoRA teacher's local delta slice into an ``all``-scope snapshot (zero mutation
+      of live student weights).
 
     Args:
-        adapter: Active :class:`BaseAdapter` in LoRA finetune mode with the
-            student adapter already attached.
-        teacher_paths: Local checkpoint paths or HF Hub repo ids
-            (``owner/repo[/subfolder][@revision]``, optional ``hf://`` prefix),
-            resolved via :meth:`BaseAdapter._resolve_checkpoint_path`. Must be
-            non-empty.
-        teacher_param_device: ``'cpu'`` (low VRAM, H2D copy per swap) or
-            ``'cuda'`` (on-device, LoRA-sized VRAM per teacher).
-        teacher_names: Optional snapshot names (one per path). A ``None`` entry
-            (or short list) falls back to ``'opd_teacher_{i}'``.
+        adapter: Active :class:`BaseAdapter` in ``'lora'`` or ``'full'`` finetune mode.
+        teacher_paths: Local checkpoint paths or HF Hub repo ids.
+        teacher_param_device: ``'cpu'`` or ``'cuda'`` storage device for teacher snapshots.
+        teacher_names: Optional snapshot names (one per path).
+        teacher_checkpoint_types: Optional per-teacher checkpoint format overrides
+            (``'auto'``, ``'lora'``, or ``'full'``). Defaults to ``'auto'``.
+        teacher_base_model_paths: Optional per-teacher base checkpoint paths used only
+            when merging a LoRA teacher into a full-weight student.
 
     Returns:
-        Snapshot names in the same order as ``teacher_paths`` -- the lookup
-        keys for :meth:`BaseAdapter.use_named_parameters`.
-
-    Raises:
-        ValueError: ``teacher_paths`` is empty, the adapter is not in LoRA
-            mode, or it exposes no trainable LoRA components.
-        RuntimeError: a teacher checkpoint is incompatible with the student's
-            LoRA architecture.
+        Snapshot names in the same order as ``teacher_paths``.
     """
     if not teacher_paths:
         raise ValueError(
-            f"DiffusionOPD requires at least one teacher LoRA path; got teacher_paths={teacher_paths!r}."
+            f"DiffusionOPD requires at least one teacher path; got teacher_paths={teacher_paths!r}."
         )
-    if adapter.model_args.finetune_type != "lora":
+    student_mode = adapter.model_args.finetune_type
+    if student_mode not in ("lora", "full"):
         raise ValueError(
-            "load_teachers requires the adapter to be in 'lora' finetune mode "
-            f"(teacher LoRAs load into the student's adapter slot), but "
-            f"model_args.finetune_type={adapter.model_args.finetune_type!r}."
+            "load_teachers requires model_args.finetune_type in ('lora', 'full'), received "
+            f"{student_mode!r}."
         )
 
     target_components: List[str] = [
@@ -708,7 +797,7 @@ def load_teachers(
     ]
     if not target_components:
         raise ValueError(
-            "Adapter has no trainable LoRA components; expected at least one entry with "
+            "Adapter has no trainable components; expected at least one entry with "
             f"non-empty modules in target_module_map={adapter.target_module_map!r}."
         )
 
@@ -719,13 +808,113 @@ def load_teachers(
             if teacher_names and i < len(teacher_names) and teacher_names[i]
             else f"opd_teacher_{i}"
         )
-        _load_one_teacher(adapter, name, path, target_components, teacher_param_device)
+        checkpoint_type: Literal["auto", "lora", "full"] = (
+            teacher_checkpoint_types[i]
+            if teacher_checkpoint_types and i < len(teacher_checkpoint_types)
+            else "auto"
+        )
+        base_model_path = (
+            teacher_base_model_paths[i]
+            if teacher_base_model_paths and i < len(teacher_base_model_paths)
+            else None
+        )
+        load_one_configured_teacher(
+            adapter,
+            name=name,
+            path=path,
+            target_components=target_components,
+            device=teacher_param_device,
+            checkpoint_type=checkpoint_type,
+            base_model_path=base_model_path,
+        )
         names.append(name)
 
     logger.info(
         f"Loaded {len(names)} DiffusionOPD teacher(s): {names} (device={teacher_param_device!r})."
     )
     return names
+
+
+def load_one_configured_teacher(
+    adapter: "BaseAdapter",
+    *,
+    name: str,
+    path: str,
+    target_components: List[str],
+    device: str,
+    checkpoint_type: Literal["auto", "lora", "full"] = "auto",
+    base_model_path: Optional[str] = None,
+) -> None:
+    """Resolve and load one teacher checkpoint according to student and teacher modes."""
+    resolved_path = adapter._resolve_checkpoint_path(path)
+    resolved_kind = detect_teacher_checkpoint_type(
+        adapter,
+        resolved_path,
+        target_components,
+        requested=checkpoint_type,
+    )
+    student_mode = adapter.model_args.finetune_type
+    snapshot_device = _resolve_snapshot_device(adapter, device)
+
+    if student_mode == "lora" and resolved_kind == "lora":
+        if base_model_path is not None:
+            raise ValueError(
+                f"teacher {name!r}: base_model_path is only used when merging a LoRA teacher "
+                "into a full-weight student"
+            )
+        _load_one_teacher(adapter, name, resolved_path, target_components, device)
+        return
+
+    if resolved_kind == "full":
+        if base_model_path is not None:
+            raise ValueError(
+                f"teacher {name!r}: base_model_path is invalid for a full-weight teacher checkpoint"
+            )
+        parameter_scope: Literal["base", "all"] = "base" if student_mode == "lora" else "all"
+        snapshot = load_full_teacher_snapshot(
+            adapter,
+            resolved_path,
+            target_components,
+            snapshot_device=snapshot_device,
+            parameter_scope=parameter_scope,
+        )
+        adapter.add_named_parameters_from_values(
+            name=name,
+            tensors=snapshot.tensors,
+            target_components=list(snapshot.components),
+            device=snapshot_device,
+            parameter_scope=snapshot.parameter_scope,
+            disable_adapters=snapshot.disable_adapters,
+            external_fingerprint=snapshot.fingerprint,
+            overwrite=True,
+        )
+        return
+
+    # student_mode == "full" and resolved_kind == "lora"
+    raw_base = base_model_path or adapter.model_args.model_name_or_path
+    if not raw_base:
+        raise ValueError(
+            f"teacher {name!r}: merging a LoRA teacher into a full-weight student requires "
+            "either teacher.base_model_path or model.model_name_or_path"
+        )
+    resolved_base = adapter._resolve_checkpoint_path(raw_base)
+    snapshot = load_merged_lora_teacher_snapshot(
+        adapter,
+        resolved_path,
+        resolved_base,
+        target_components,
+        snapshot_device=snapshot_device,
+    )
+    adapter.add_named_parameters_from_values(
+        name=name,
+        tensors=snapshot.tensors,
+        target_components=list(snapshot.components),
+        device=snapshot_device,
+        parameter_scope=snapshot.parameter_scope,
+        disable_adapters=False,
+        external_fingerprint=snapshot.fingerprint,
+        overwrite=True,
+    )
 
 
 def _load_one_teacher(

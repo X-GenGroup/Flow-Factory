@@ -86,16 +86,12 @@ def _documented_model_algorithm_exceptions() -> dict[tuple[str, str], Orthogonal
 
 
 def _documented_finetune_exceptions() -> dict[tuple[str, str], OrthogonalityException]:
-    """Return every sanctioned (trainer_type, finetune_type) pre-load rejection."""
-    return {
-        ("diffusion-opd", "full"): OrthogonalityException(
-            error_match=r"requires model\.finetune_type='lora'",
-            reason=(
-                "DiffusionOPD loads teacher LoRA checkpoints directly into the student's "
-                "LoRA adapter slot and therefore requires LoRA fine-tuning."
-            ),
-        ),
-    }
+    """Return every sanctioned (trainer_type, finetune_type) pre-load rejection.
+
+    All 19 registered algorithms compose with both ``lora`` and ``full`` fine-tuning
+    with zero exceptions.
+    """
+    return {}
 
 
 def _minimal_preload_config(
