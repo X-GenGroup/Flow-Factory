@@ -91,7 +91,9 @@ def _train_with_masks(trainer, *, capture_gradients=False):
     stop_range = trainer.training_args.drtune_stop_step_range
 
     def observed_forward(**kwargs):
-        calls.append((kwargs["prediction_gradients"], kwargs["return_fields"]))
+        state = kwargs["state"]
+        input_requires_grad = any(tensor.requires_grad for tensor in state.components.values())
+        calls.append((torch.is_grad_enabled(), input_requires_grad, kwargs["return_fields"]))
         return forward(**kwargs)
 
     def observed_endpoint(*args):
@@ -103,12 +105,10 @@ def _train_with_masks(trainer, *, capture_gradients=False):
             assert count == 4
         else:
             assert stop_range[0] <= count <= stop_range[1]
-        assert [fields for _, fields in calls] == [("next_latents",)] * (count - 1) + [
-            ("next_latents",) if stop_range is None else ("velocity",)
-        ]
-        selected = [i for i, (mode, _) in enumerate(calls) if mode == "parameters"]
+        assert all(not input_grad for _, input_grad, _ in calls)
+        assert [fields for _, _, fields in calls] == [("velocity",)] * count
+        selected = [i for i, (grad_enabled, _, _) in enumerate(calls) if grad_enabled]
         assert len(selected) == 2 and selected[1] - selected[0] == count // 2
-        assert all(mode in ("parameters", "none") for mode, _ in calls)
         masks.append([count, *selected])
         calls.clear()
         return endpoint, metrics

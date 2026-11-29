@@ -334,6 +334,31 @@ content_rules:
     facets: [objective, runtime_state]
     reason: The algorithm composes inherited behavior, snapshots, or custom feedback semantics.
   - glob: "src/flow_factory/trainers/**/*.py"
+    pattern: "(\\bmodel_type\\b\\s*(?:\\.lower\\(\\)\\s*)?(?:==|!=|\\bin\\b|\\bnot\\s+in\\b)|\\.components\\s*\\[\\s*[\"']latent[\"']\\s*\\])"
+    profile: R2
+    facets: [objective, execution]
+    reason: "Model-family gates or hard-coded single-component latent keys break default four-axis orthogonality (constraints.md #11a) unless explicitly validated, documented, and tested."
+  - glob: "src/flow_factory/trainers/rl/**/*.py"
+    pattern: "(\\bfinetune_type\\b\\s*(?:==|!=|\\bin\\b|\\bnot\\s+in\\b)|DistributedType\\.(?:DEEPSPEED|FSDP|MULTI_GPU)|effective_(?:tensor|context)_parallel_size)"
+    profile: R2
+    facets: [objective, distributed, execution]
+    reason: "Leaf-trainer finetune, backend, or TP/CP gates break four-axis orthogonality (constraints.md #11a) unless explicitly validated pre-load, documented, and registered in test_execution_contracts.py."
+  - glob: "src/flow_factory/trainers/offline/**/*.py"
+    pattern: "(\\bfinetune_type\\b\\s*(?:==|!=|\\bin\\b|\\bnot\\s+in\\b)|DistributedType\\.(?:DEEPSPEED|FSDP|MULTI_GPU)|effective_(?:tensor|context)_parallel_size)"
+    profile: R2
+    facets: [objective, distributed, execution]
+    reason: "Leaf-trainer finetune, backend, or TP/CP gates break four-axis orthogonality (constraints.md #11a) unless explicitly validated pre-load, documented, and registered in test_execution_contracts.py."
+  - glob: "src/flow_factory/trainers/distillation/**/*.py"
+    pattern: "(\\bfinetune_type\\b\\s*(?:==|!=|\\bin\\b|\\bnot\\s+in\\b)|DistributedType\\.(?:DEEPSPEED|FSDP|MULTI_GPU)|effective_(?:tensor|context)_parallel_size)"
+    profile: R2
+    facets: [objective, distributed, execution]
+    reason: "Leaf-trainer finetune, backend, or TP/CP gates break four-axis orthogonality (constraints.md #11a) unless explicitly validated pre-load, documented, and registered in test_execution_contracts.py."
+  - glob: "src/flow_factory/hparams/training_args/**/*.py"
+    pattern: "(\\bmodel_type\\b\\s*(?:\\.lower\\(\\)\\s*)?(?:==|!=|\\bin\\b|\\bnot\\s+in\\b)|\\bfinetune_type\\b\\s*(?:==|!=|\\bin\\b|\\bnot\\s+in\\b)|effective_(?:tensor|context)_parallel_size)"
+    profile: R2
+    facets: [objective, execution]
+    reason: "Restricting training arguments by model_type, finetune_type, or TP/CP size requires an explicit, fail-fast, documented four-axis exception (constraints.md #11a)."
+  - glob: "src/flow_factory/trainers/**/*.py"
     pattern: "def (_run_training_step|generate_samples|sample_batch|_algorithm_runtime_child_names|runtime_execution_identity_payload|_role_update_plan|_declare_model_variants|_prepare_reward_optimization_overlap|_optimize_reward_overlap_tile|_finalize_reward_optimization_overlap)\\b"
     profile: R3
     facets: [execution, runtime_state]

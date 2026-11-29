@@ -217,6 +217,15 @@ class DiffusionOPDTrainingArguments(TrainingArguments):
             if teacher.guidance_scale is not None:
                 teacher.guidance_scale = float(teacher.guidance_scale)
 
+    def validate_configuration(self, args: Any) -> None:
+        """Fail fast before model loading when DiffusionOPD's LoRA-teacher contract is violated."""
+        if args.model_args.finetune_type != "lora":
+            raise ValueError(
+                "DiffusionOPD loads teacher LoRA checkpoints into the student's LoRA adapter "
+                "slot and requires model.finetune_type='lora', received "
+                f"{args.model_args.finetune_type!r}"
+            )
+
     def get_preprocess_guidance_scale(self) -> float:
         """Encode negative prompts if the student OR any teacher uses CFG > 1.
 

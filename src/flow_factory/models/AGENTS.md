@@ -10,3 +10,6 @@ for shared model infrastructure.
   packed batches, caches, or backend capabilities raise the profile.
 - Changes to `abc.py`, `runtime/`, `trajectory_bridge/`, or shared loading are R4 candidates.
 - Preserve train-inference parity and fail unsupported capabilities before heavyweight loading.
+- Compose orthogonally across all algorithms, `lora`/`full`, `DDP`/`FSDP2`/`ZeRO-2`, and shared
+  `TP`/`SP`/`CP` hooks by default (`constraints.md #11a`); any genuine exception must fail fast
+  pre-load, be documented, and be tested in `tests/hparams/test_execution_contracts.py`.

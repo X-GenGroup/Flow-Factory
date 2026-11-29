@@ -19,7 +19,17 @@ Decide before implementation:
 - legacy single-component or structured multi-component trajectory;
 - online-only or lossless SFT/offline-DPO output-state support;
 - class-level I/O superset and any checkpoint-realized specialization;
-- supported finetune types, batch semantics, dtype policy, and FSDP2 capabilities.
+- supported finetune types, batch semantics, dtype policy, and FSDP2 capabilities;
+- **four-axis orthogonality (`constraints.md #11a`)**: plan full compatibility with every
+  registered trainer (coupled SDE, decoupled forward-process, distillation, differentiable
+  feedback, and offline dataset trainers), `lora` and `full` fine-tuning, standard backends
+  (`DDP`, `FSDP2`, `DeepSpeed ZeRO-1/2`), and shared `TP`/`SP`/`CP` parallelism via the shared
+  bridge, `offline_training_forward_overrides`, `differentiable_decode_fields`, output-codec, and
+  parallelism hooks (`tensor_parallel_plan`, `sequence_parallel_plan`,
+  `context_parallel_capability`, `validate_context_parallel_module`,
+  `compose_context_parallel_sequence_boundaries`, `supports_sharded_target_materialization`). For
+  any genuine exception, specify the pre-load capability blocker, its actionable error reason, and
+  its user-facing documentation.
 
 Study a reference by contract rather than name alone: Flux/SD3 for classic image pipelines, Wan for
 conditioned video, LTX2 for structured AV, MiniMax H3 for modular ordered AV, and Bagel/SenseNova for
@@ -172,11 +182,16 @@ batch limits, geometry, rates, and intentionally unsupported paths.
 - LoRA/full and model-only checkpoint round trips only for finetune types claimed.
 - One complete SFT epoch and offline-DPO epoch for every declared offline I/O mode, including exact
   geometry and prepared-condition reuse.
+- Cross-registry algorithm compatibility matrix (`tests/hparams/test_execution_contracts.py`):
+  every registered trainer admits the new adapter pre-load, or any documented exception fails fast
+  before weights load with an actionable reason.
 - An online-only adapter's offline selection fails before heavyweight loading.
 - Registry and example parsing tests. Run `/ff-review` before commit.
 
 ## Common Failures
 
+- Missing cross-algorithm bridge hooks or failing lazily after weight load on an unsupported
+  algorithm instead of declaring an explicit pre-load blocker (`constraints.md #11a`).
 - Membership through adapter attributes, eager materialization of all lazy specs, or alias double
   movement.
 - Preparing components outside the bundle or dropping repeated-block wrap metadata.

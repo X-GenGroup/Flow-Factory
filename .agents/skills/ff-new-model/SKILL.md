@@ -33,6 +33,16 @@ Run `python3 ../../../scripts/agent_scope.py --base origin/main --intent new-mod
 
 ## Required Boundaries
 
+**Four-axis orthogonality (`constraints.md #11a`)**: A new or extended model adapter MUST compose
+orthogonally across **all registered algorithms** (coupled, decoupled, distillation, differentiable
+feedback, offline), **both `lora` and `full`**, **all standard backends (`DDP`, `FSDP2`,
+`DeepSpeed ZeRO-1/2`)**, and **shared `TP`/`SP`/`CP` parallelism** by implementing the shared
+trajectory/bridge, forward-override, output-codec, differentiable-decode, and parallelism hooks
+(`tensor_parallel_plan`, `sequence_parallel_plan`, `context_parallel_capability`,
+`validate_context_parallel_module`, `compose_context_parallel_sequence_boundaries`,
+`supports_sharded_target_materialization`). Any genuine exception MUST fail fast pre-load with an
+actionable reason, be documented, and be verified in `tests/hparams/test_execution_contracts.py`.
+
 Implement the four abstract methods, preserve train-inference parity, declare component ownership,
 register the adapter, and add only the examples and docs for modes actually supported. Offline
 support requires a lossless `PipelineIOContract`, declaration-only output codec and condition

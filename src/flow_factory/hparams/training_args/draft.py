@@ -27,7 +27,6 @@ class DRaFTTrainingArguments(TrainingArguments):
     """Differentiate the last K contiguous Euler flow steps."""
 
     execution_contract: ClassVar[ExecutionContract] = DIFFERENTIABLE_REWARD_EXECUTION_CONTRACT
-    reward_gradient_fields: ClassVar[tuple[str, ...]] = ("image",)
     trainer_type: Literal["draft"] = "draft"
     group_size: int = 1
     ema_decay: float = 0.0
@@ -37,7 +36,7 @@ class DRaFTTrainingArguments(TrainingArguments):
     )
 
     def validate_configuration(self, args: "Arguments") -> None:
-        """Validate the first SD3.5 Euler ODE composition before loading."""
+        """Validate Euler ODE reward-gradient requirements before model loading."""
         steps = self.draft_backprop_steps
         if type(steps) is not int or not 1 <= steps <= self.num_inference_steps:
             raise ValueError(
@@ -45,14 +44,23 @@ class DRaFTTrainingArguments(TrainingArguments):
             )
         if args.scheduler_args.dynamics_type != "ODE":
             raise ValueError("DRaFT-K requires scheduler.dynamics_type='ODE'")
-        if args.model_args.model_type.lower() != "sd3-5":
-            raise ValueError("DRaFT-K currently supports the SD3.5 adapter")
-        if "vae" in args.model_args.target_components:
-            raise ValueError("DRaFT-K requires a frozen VAE")
         if args.acceleration_args.rollout:
             raise ValueError("DRaFT-K requires matching generation and differentiable sampling")
-        if (
-            args.parallelism_args.effective_tensor_parallel_size > 1
-            or args.parallelism_args.effective_context_parallel_size > 1
-        ):
-            raise ValueError("DRaFT-K currently requires a data-only topology")
+        # Circular import: models.abc imports hparams.
+        from ...models.registry import get_model_adapter_class
+
+        adapter_cls = get_model_adapter_class(args.model_args.model_type)
+        targeted_decoders = set(args.model_args.target_components).intersection(
+            adapter_cls.differentiable_decode_modules
+        )
+        if targeted_decoders:
+            raise ValueError(
+                f"DRaFT-K requires frozen decoders, targeted={sorted(targeted_decoders)}"
+            )
+
+    def get_reward_gradient_fields(self, args: "Arguments") -> tuple[str, ...]:
+        """Use the selected adapter's qualified differentiable media fields."""
+        # Circular import: models.abc imports hparams.
+        from ...models.registry import get_model_adapter_class
+
+        return get_model_adapter_class(args.model_args.model_type).differentiable_decode_fields

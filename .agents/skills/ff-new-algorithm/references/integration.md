@@ -165,6 +165,35 @@ Offline optimization must:
 
 Evaluation remains generation-based.
 
+## 3a. Four-Axis Orthogonality (Models, Backends, Finetune & Parallelism)
+
+Per `constraints.md #11a`, every new algorithm MUST compose orthogonally across all registered
+models, `lora`/`full`, `DDP`/`FSDP2`/`DeepSpeed ZeRO-1/2`, and `TP`/`SP`/`CP` by default:
+
+- **Models**: Read states and schedules through `adapter.get_terminal_state`,
+  `adapter.get_replay_step`, `StructuredTrajectory` (with legacy `timesteps` fallback), and
+  `adapter.build_training_component_times` / `adapter.add_forward_process_noise`. Iterate
+  `adapter.trajectory_component_order` instead of hard-coding `"latent"`; broadcast per-sample
+  scalars with `reshape(B, *([1] * (tensor.ndim - 1)))` to support 3D/4D/5D latents. Reduce losses
+  with `adapter.reduce_component_latent_values` or `adapter.reduce_latent_values` passing
+  `state=...` so `active_masks` are respected. Respect `adapter.flow_velocity_direction` (`"noise"`
+  vs `"data"`) and `adapter.differentiable_decode_fields`/`differentiable_decode_modules`.
+- **Finetune & Backends**: Pass model conditioning through `replay_forward_kwargs` /
+  `training_forward_kwargs` and `adapter.offline_training_forward_overrides`; wrap multi-pass
+  guidance forwards with `composed_forward` under DDP; do not eagerly read lazy checkpoint-backed
+  slices in `full` mode; reuse `ModelBundle` / `ComponentVariantRegistry` /
+  `RoleOptimizationCoordinator` and do not add trainer-local `DistributedType` or `finetune_type`
+  gates.
+- **Parallelism (`TP`/`SP`/`CP`)**: Declare `context_parallel_training_capability` directly on the
+  trainer class, route full-output loss backward through `self._backward_full_output_loss(loss)`,
+  use logical-DP / sample-identity RNG helpers (`constraints.md #18b`), and do not reject
+  `effective_tensor_parallel_size > 1` or `effective_context_parallel_size > 1` in leaf code.
+- **Documented exceptions only**: If a genuine algorithmic constraint restricts supported models,
+  finetune modes, backends, or parallelism, reject unsupported combinations during pre-load
+  validation (`validate_configuration` or `validate_adapter_class_execution_contract`) with an
+  actionable reason, document the boundary in `guidance/training/algorithms.md`, and register the
+  exception in `tests/hparams/test_execution_contracts.py`.
+
 ## 4. Register the Trainer
 
 Add the canonical lazy path to `_TRAINER_REGISTRY` in `trainers/registry.py`. Registry keys are
@@ -213,13 +242,17 @@ Create `examples/{algorithm}/{finetune_type}/{model_type}/default.yaml`:
 ## 7. Verification
 
 - Trainer/argument registries resolve and their contracts match before heavyweight loading.
+- Cross-registry model compatibility matrix (`tests/hparams/test_execution_contracts.py`): every
+  registered model is admitted pre-load, or any documented exception fails fast with its expected
+  reason before weights load.
 - Hook validation selects `optimize` or `optimize_batch` correctly.
 - Run at least two complete acquisition cycles; for dataset mode, test clean exhaustion and a failed
   batch that must not advance `data_epoch`.
-- Verify numerical objective invariants and legacy/structured state when applicable.
+- Verify numerical objective invariants across 3D/4D/5D tensors, legacy/structured AV state,
+  `active_masks`, and `lora`/`full` when supported.
 - Verify model-only save/load and exact-state resume when state semantics change.
-- Test at least two adapters when the objective is model-neutral; dataset algorithms require an
-  offline-capable adapter.
+- Test representative adapters across distinct families/modalities (image, video, and joint AV)
+  when the objective is model-neutral; dataset algorithms require an offline-capable adapter.
 - Cover DDP and an affected sharded backend. Multi-role changes cover DDP/ZeRO-2/FSDP2; Muon adds
   positive DDP/FSDP2 and early negative availability/DeepSpeed/FSDP1 cases.
 - Run `/ff-review` before commit.
@@ -227,6 +260,10 @@ Create `examples/{algorithm}/{finetune_type}/{model_type}/default.yaml`:
 ## Common Failures
 
 - Missing or mismatched argument/trainer `execution_contract` or `paradigm`.
+- Hard-coding a single `model_type`, `"latent"` component key, or 4D latent shape without a
+  validated, documented exception (`constraints.md #11a`), or failing only after weights load.
+- Eagerly reading checkpoint-backed full-model slices during variant initialization, or calling
+  multi-guidance forwards under DDP without `composed_forward`.
 - Overriding `start()`, manually advancing progress, or duplicating `_initialization()`.
 - Inferring online/offline behavior from a batch or using `optimize()` for finite data.
 - Calling adapter inference directly while losing source, reward, or acceleration invariants.

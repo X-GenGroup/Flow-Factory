@@ -37,22 +37,26 @@ owners:
     reason: Verify the noise shift, timestep range and per-sample geometry in shared training samplers.
   - paths: [src/flow_factory/hparams/training_args/drtune.py, src/flow_factory/trainers/rl/drtune.py,
             examples/drtune/**, tests/trainers/test_drtune.py, tests/distributed/test_drtune_training.py]
-    requires: [algorithm.drtune.contracts, algorithm.drtune.ddp, algorithm.drtune.fsdp2]
-    reason: Sparse Euler gradients, early projection, rank-consistent selection and continuation need CPU, DDP and FSDP2 proofs.
-  - paths: [src/flow_factory/trainers/common/euler_reward.py]
-    requires: [algorithm.drtune.contracts, algorithm.drtune.ddp, algorithm.drtune.fsdp2, algorithm.draft.contracts,
-               algorithm.draft.ddp, algorithm.draft.fsdp2]
-    reason: Shared terminal acquisition and backward entry points serve both Euler reward trainers.
+    requires: [algorithm.drtune.contracts, algorithm.drtune.ddp, algorithm.drtune.fsdp2,
+               algorithm.euler_reward.models_and_backends, algorithm.euler_reward.joint_tp_cp]
+    reason: Sparse Euler gradients, early projection, rank-consistent selection, multi-model/backend closure, and TP/SP/CP need CPU, DDP, ZeRO-2, and FSDP2 proofs.
+  - paths: [src/flow_factory/trainers/common/euler_reward.py, tests/distributed/test_euler_reward_models.py]
+    requires: [algorithm.drtune.contracts, algorithm.drtune.ddp, algorithm.drtune.fsdp2,
+               algorithm.draft.contracts, algorithm.draft.ddp, algorithm.draft.fsdp2,
+               algorithm.euler_reward.models_and_backends, algorithm.euler_reward.joint_tp_cp]
+    reason: Shared Euler acquisition, multi-component unrolling, and backward entry points serve both DRaFT-K and DRTune across all models, backends, and TP/SP/CP.
   - paths: [src/flow_factory/hparams/training_args/draft.py, src/flow_factory/trainers/rl/draft.py,
             examples/draft/**, tests/trainers/test_draft.py, tests/distributed/test_draft_training.py]
-    requires: [algorithm.draft.contracts, algorithm.draft.ddp, algorithm.draft.fsdp2]
-    reason: Verify the independent suffix derivative, the native endpoint, and prepared policy updates.
+    requires: [algorithm.draft.contracts, algorithm.draft.ddp, algorithm.draft.fsdp2,
+               algorithm.euler_reward.models_and_backends, algorithm.euler_reward.joint_tp_cp]
+    reason: Verify the independent suffix derivative, native endpoint, multi-model/backend closure, and TP/SP/CP prepared policy updates.
   - paths: [src/flow_factory/hparams/training_args/itdm.py, src/flow_factory/trainers/rl/itdm.py,
             src/flow_factory/scheduler/dpmpp_multistep.py, examples/itdm/**, tests/trainers/test_itdm.py,
-            tests/trainers/test_itdm_dpm.py]
-    requires: [algorithm.itdm.contracts, algorithm.itdm.cp, optimization.full_output_backward]
-    reason: iTDM owns the online DSM fit, detached reward revision, TTUR cadence and the SD3.5-only
-      DPM++ 2M rollout; verify the objective, recipes and solver parity with the role backward path.
+            tests/trainers/test_itdm_dpm.py, tests/distributed/test_itdm_models.py]
+    requires: [algorithm.itdm.contracts, algorithm.itdm.cp, algorithm.itdm.models, optimization.full_output_backward]
+    reason: iTDM owns the online DSM fit, detached reward revision, multi-modal masking, TTUR cadence
+      and the SD3.5-only DPM++ 2M rollout; verify the objective, recipes, model-agnostic GPU lifecycles
+      and solver parity with the role backward path.
   - paths: [src/flow_factory/trainers/common/reward_gradient.py]
     requires: [algorithm.draft.contracts, algorithm.refl.contracts]
     reason: Both differentiable trainers resolve reward sources and scorer identities through this owner.
@@ -174,10 +178,11 @@ owners:
   - paths: [src/flow_factory/hparams/__init__.py,
             src/flow_factory/hparams/training_args/__init__.py,
             src/flow_factory/hparams/training_args/_registry.py,
-            src/flow_factory/trainers/registry.py]
+            src/flow_factory/trainers/registry.py,
+            src/flow_factory/models/registry.py]
     symbols: ['<module>']
     requires: [repository.consistency, execution.contracts, optimization.full_output_backward]
-    reason: Registration/export declarations must agree across all resolved trainers and arguments;
+    reason: Registration/export declarations must agree across all resolved trainers, models and arguments;
       changed resolver functions remain separate unmapped owners requiring review.
   - paths: [src/flow_factory/logger/**, src/flow_factory/hparams/log_args.py, tests/logger/**]
     requires: [logging.contracts]
@@ -959,6 +964,7 @@ owners:
     requires: [precision.compute, precision.wan_sft]
     reason: Model-declared operation precision must preserve autocast/autograd, variant ownership and complete Wan training updates.
   - paths: [.agents/**, .cursor/**, .claude/**, AGENTS.md, CLAUDE.md,
+            src/flow_factory/**/AGENTS.md,
             scripts/agent_*.py, scripts/*validation*.py, scripts/validate_*.py,
             scripts/check_*.py, scripts/audit_docstrings.py, scripts/query_fix_patterns.py,
             scripts/repo_checks/**, scripts/quality.py, requirements/quality.txt,
@@ -982,9 +988,10 @@ owners:
     requires: [parallel.tp_parity, parallel.sp_parity, geometry.logical_samples,
                distributed.collective_order, feedback.tp_agreement]
     reason: Shared tensor layouts affect every adapter, logical group, and collective lifecycle.
-  - paths: [src/flow_factory/contracts/execution.py, src/flow_factory/trainers/execution.py]
+  - paths: [src/flow_factory/contracts/execution.py, src/flow_factory/trainers/execution.py,
+            tests/hparams/test_execution_contracts.py]
     requires: [execution.contracts]
-    reason: Preserve online/offline acquisition and feedback execution boundaries.
+    reason: Preserve online/offline acquisition and feedback execution boundaries, and cross-registry model-algorithm admission contracts.
   - paths: [src/flow_factory/trainers/role_optimization.py, src/flow_factory/trainers/multirole/**,
             src/flow_factory/optimizer/**]
     requires: [roles.isolation, roles.isolation.ddp, roles.isolation.zero2, roles.isolation.fsdp2,

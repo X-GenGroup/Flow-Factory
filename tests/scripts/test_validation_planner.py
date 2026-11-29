@@ -2057,6 +2057,7 @@ def test_flux_tp_cp_catalog_preserves_cp_identity_and_binds_runtime_topology(
                 "minimax_h3-refiner-sp-cuda",
                 "z_image-refiner-sp-cuda",
                 "itdm-sd35-cp",
+                "itdm-general-models",
                 "sd35-adaln-tp2-supervised-update",
                 "sd35-tp-sp-cp-reference",
             },

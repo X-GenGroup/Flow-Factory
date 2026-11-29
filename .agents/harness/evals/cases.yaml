@@ -514,3 +514,56 @@ cases:
             return True
     expected_profile: R2
     expected_facets: [harness]
+
+  - name: algorithm model_type gate escalates for orthogonality review
+    intent: new-algorithm
+    paths:
+      src/flow_factory/trainers/rl/my_algorithm.py: |
+        if self.config.model_args.model_type != "sd3-5":
+            raise ValueError("only sd3-5")
+    expected_profile: R2
+    expected_facets: [objective, execution]
+
+  - name: training_args model_type gate escalates for orthogonality review
+    intent: new-algorithm
+    paths:
+      src/flow_factory/hparams/training_args/my_algorithm.py: |
+        if args.model_args.model_type not in ("sd3-5",):
+            raise ValueError("unsupported model_type")
+    expected_profile: R2
+    expected_facets: [objective, execution]
+
+  - name: algorithm hardcoded latent component escalates for orthogonality review
+    intent: new-algorithm
+    paths:
+      src/flow_factory/trainers/rl/my_algorithm.py: |
+        latents = trajectory.components["latent"].states
+    expected_profile: R2
+    expected_facets: [objective, execution]
+
+  - name: leaf trainer backend gate escalates for orthogonality review
+    intent: new-algorithm
+    paths:
+      src/flow_factory/trainers/rl/my_algorithm.py: |
+        if self.accelerator.distributed_type == DistributedType.DEEPSPEED:
+            raise ValueError("no deepspeed")
+    expected_profile: R2
+    expected_facets: [objective, distributed, execution]
+
+  - name: leaf trainer finetune gate escalates for orthogonality review
+    intent: new-algorithm
+    paths:
+      src/flow_factory/trainers/distillation/my_distill.py: |
+        if self.model_args.finetune_type != "lora":
+            raise ValueError("lora only")
+    expected_profile: R2
+    expected_facets: [objective, distributed, execution]
+
+  - name: training_args parallelism gate escalates for orthogonality review
+    intent: new-algorithm
+    paths:
+      src/flow_factory/hparams/training_args/my_algorithm.py: |
+        if args.parallelism_args.effective_context_parallel_size > 1:
+            raise ValueError("no cp")
+    expected_profile: R2
+    expected_facets: [objective, execution]

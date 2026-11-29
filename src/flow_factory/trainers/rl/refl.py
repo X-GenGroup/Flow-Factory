@@ -31,11 +31,10 @@ from ...models.model_bundle import composed_forward
 from ...models.trajectory_bridge import resolve_replay_projection_times
 from ...models.trajectory_bridge.masks import _expand_active_mask
 from ...samples import BaseSample, LatentState
-from ...scheduler.flow_match_euler_discrete import FlowMatchEulerDiscreteSDEScheduler
-from ...scheduler.minimax_h3 import MiniMaxH3SDEScheduler
 from ...utils.trajectory_collector import compute_trajectory_indices
 from ..abc import BaseTrainer
 from ..common.context_parallel import ContextParallelTrainingCapability
+from ..common.euler_reward import validate_euler_ode_schedulers
 from ..common.forward_kwargs import replay_forward_kwargs
 from ..common.group_noise import identity_timestep_generator
 from ..common.reward_gradient import reward_source_names, scorer_identity
@@ -62,15 +61,7 @@ class ReFLTrainer(BaseTrainer):
             )
 
     def _validate_paradigm_dynamics(self) -> None:
-        scheduler = self.adapter.scheduler
-        if (
-            not isinstance(scheduler, (FlowMatchEulerDiscreteSDEScheduler, MiniMaxH3SDEScheduler))
-            or scheduler.dynamics_type != "ODE"
-        ):
-            raise ValueError(
-                f"ReFL requires an admitted flow ODE scheduler, received {type(scheduler).__name__} "
-                f"with dynamics_type={getattr(scheduler, 'dynamics_type', None)!r}"
-            )
+        validate_euler_ode_schedulers(self.adapter, algorithm_name="ReFL")
 
     def _initialize_snapshots(self) -> None:
         """Keep decoder parameters frozen while allowing gradients to its input."""

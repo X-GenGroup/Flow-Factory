@@ -44,6 +44,14 @@ Derive affected trainers, adapters, rewards, accelerators, and argument classes 
 - Keys follow canonical naming; moved/renamed classes update every registry/export.
 - Trainer and algorithm-specific arguments declare the same immutable `ExecutionContract`; users
   cannot configure its axes.
+- Four-axis orthogonality (`constraints.md #11a`): new/extended algorithms compose orthogonally
+  across all registered models, `lora`/`full`, `DDP`/`FSDP2`/`DeepSpeed ZeRO-1/2`, and shared
+  `TP`/`SP`/`CP` (`context_parallel_training_capability` + `_backward_full_output_loss`); new/
+  extended adapters implement all shared bridge, offline codec, differentiable decode, and
+  `TP`/`SP`/`CP` hooks (`tensor_parallel_plan`, `sequence_parallel_plan`,
+  `context_parallel_capability`, `supports_sharded_target_materialization`). Any genuine exception
+  fails fast pre-load with an explicit reason, is documented, and is recorded in
+  `tests/hparams/test_execution_contracts.py`.
 - Added/renamed/removed fields update all affected examples and consumers. Example paths follow the
   project convention.
 
@@ -179,6 +187,8 @@ After an authorized commit, verify the final diff and formatting. Bug fixes also
 ## Frequent Review Findings
 
 - Trainer/argument contract drift or wrong acquisition hook.
+- Unjustified model-family, `"latent"`, or 4D hard-coding in an algorithm, or a model/algorithm
+  exception missing a pre-load validation error, reason, doc note, and matrix test entry (`constraints.md #11a`).
 - Offline path invoking rollout/reward or caching supervision state.
 - Adapter capability checked only after weights load.
 - Runtime membership via `hasattr`, alias double movement, or component prepared outside the bundle.

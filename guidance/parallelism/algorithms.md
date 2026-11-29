@@ -20,8 +20,8 @@ The registry keys below are the values of `train.trainer_type`.
 | `grpo-guard` | Generated samples and runtime rewards | GRPO semantics plus the guard's additional derivative path |
 | `dppo` | Generated samples and runtime rewards | Coupled transition and policy-ratio semantics |
 | `refl` | Generated samples and differentiable rewards | Gradient through a saved-state prediction, clean projection, decoder and reward |
-| `draft` | Generated samples and differentiable rewards | Contiguous backpropagation through the final Euler steps; CP not admitted |
-| `drtune` | Generated samples and differentiable rewards | Sparse backpropagation through selected Euler steps; CP not admitted |
+| `draft` | Generated samples and differentiable rewards | Contiguous backpropagation through the final Euler steps across all models and TP/SP/CP |
+| `drtune` | Generated samples and differentiable rewards | Sparse backpropagation through selected Euler steps across all models and TP/SP/CP |
 | `art` | Generated ODE trajectories and runtime rewards | Complete rank-local endpoint groups, frozen rollout velocities and configurable replay updates; component-aware image/video and audio/video losses |
 | `nft` | Generated samples and runtime rewards | Stored old-policy state, shared replay noise and sample-level matching |
 | `awm` | Generated samples and runtime rewards | Weighted matching, old/current queries and optional reference/EMA penalties |
@@ -44,11 +44,13 @@ DMD2, TDM, TDM-R1 and iTDM keep their roles in one prepared model/optimizer bund
 separate phases. Frozen references, EMA and teacher snapshots retain their own ownership.
 Adding TP or CP does not turn these into independent data replicas or change role cadence.
 
-iTDM uses SD3.5's existing TP/SP/CP layouts with LoRA and ODE rollouts. With CP enabled, use the
-shared FSDP2, BF16, native attention and per-device batch-size requirements in the
-[configuration guide](configuration.md). The measured evidence compares CP1 against CP2 at TP1 and
-TP2 for rollout identity, reward-group routing, advantages, each role's update and a drained
-checkpoint continuation (`algorithm.itdm.cp`).
+iTDM is model-agnostic across image, video, and joint audio-video adapters (LoRA and full
+fine-tuning, ODE or SDE rollouts) and uses each adapter's declared TP/SP/CP layout. With CP
+enabled, use the shared FSDP2, BF16, native attention and per-device batch-size requirements in the
+[configuration guide](configuration.md). The measured evidence covers SD3.5 LoRA CP1 vs CP2 at TP1
+and TP2 with drained checkpoint continuation (`algorithm.itdm.cp`) as well as multi-modal AV
+(LTX-2 I2AV LoRA, MiniMax-H3 T2VA full), FLUX.1 CPS LoRA, and Wan2.1 full FSDP2 CP2
+(`algorithm.itdm.models`).
 
 ## Sampling and feedback count logical replicas
 
@@ -97,11 +99,14 @@ Exact continuation uses the recorded runtime identity and a drained acquisition 
 epoch boundary. It does not promise recovery of arbitrary in-flight reward work or continuation
 under a changed TP/CP topology. The [configuration guide](configuration.md) explains the boundary.
 
-## ReFL input-gradient training
+## Differentiable reward-gradient training (ReFL, DRaFT-K, DRTune)
 
-ReFL uses optimization-stage differentiable feedback across all 19 registered image,
-video and audiovisual adapters. The policy retains each model's existing parallel layouts.
-Reward and decoder components are replicated and frozen, with their input gradients enabled.
-Selected evidence includes native SD3.5 DDP continuation, FLUX.1 TP/SP/CP gradient controls,
-and eight-GPU LTX2 I2AV FSDP2 TP2/SP/CP2/DP2 joint video/audio training.
-See [ReFL](../training/refl.md) for model and reward modality coverage.
+ReFL, DRaFT-K, and DRTune use optimization-stage differentiable feedback across all
+19 registered image, video and audiovisual adapters. The policy retains each model's
+existing parallel layouts (TP/SP/CP and DDP/FSDP2/DeepSpeed ZeRO-1/2). Reward and
+decoder components are replicated and frozen, with their input gradients enabled.
+Selected evidence includes native SD3.5 DDP/FSDP2 continuation, FLUX.1 ZeRO-2 LoRA,
+FLUX.1 TP/SP/CP gradient controls, Wan2 T2V and MiniMax-H3 T2VA DDP Full, and
+eight-GPU LTX2 I2AV FSDP2 TP2/SP/CP2/DP2 joint video/audio training.
+See [ReFL](../training/refl.md), [DRaFT-K](../training/draft.md), and
+[DRTune](../training/drtune.md) for model and reward modality coverage.

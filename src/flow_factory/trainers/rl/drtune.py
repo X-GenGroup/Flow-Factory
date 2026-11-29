@@ -15,15 +15,29 @@
 """DRTune with a live Euler state and sparse denoiser parameter gradients."""
 
 from collections.abc import Callable
+from typing import overload
 
 import torch
-from accelerate.utils import DistributedType
 
 from ...contracts.execution import DIFFERENTIABLE_REWARD_EXECUTION_CONTRACT
+from ...data_utils.loader import coordinated_sharded_preprocessing
+from ...models.auxiliary_fsdp import (
+    prepare_reward_gradient_auxiliaries,
+    prepare_sharded_preprocessing,
+    sharded_preprocessing_roots,
+)
 from ...samples import BaseSample, LatentState, StackedSampleBatch
-from ...scheduler.flow_match_euler_discrete import FlowMatchEulerDiscreteSDEScheduler
 from ..abc import BaseTrainer
-from ..common.euler_reward import acquire_euler_inputs, optimize_euler_reward, sample_euler_endpoint
+from ..common.context_parallel import ContextParallelTrainingCapability
+from ..common.euler_reward import (
+    EulerSchedule,
+    acquire_euler_inputs,
+    detach_latent_state,
+    euler_schedule_length,
+    optimize_euler_reward,
+    sample_euler_endpoint,
+    validate_euler_ode_schedulers,
+)
 from ..common.group_noise import identity_timestep_generator
 from ..common.reward_gradient import scorer_identity
 
@@ -52,6 +66,7 @@ def sparse_training_schedule(
     return stop, spaced_training_steps(total if stop is None else stop, count, generator)
 
 
+@overload
 def unroll_sparse_sampling(
     initial: torch.Tensor,
     timesteps: torch.Tensor,
@@ -59,8 +74,43 @@ def unroll_sparse_sampling(
     advance: Callable[..., torch.Tensor],
     *,
     stop_after: int | None = None,
-) -> torch.Tensor:
+) -> torch.Tensor: ...
+
+
+@overload
+def unroll_sparse_sampling(
+    initial: LatentState,
+    timesteps: EulerSchedule,
+    selected: range,
+    advance: Callable[..., LatentState],
+    *,
+    stop_after: int | None = None,
+) -> LatentState: ...
+
+
+def unroll_sparse_sampling(
+    initial,
+    timesteps,
+    selected: range,
+    advance,
+    *,
+    stop_after: int | None = None,
+):
     """Carry the live Euler state through the sampling endpoint or clean projection."""
+    if isinstance(timesteps, EulerSchedule):
+        state = detach_latent_state(initial)
+        visited = timesteps.num_steps if stop_after is None else stop_after
+        for index in range(visited):
+            terminal = index + 1 == visited
+            step_times = timesteps.times_at(index, terminal=terminal)
+            state = advance(
+                state,
+                step_times,
+                prediction_gradients="parameters" if index in selected else "none",
+                project_clean=terminal and stop_after is not None,
+            )
+        return state
+
     latent = initial.detach()
     visited = timesteps.shape[-1] if stop_after is None else stop_after
     for index in range(visited):
@@ -82,39 +132,48 @@ class DRTuneTrainer(BaseTrainer):
 
     execution_contract = DIFFERENTIABLE_REWARD_EXECUTION_CONTRACT
     paradigm = "decoupled"
+    context_parallel_training_capability = ContextParallelTrainingCapability()
+
+    @classmethod
+    def validate_adapter_class_execution_contract(cls, adapter_cls: type) -> None:
+        """Require qualified model-owned input-gradient decoding before loading."""
+        super().validate_adapter_class_execution_contract(adapter_cls)
+        if not adapter_cls.differentiable_decode_fields:
+            raise ValueError(
+                f"DRTune requires declared input-gradient decoding, received {adapter_cls.__name__}"
+            )
 
     def _validate_paradigm_dynamics(self) -> None:
-        scheduler = self.adapter.scheduler
-        if (
-            not isinstance(scheduler, FlowMatchEulerDiscreteSDEScheduler)
-            or scheduler.dynamics_type != "ODE"
-        ):
-            raise ValueError("DRTune requires the FlowMatch Euler ODE scheduler")
-        distributed_type = self.accelerator.distributed_type
-        if distributed_type not in (
-            DistributedType.NO,
-            DistributedType.MULTI_CPU,
-            DistributedType.MULTI_GPU,
-            DistributedType.FSDP,
-        ):
-            raise ValueError("DRTune requires local, data-only DDP or FSDP2 policy execution")
-        if distributed_type == DistributedType.FSDP and not self.accelerator.is_fsdp2:
-            raise ValueError("DRTune requires FSDP2 when the FSDP policy backend is selected")
+        validate_euler_ode_schedulers(self.adapter, algorithm_name="DRTune")
 
     def runtime_execution_identity_payload(self) -> dict:
         """Bind reward revisions and the rank-consistent mask to exact resume."""
         identity = super().runtime_execution_identity_payload()
         identity["differentiable_scorers"] = scorer_identity(self.reward_models)
+        identity["differentiable_decode_fields"] = self.adapter.differentiable_decode_fields
         identity["drtune_mask"] = "rank_shared_euler_stride_uniform_offset_v1"
         if self.training_args.drtune_stop_step_range is None:
             identity["training"].pop("drtune_stop_step_range", None)
         else:
             identity["drtune_stop_rule"] = "rank_shared_uniform_prefix_clean_projection_v1"
+        if getattr(self, "_sharded_auxiliaries", ()):
+            identity["sharded_auxiliaries"] = self._sharded_auxiliaries
         return identity
 
     def _initialize_snapshots(self) -> None:
         super()._initialize_snapshots()
-        self.adapter._require_component("vae").eval().requires_grad_(False)
+        for name in self.adapter.differentiable_decode_modules:
+            self.adapter._require_component(name).eval().requires_grad_(False)
+        self._sharded_auxiliaries = prepare_reward_gradient_auxiliaries(self)
+
+    def _init_dataloader(self):
+        roots = sharded_preprocessing_roots(self.adapter)
+        if not roots:
+            return super()._init_dataloader()
+        with coordinated_sharded_preprocessing(
+            lambda: prepare_sharded_preprocessing(self.adapter, roots)
+        ):
+            return super()._init_dataloader()
 
     def sample(self) -> list[BaseSample]:
         """Acquire the same native Euler inputs as DRaFT-K."""
@@ -123,7 +182,7 @@ class DRTuneTrainer(BaseTrainer):
     def _sample_endpoint(
         self, batch: StackedSampleBatch, inner_epoch: int = 0, batch_index: int = 0
     ) -> tuple[LatentState, dict[str, int]]:
-        total = batch["timesteps"].shape[-1]
+        total = euler_schedule_length(self.adapter, batch)
         # All prepared ranks use the same call order, even with different prompts.
         generator = identity_timestep_generator(self, (batch_index,), inner_epoch)
         stop, selected = sparse_training_schedule(
@@ -133,8 +192,8 @@ class DRTuneTrainer(BaseTrainer):
             generator,
         )
 
-        def unroll(initial, timesteps, advance):
-            return unroll_sparse_sampling(initial, timesteps, selected, advance, stop_after=stop)
+        def unroll(initial: LatentState, schedule: EulerSchedule, advance):
+            return unroll_sparse_sampling(initial, schedule, selected, advance, stop_after=stop)
 
         endpoint = sample_euler_endpoint(self, batch, unroll)
         return endpoint, {
