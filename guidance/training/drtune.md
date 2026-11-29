@@ -1,9 +1,10 @@
 # DRTune
 
 DRTune uses a differentiable reward on the decoded Euler endpoint or an early
-clean estimate. It adapts the sparse stop-gradient estimator to native SD3.5
-text-to-image training.
+clean estimate. It adapts the sparse stop-gradient estimator from
 [Deep Reward Supervisions for Tuning Text-to-Image Diffusion Models](https://www.ecva.net/papers/eccv_2024/papers_ECCV/papers/10922.pdf)
+to model-agnostic Euler flow matching across all registered image, video, and
+joint audio-video adapters.
 
 ## Recipe
 
@@ -57,10 +58,16 @@ parallelism:
 
 ## Support and qualification
 
-The supported composition uses SD3.5, Euler ODE, local, data-only DDP or FSDP2
-policy execution, and replicated auxiliaries. See the
-[DRTune roadmap](../../roadmap/milestones/v0.5x-v0.6.md#p22) for the selected
-gradient, continuation and GPU qualification cases.
+DRTune composes orthogonally across all 19 registered image, video, and joint
+audio-video adapters (using each model's declared `differentiable_decode_fields`
+and `differentiable_decode_modules`, supporting `FlowMatchEulerDiscreteSDEScheduler`,
+`UniPCMultistepSDEScheduler`, and `MiniMaxH3SDEScheduler` in `ODE` mode), both
+`lora` and `full` fine-tuning, standard distributed backends (`local`, `DDP`,
+`FSDP2`, `DeepSpeed ZeRO-1/2`), and shared `TP`/`SP`/`CP` model parallelism.
+CUDA tests cover SD3.5 DDP/FSDP2, FLUX.1 ZeRO-2 LoRA, Wan2 T2V DDP Full,
+MiniMax-H3 T2VA DDP Full, LTX-2 I2AV DDP LoRA, and 8-GPU LTX-2 I2AV FSDP2
+TP2/SP/CP2/DP2. See the [DRTune roadmap](../../roadmap/milestones/v0.5x-v0.6.md#p22)
+for milestone context.
 
 ### SD3.5 Medium timing
 

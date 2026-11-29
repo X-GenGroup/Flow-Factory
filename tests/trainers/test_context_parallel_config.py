@@ -242,6 +242,8 @@ def test_concrete_registry_capabilities_do_not_leak_to_subclasses(config):
         "offline-dpo",
         "art",
         "refl",
+        "draft",
+        "drtune",
         "grpo",
         "grpo-guard",
         "dppo",
@@ -256,13 +258,10 @@ def test_concrete_registry_capabilities_do_not_leak_to_subclasses(config):
         "tdm",
         "tdm-r1",
     }
+    assert supported == set(_TRAINER_REGISTRY)
     for name in _TRAINER_REGISTRY:
         cls = get_trainer_class(name)
-        if name in supported:
-            validate_context_parallel_config(config, Wan2_T2V_Adapter, cls)
-        else:
-            with pytest.raises(ValueError, match="does not explicitly declare"):
-                validate_context_parallel_config(config, Wan2_T2V_Adapter, cls)
+        validate_context_parallel_config(config, Wan2_T2V_Adapter, cls)
 
     class CustomSFT(SFTTrainer):
         pass

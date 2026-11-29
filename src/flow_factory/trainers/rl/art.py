@@ -23,12 +23,12 @@ import torch
 from ...contracts.reward_overlap import RANK_LOCAL_REWARD_OPTIMIZATION_OVERLAP
 from ...samples import BaseSample
 from ...samples.identity import GroupKey, sample_group_key
-from ...scheduler.flow_match_euler_discrete import FlowMatchEulerDiscreteSDEScheduler
 from ...scheduler.minimax_h3 import MiniMaxH3SDEScheduler
 from ...utils.noise_schedule import flow_match_sigma
 from ...utils.trajectory_collector import compute_trajectory_indices
 from ..abc import BaseTrainer
 from ..common.context_parallel import ContextParallelTrainingCapability
+from ..common.euler_reward import validate_euler_ode_schedulers
 from ..common.forward_kwargs import reference_forward_kwargs, replay_forward_kwargs
 from .art_objective import art_objective, endpoint_guidance, reference_velocity_mse
 
@@ -58,18 +58,13 @@ class DiffusionARTTrainer(BaseTrainer):
 
     def _validate_paradigm_dynamics(self):
         """The trust metric is defined for this concrete Euler ODE convention."""
-        scheduler = self.adapter.scheduler
-        if (
-            not isinstance(scheduler, (FlowMatchEulerDiscreteSDEScheduler, MiniMaxH3SDEScheduler))
-            or scheduler.dynamics_type != "ODE"
-        ):
-            raise ValueError(
-                f"ART requires a supported Euler flow scheduler with ODE dynamics, received {type(scheduler).__name__} / {scheduler.dynamics_type}"
-            )
+        validate_euler_ode_schedulers(self.adapter, algorithm_name="ART")
 
         # Stored H3 velocity points toward data; normalize both policy and anchor
         # to dx/dsigma before applying the shared loss and virtual transition metric.
-        self._art_velocity_sign = -1.0 if isinstance(scheduler, MiniMaxH3SDEScheduler) else 1.0
+        self._art_velocity_sign = (
+            -1.0 if isinstance(self.adapter.scheduler, MiniMaxH3SDEScheduler) else 1.0
+        )
 
     def sample(self) -> list[BaseSample]:
         """Store selected states, terminal endpoints and the actual rollout velocity."""

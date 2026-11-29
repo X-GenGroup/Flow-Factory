@@ -1117,18 +1117,22 @@ networks. Its training rewards declare gradient capabilities. Read the
 
 ## DRaFT-K
 
-DRaFT-K evaluates a differentiable reward on the decoded sampling endpoint. The
-first `T - K` Euler ODE steps run without gradients and the last `K` steps
+DRaFT-K evaluates a differentiable reward on the decoded sampling endpoint across
+all registered image, video, and joint audio-video adapters (`lora` and `full`,
+`DDP`/`FSDP2`/`DeepSpeed ZeRO-1/2`, and shared `TP`/`SP`/`CP`). The first
+`T - K` Euler ODE steps run without gradients and the last `K` steps
 differentiate through each successive latent. See the [DRaFT-K guide](draft.md)
-for the SD3.5 recipe and validation scope.
+for the recipe and validation scope.
 
 ## DRTune
 
 DRTune evaluates a differentiable reward on the native Euler endpoint or a
-clean estimate projected from an earlier stop. It retains
-parameter gradients for equally spaced denoiser predictions with detached inputs,
-while Euler updates carry the live state across every visited step. See the
-[DRTune guide](drtune.md) for the SD3.5 recipe and validation scope.
+clean estimate projected from an earlier stop across all registered image, video,
+and joint audio-video adapters (`lora` and `full`, `DDP`/`FSDP2`/`DeepSpeed ZeRO-1/2`,
+and shared `TP`/`SP`/`CP`). It retains parameter gradients for equally spaced
+denoiser predictions with detached inputs, while Euler updates carry the live
+state across every visited step. See the [DRTune guide](drtune.md) for the
+recipe and validation scope.
 
 ## References
 

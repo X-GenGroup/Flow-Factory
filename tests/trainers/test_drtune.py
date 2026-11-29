@@ -224,8 +224,7 @@ def test_drtune_rejects_invalid_stop_ranges(invalid):
     ("section", "key", "value", "message"),
     [
         ("scheduler", "dynamics_type", "Flow-SDE", "requires scheduler.dynamics_type"),
-        ("model", "model_type", "flux1", "supports the SD3.5 adapter"),
-        ("model", "target_components", ["transformer", "vae"], "requires a frozen VAE"),
+        ("model", "target_components", ["transformer", "vae"], "requires frozen decoders"),
     ],
 )
 def test_drtune_admits_only_supported_paths(section, key, value, message):
@@ -233,3 +232,134 @@ def test_drtune_admits_only_supported_paths(section, key, value, message):
     raw[section][key] = value
     with pytest.raises(ValueError, match=message):
         Arguments.from_dict(raw)
+
+
+def test_drtune_model_agnostic_multicomponent_sparse_gradients():
+    """Verify model-agnostic EulerSchedule + active_masks + MiniMax-H3/FlowMatch ODE stepping."""
+    from flow_factory.samples import (
+        BaseSample,
+        ComponentTrajectory,
+        StackedSampleBatch,
+        StructuredTrajectory,
+    )
+    from flow_factory.scheduler import MiniMaxH3SDEScheduler, SchedulerGroup
+    from flow_factory.trainers.common.euler_reward import (
+        sample_euler_endpoint,
+        validate_euler_ode_schedulers,
+    )
+    from flow_factory.trainers.rl.drtune import DRTuneTrainer
+
+    video_sched = MiniMaxH3SDEScheduler(dynamics_type="ODE")
+    audio_sched = MiniMaxH3SDEScheduler(dynamics_type="ODE")
+    sigmas_v = torch.tensor([1.0, 0.7, 0.4, 0.0])
+    sigmas_a = torch.tensor([1.0, 0.6, 0.25, 0.0])
+    t_v = sigmas_v * 1000.0
+    t_a = sigmas_a * 1000.0
+    video_init = torch.tensor([[[0.5, -0.3], [0.2, 0.4]]])  # (1, 2, 2); token 0 pinned
+    audio_init = torch.tensor([[[0.1, -0.2]]])  # (1, 1, 2)
+    video_mask = torch.tensor([[False], [True]])
+    audio_mask = torch.tensor([[True]])
+    w_v = torch.nn.Parameter(torch.tensor(0.35))
+    w_a = torch.nn.Parameter(torch.tensor(-0.22))
+    seen_inputs = []
+
+    class FakeAVAdapter:
+        trajectory_component_order = ("video", "audio")
+        flow_velocity_direction = "data"
+        scheduler_group = SchedulerGroup(
+            {"video": video_sched, "audio": audio_sched}, primary_name="video"
+        )
+        scheduler = video_sched
+        latent_storage_dtype = None
+
+        def cast_latents(self, value, default_dtype=None):
+            return value.to(default_dtype) if default_dtype is not None else value
+
+        def project_velocity_to_clean_state(self, state, times, velocity):
+            return BaseAdapter.project_velocity_to_clean_state(self, state, times, velocity)
+
+        def forward_state(self, *, batch, state, times, return_fields, **kwargs):
+            seen_inputs.append(
+                (
+                    any(x.requires_grad for x in state.components.values()),
+                    torch.is_grad_enabled(),
+                    return_fields,
+                )
+            )
+            v = state.components["video"]
+            a = state.components["audio"]
+            return SimpleNamespace(
+                velocity=LatentState(
+                    {"video": w_v * v.sin() + w_v.square(), "audio": w_a * a.cos() - w_a},
+                    active_masks=state.active_masks,
+                )
+            )
+
+    adapter = FakeAVAdapter()
+    validate_euler_ode_schedulers(adapter, algorithm_name="DRTune")
+    trajectory = StructuredTrajectory(
+        components={
+            "video": ComponentTrajectory(
+                states=video_init,
+                state_index_map=torch.tensor([0, -1, -1, -1]),
+                timesteps=t_v,
+                sigmas=sigmas_v,
+                active_mask=video_mask,
+            ),
+            "audio": ComponentTrajectory(
+                states=audio_init,
+                state_index_map=torch.tensor([0, -1, -1, -1]),
+                timesteps=t_a,
+                sigmas=sigmas_a,
+                active_mask=audio_mask,
+            ),
+        },
+    )
+    batch = BaseSample.stack([BaseSample(prompt="test", trajectory=trajectory)])
+    trainer = object.__new__(DRTuneTrainer)
+    trainer.adapter = adapter
+    trainer.model_bundle = torch.nn.ParameterList([w_v, w_a])
+    trainer.training_args = SimpleNamespace(
+        __iter__=lambda self: iter(()),
+        keys=lambda: (),
+    )
+    # Minimal mapping support for {**trainer.training_args}
+    trainer.training_args = {}
+
+    endpoint = sample_euler_endpoint(
+        trainer,
+        batch,
+        lambda init, sched, adv: unroll_sparse_sampling(
+            init, sched, range(0, 3, 2), adv, stop_after=None
+        ),
+    )
+    assert seen_inputs == [
+        (False, True, ("velocity",)),
+        (False, False, ("velocity",)),
+        (False, True, ("velocity",)),
+    ]
+    # Pinned video token 0 must remain exactly unchanged and have zero gradient contribution.
+    torch.testing.assert_close(endpoint.components["video"][:, 0], video_init[:, 0])
+    loss = endpoint.components["video"].square().sum() + endpoint.components["audio"].square().sum()
+    gv, ga = torch.autograd.grad(loss, (w_v, w_a))
+    assert torch.isfinite(gv) and gv.abs() > 1e-4
+    assert torch.isfinite(ga) and ga.abs() > 1e-4
+
+    # Early clean projection on multi-component AV state also preserves masks and gradients.
+    seen_inputs.clear()
+    early = sample_euler_endpoint(
+        trainer,
+        batch,
+        lambda init, sched, adv: unroll_sparse_sampling(
+            init, sched, range(0, 2, 1), adv, stop_after=2
+        ),
+    )
+    assert seen_inputs == [
+        (False, True, ("velocity",)),
+        (False, True, ("velocity",)),
+    ]
+    torch.testing.assert_close(early.components["video"][:, 0], video_init[:, 0])
+    loss_early = early.components["video"].square().sum() + early.components["audio"].square().sum()
+    gv2, ga2 = torch.autograd.grad(loss_early, (w_v, w_a))
+    assert torch.isfinite(gv2) and gv2.abs() > 1e-4
+    assert torch.isfinite(ga2) and ga2.abs() > 1e-4

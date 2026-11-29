@@ -274,6 +274,7 @@ def _refl_trainer():
 def _euler_reward_trainer(name):
     """Exercise both Euler reward graphs through the common backward owner."""
     from flow_factory.hparams import DRaFTTrainingArguments, DRTuneTrainingArguments
+    from flow_factory.scheduler.flow_match_euler_discrete import FlowMatchEulerDiscreteSDEScheduler
 
     template, samples, parameters = _refl_trainer()
     trainer = object.__new__(get_trainer_class(name))
@@ -288,16 +289,28 @@ def _euler_reward_trainer(name):
     )
     for index, sample in enumerate(samples):
         sample.all_latents = torch.tensor([[-0.3 - index, 0.8]])
-        sample.timesteps = torch.tensor([1.0, 0.5])
+        sample.timesteps = torch.tensor([1000.0, 500.0])
     (weight,) = parameters
+    scheduler = FlowMatchEulerDiscreteSDEScheduler(dynamics_type="ODE")
 
-    def forward_state(*, state, times, prediction_gradients, **kwargs):
+    def forward_state(*, state, times, return_fields, **kwargs):
         latent = state.components["latent"]
-        delta = (times.next_timestep["latent"] - times.timestep["latent"])[:, None]
-        with torch.set_grad_enabled(torch.is_grad_enabled() and prediction_gradients != "none"):
-            prediction = weight * (latent if prediction_gradients == "full" else latent.detach())
-        return SimpleNamespace(next_state=LatentState({"latent": latent + delta * prediction}))
+        prediction = weight * latent
+        if return_fields == ("velocity",):
+            return SimpleNamespace(velocity=LatentState({"latent": prediction}))
+        stepped = scheduler.step(
+            velocity=prediction,
+            timestep=times.timestep["latent"],
+            latents=latent,
+            timestep_next=times.next_timestep["latent"],
+            compute_log_prob=False,
+            return_dict=True,
+            return_kwargs=["next_latents"],
+            noise_level=0.0,
+        ).next_latents
+        return SimpleNamespace(next_state=LatentState({"latent": stepped}))
 
+    trainer.adapter.scheduler = scheduler
     trainer.adapter.forward_state = forward_state
     trainer.adapter.cast_latents = lambda value, *, default_dtype: value.to(default_dtype)
     return trainer, samples, parameters
