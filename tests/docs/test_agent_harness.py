@@ -116,6 +116,33 @@ def test_validator_requires_docs_only_rule_and_listed_eval_paths(tmp_path: Path)
     assert any("docs_only_paths must be listed paths" in error for error in errors)
 
 
+def test_validator_enforces_model_algorithm_orthogonality_contract(tmp_path: Path) -> None:
+    """Require constraints #11a and both algorithm/model skill routers to stay aligned."""
+    _copy_harness_fixture(tmp_path)
+    algo_skill = tmp_path / ".agents/skills/ff-new-algorithm/SKILL.md"
+    algo_skill.write_text(
+        algo_skill.read_text(encoding="utf-8").replace("constraints.md #11a", "removed"),
+        encoding="utf-8",
+    )
+    model_skill = tmp_path / ".agents/skills/ff-new-model/SKILL.md"
+    model_skill.write_text(
+        model_skill.read_text(encoding="utf-8").replace("constraints.md #11a", "removed"),
+        encoding="utf-8",
+    )
+    constraints = tmp_path / ".agents/knowledge/constraints.md"
+    constraints.write_text(
+        constraints.read_text(encoding="utf-8").replace("### 11a.", "### removed."),
+        encoding="utf-8",
+    )
+    validator = _load_script("validate_agent_harness")
+
+    errors = validator.validate_harness(tmp_path)
+
+    assert any("11a four-axis orthogonality" in error for error in errors)
+    assert any("ff-new-algorithm/SKILL.md" in error and "#11a" in error for error in errors)
+    assert any("ff-new-model/SKILL.md" in error and "#11a" in error for error in errors)
+
+
 def test_scope_classifier_keeps_objective_only_algorithm_on_fast_path() -> None:
     """Keep an algorithm-local objective on R1 when it reuses every shared contract."""
     scope = _load_script("agent_scope")

@@ -54,6 +54,15 @@ For R3/R4, use a selected plan under constraint #30; risk does not prescribe a G
 
 ## Implementation Boundary
 
+**Four-axis orthogonality (`constraints.md #11a`)**: A new or extended algorithm MUST compose
+orthogonally across **all registered models** (3D/4D/5D latents, legacy and `StructuredTrajectory`
+AV, `active_masks`, noise-ward/data-ward velocities), **both `lora` and `full`**, **all standard
+backends (`DDP`, `FSDP2`, `DeepSpeed ZeRO-1/2`)**, and **shared `TP`/`SP`/`CP` parallelism**
+(declare `context_parallel_training_capability`, use `_backward_full_output_loss()` and logical-DP
+RNG helpers). Never add ad-hoc `model_type`, `"latent"`, `finetune_type`, `DistributedType`, or
+`effective_(tensor|context)_parallel_size` gates; any genuine exception MUST fail fast pre-load
+with an explicit reason, be documented, and be registered in `tests/hparams/test_execution_contracts.py`.
+
 Implement the objective in the hook selected by acquisition mode. Do not override `start()`, infer
 execution mode from batch fields, reimplement advantage communication, or push algorithm names
 into model infrastructure. Keep trainer and argument registries and class-level contracts aligned.

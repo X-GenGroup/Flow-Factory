@@ -146,6 +146,47 @@ Every runtime-reward trainer delegates advantage computation to `AdvantageProces
 with feedback `none` (`diffusion-opd`, DMD2, and TDM) bypass reward/advantage structurally; their
 no-op `prepare_feedback()` overrides are compatibility shims, not the execution mechanism.
 
+### 11a. Four-Axis Orthogonality (Algorithms × Models × Finetune/Backend × Parallelism)
+Algorithms, models, finetune/backend execution, and model parallelism (`TP`/`SP`/`CP`) are four
+orthogonal framework axes. Every registered entry must compose across all four axes by default
+through the shared framework contracts instead of adding ad-hoc trainer-local or model-local gates:
+
+- **Algorithms → Models, Finetune/Backend & Parallelism**: Every new or extended algorithm MUST
+  support **all registered model adapters**, **both `lora` and `full` fine-tuning**, **all standard
+  distributed backends (`local`, `DDP`, `FSDP2`, `DeepSpeed ZeRO-1/2`)**, and **shared `TP`/`SP`/`CP`
+  parallelism** by default:
+  - Read states, schedules, noise, and reductions through the shared trajectory bridge
+    (`get_terminal_state`, `get_replay_step`, `StructuredTrajectory`, `trajectory_component_order`,
+    `active_masks`, `flow_velocity_direction`, `offline_training_forward_overrides`,
+    `differentiable_decode_fields`/`differentiable_decode_modules`, and adapter reducers).
+  - Route distributed parameters and multi-pass forwards through the shared `ModelBundle`,
+    `ComponentVariantRegistry`, `composed_forward`, and `RoleOptimizationCoordinator` rather than
+    branching on `DistributedType` or `finetune_type` inside leaf trainers.
+  - Explicitly declare `context_parallel_training_capability` on the trainer class, route full-
+    output loss backward through `_backward_full_output_loss()`, use logical-DP/sample-identity
+    RNG helpers (`#18b`), and never gate on `effective_tensor_parallel_size` or
+    `effective_context_parallel_size` inside leaf trainers or training arguments.
+- **Models → Algorithms, Finetune/Backend & Parallelism**: Every new or extended model adapter MUST
+  work with **all registered algorithms**, **both `lora` and `full`**, **all standard backends**,
+  and **shared `TP`/`SP`/`CP` interfaces** by default:
+  - Implement the shared trajectory/bridge, `offline_training_forward_overrides`, lossless offline
+    `OutputStateCodec` + `PipelineIOContract`, and `differentiable_decode_fields` /
+    `differentiable_decode_modules` hooks.
+  - Reuse the framework's shared parallelism interfaces (`tensor_parallel_plan`,
+    `sequence_parallel_plan`, `context_parallel_capability` with `tensor_parallel=True`,
+    `validate_context_parallel_module`, `compose_context_parallel_sequence_boundaries`, and
+    `supports_sharded_target_materialization`) instead of inventing model-private parallelism paths.
+- **Explicit, fail-fast, documented exceptions only**: When a genuine algorithmic or architectural
+  constraint prevents supporting a combination along any of the four axes (for example,
+  `DiffusionOPD` requiring `finetune_type="lora"` because teacher checkpoints are LoRA adapters
+  loaded into the student's LoRA slot), the incompatibility MUST:
+  1. fail fast during pre-load validation (`TrainingArguments.validate_configuration` or
+     `BaseTrainer.validate_adapter_class_execution_contract`) with an actionable reason explaining
+     *why* it is unsupported;
+  2. be documented in user-facing docs; and
+  3. be explicitly registered and asserted in the cross-registry Cartesian-product contract suite
+     (`tests/hparams/test_execution_contracts.py`).
+
 ### 12. BaseAdapter Abstract Methods
 Subclasses of `BaseAdapter` MUST implement these **4 abstract methods**:
 - `load_pipeline()` → returns the adapter backend pipeline/container (the default runtime expects

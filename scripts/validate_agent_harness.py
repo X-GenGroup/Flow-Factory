@@ -113,10 +113,19 @@ def _validate_knowledge(root: Path, errors: List[str]) -> None:
             errors.append(f"{topic_path}: missing '## Cross-refs' section")
 
     constraints = _read(root / ".agents/knowledge/constraints.md")
+    if "### 11a." not in constraints:
+        errors.append("constraints.md: missing 11a four-axis orthogonality constraint")
     if "## Code Quality (21–27)" not in constraints:
         errors.append("constraints.md: missing Code Quality (21–27) section")
     if "## Agent Workflow (28–30)" not in constraints:
         errors.append("constraints.md: missing Agent Workflow (28–30) section")
+
+    for skill_name in ("ff-new-algorithm", "ff-new-model"):
+        skill_file = root / f".agents/skills/{skill_name}/SKILL.md"
+        if skill_file.is_file() and "constraints.md #11a" not in _read(skill_file):
+            errors.append(
+                f"{skill_file}: missing four-axis orthogonality reference (constraints.md #11a)"
+            )
 
     architecture = _read(root / ".agents/knowledge/architecture.md")
     if re.search(r"^#### .+\n- \*\*Date\*\*:", architecture, re.MULTILINE):
