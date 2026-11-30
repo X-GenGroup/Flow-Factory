@@ -30,6 +30,14 @@ EP/DeepEP are [planned for v0.7/v0.8](roadmap/milestones/v0.6-v0.7.md), not curr
 
 # 🔥 News
 
+* **v0.6.1** closes zero-exception four-axis orthogonality across all 19 algorithms, 19 models,
+  `lora`/`full`, `DDP`/`FSDP2`/`DeepSpeed ZeRO-2`, and `TP`/`SP`/`CP`: adds model-agnostic
+  [iTDM](guidance/training/algorithms.md#itdm), generalizes [DRaFT-K](guidance/training/draft.md)
+  and [DRTune](guidance/training/drtune.md) across all models/backends/parallelism, adds
+  full-weight and mixed `student × teacher` support to
+  [DiffusionOPD](guidance/training/algorithms.md#diffusionopd-on-policy-distillation), and adds
+  model-specific SFT conditioning dropout. See [CHANGELOG.md](CHANGELOG.md#061).
+
 * **v0.6.0** adds [ReFL](guidance/training/refl.md), [DRaFT-K](guidance/training/draft.md),
   [DRTune](guidance/training/drtune.md) and opt-in auxiliary sharding for SD3.5 ReFL.
   The [release notes](docs/release/v0.6-notes.md) cover the PyTorch 2.11 minimum and CUDA image.
@@ -160,8 +168,8 @@ acceleration:
 | Online DPO     | dpo            | [Diffusion-DPO](https://arxiv.org/abs/2311.12908) with generated, reward-ranked pairs |
 | GRPO           | grpo           | [Flow-GRPO](https://arxiv.org/abs/2505.05470) / [Dance-GRPO](https://arxiv.org/abs/2505.07818) |
 | ReFL           | refl           | [Image, video and AV support](guidance/training/refl.md) |
-| DRaFT-K        | draft          | [SD3.5 Euler ODE recipe and qualification](guidance/training/draft.md) |
-| DRTune         | drtune         | [SD3.5 sparse Euler reward training](guidance/training/drtune.md) |
+| DRaFT-K        | draft          | [Model-agnostic Euler ODE suffix reward training](guidance/training/draft.md) |
+| DRTune         | drtune         | [Model-agnostic sparse Euler reward training](guidance/training/drtune.md) |
 | DiffusionART   | art            | [DiffusionART](https://arxiv.org/abs/2610.12572) · [usage](guidance/training/art.md) |
 | DiffusionNFT   | nft            | [DiffusionNFT](https://arxiv.org/abs/2509.16117) |
 | AWM            | awm            | [Advantage Weighted Matching](https://arxiv.org/abs/2509.25050) |

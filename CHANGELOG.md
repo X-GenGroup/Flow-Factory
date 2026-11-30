@@ -1,9 +1,26 @@
 # Changelog
 
-## Unreleased
+## 0.6.1
 
+- Achieve zero-exception four-axis orthogonality across all 19 registered algorithms, 19 model
+  adapters, both `lora` and `full` fine-tuning, standard distributed backends (`DDP`, `FSDP2`,
+  `DeepSpeed ZeRO-1/2`), and shared `TP`/`SP`/`CP` parallelism, enforced by the agent harness and
+  cross-registry contract tests (`tests/hparams/test_execution_contracts.py`).
+- Add `iTDM` (`itdm`) with DPM++ 2M rollouts and generalize it across all 19 image, video, and
+  joint audio-video adapters (`lora` and `full`, `ODE` and `SDE`, and `TP`/`SP`/`CP`).
+- Generalize `DRaFT-K` (`draft`) and `DRTune` (`drtune`) across all 19 adapters,
+  `StructuredTrajectory` and `active_masks`, `FlowMatchEulerDiscrete`/`UniPCMultistep`/`MiniMaxH3`
+  ODE schedulers, `DDP`/`FSDP2`/`DeepSpeed ZeRO-2`, and `TP`/`SP`/`CP`; extend `ReFL` and
+  `DiffusionART` ODE validation to `UniPCMultistepSDEScheduler`.
+- Support full-weight teachers, LoRA teachers, and mixed multi-teacher distillation across all four
+  `student × teacher` combinations (`lora+lora`, `full+full`, `lora+full`, `full+lora`) in
+  `DiffusionOPD` (`diffusion-opd`) via sharded DTensor slice loading, local-slice LoRA merge, and
+  lightweight SHA-256 fingerprint exact-state resume.
+- Add model-specific SFT conditioning dropout across image, video, audio-video, and packed
+  (BAGEL/SenseNova) adapters, plus on-demand offline DPO condition encoding.
 - Continuous training `time_shift` now multiplies noise odds. Larger values favor higher noise.
   See the [migration guidance](guidance/training/sampling.md#shift-continuous-training-timesteps).
+- Accept bounded contributor PR validation evidence comments and maintainer-merged fork PRs in CI.
 
 ## 0.6.0
 
