@@ -533,3 +533,20 @@ def test_wan_i2v_velocity_matching_uses_only_generated_coordinates(
     else:
         assert torch.count_nonzero(before[:, :, :, 0]) == 2
         assert not torch.equal(before, after)
+
+
+def test_all_flowrdm_example_configs_parse_and_validate():
+    from pathlib import Path
+
+    import yaml
+
+    examples_root = Path(__file__).resolve().parents[2] / "examples" / "flowrdm"
+    configs = sorted(examples_root.rglob("*.yaml"))
+    assert len(configs) >= 5
+    for config_path in configs:
+        raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+        args = Arguments.from_dict(raw)
+        assert isinstance(args.training_args, FlowRDMTrainingArguments)
+        assert args.training_args.requires_ref_model == bool(
+            args.training_args.flowrdm_backbone_taps
+        )

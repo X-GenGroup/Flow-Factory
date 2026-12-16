@@ -20,7 +20,6 @@ from typing import Any, List, Mapping, Optional, Sequence, Union
 import torch
 
 from ...samples import ComponentTimes, LatentState, MultiModalStepOutput
-from ..backbone_features import backbone_tap_context
 from ._common import (
     MINIMAX_H3_COMPONENT_ORDER,
     build_component_step_output,
@@ -130,28 +129,7 @@ def run_h3_joint_transformer(
     }
     if "return_dict" in forward_parameters:
         call_kwargs["return_dict"] = False
-    cond_video_count = int(condition_prefixes["video"].shape[1])
-    cond_audio_count = int(condition_prefixes["audio"].shape[1])
-    video_indices = layout["video_indices"].to(target_device)
-    audio_indices = layout["audio_indices"].to(target_device)
-    text_indices = layout["text_indices"].to(target_device)
-    patch_size = getattr(getattr(signature_transformer, "config", None), "patch_size", (1, 2, 2))
-    video_shape = None
-    if all(k in layout for k in ("num_latent_frames", "latent_height", "latent_width")):
-        pt, ph, pw = (int(patch_size[0]), int(patch_size[1]), int(patch_size[2]))
-        video_shape = (
-            int(layout["num_latent_frames"]) // pt,
-            int(layout["latent_height"]) // ph,
-            int(layout["latent_width"]) // pw,
-        )
-    with backbone_tap_context(
-        video_indices=video_indices[cond_video_count:],
-        ref_video_indices=video_indices[:cond_video_count],
-        audio_indices=audio_indices[cond_audio_count:],
-        text_indices=text_indices,
-        video_shape=video_shape,
-    ):
-        outputs = transformer(**call_kwargs)
+    outputs = transformer(**call_kwargs)
     if not isinstance(outputs, (tuple, list)) or len(outputs) != 2:
         raise ValueError(
             f"MiniMax H3 workflow={workflow!r} transformer expected two tensor outputs, "

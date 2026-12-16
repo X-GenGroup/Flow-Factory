@@ -27,10 +27,13 @@ from torch.distributed.tensor import DTensor
 from ....models.backbone_features import (
     ResolvedBackboneTap,
     TapRuntimeContext,
+    backbone_tap_context,
     current_backbone_tap_meta,
     is_backbone_taps_suspended,
     project_captured_tokens,
     resolve_backbone_taps,
+    resume_backbone_taps,
+    suspend_backbone_taps,
 )
 from ....models.model_bundle import composed_forward
 from ....models.parallelism.collectives import gather_tokens
@@ -348,12 +351,55 @@ def _feature_pass(
 
     # Keep prepared-root entry/exit hooks balanced, including FSDP parameter resharding.
     # Checkpoint recomputation would re-enter a tap after the feature session ends.
+    surface = getattr(adapter, "backbone_feature_surface", None)
+    entry_policy = surface.entry_policy if surface is not None else None
+    entry_scope_stack: list[tuple[Any, Any]] = []
+
     with ExitStack() as stack:
         for root in _collect_checkpoint_modules(trainer, adapter, taps):
             for module in root.modules():
                 if getattr(module, "gradient_checkpointing", False):
                     module.gradient_checkpointing = False
                     stack.callback(setattr, module, "gradient_checkpointing", True)
+        if entry_policy is not None:
+            if entry_policy.require_entry_scope:
+                stack.enter_context(suspend_backbone_taps())
+            entry_module = entry_policy.resolve_entry_module(adapter, sigma)
+
+            def on_entry_pre(_module: nn.Module, args: tuple[Any, ...], kwargs: dict[str, Any]):
+                meta = entry_policy.inspect_call(args, kwargs)
+                if meta is None:
+                    ctx_mgr = suspend_backbone_taps()
+                    ctx_mgr.__enter__()
+                    entry_scope_stack.append((ctx_mgr, None))
+                else:
+                    unsuspend = resume_backbone_taps()
+                    unsuspend.__enter__()
+                    meta_mgr = backbone_tap_context(**meta)
+                    meta_mgr.__enter__()
+                    entry_scope_stack.append((unsuspend, meta_mgr))
+
+            def on_entry_post(_module: nn.Module, _args: Any, _output: Any):
+                if entry_scope_stack:
+                    first, second = entry_scope_stack.pop()
+                    if second is not None:
+                        second.__exit__(None, None, None)
+                    first.__exit__(None, None, None)
+
+            pre_handle = entry_module.register_forward_pre_hook(on_entry_pre, with_kwargs=True)
+            post_handle = entry_module.register_forward_hook(on_entry_post)
+            stack.callback(post_handle.remove)
+            stack.callback(pre_handle.remove)
+            stack.callback(
+                lambda: [
+                    (
+                        second.__exit__(None, None, None) if second is not None else None,
+                        first.__exit__(None, None, None),
+                    )
+                    for first, second in reversed(entry_scope_stack)
+                ]
+                or entry_scope_stack.clear()
+            )
         for tap in taps:
             blocks = tap.stack_spec.resolve_blocks(adapter, sigma)
             if tap.block_index >= len(blocks):
@@ -455,8 +501,8 @@ def pull_back_backbone(
     def replicated_input_gradient(value: torch.Tensor) -> torch.Tensor:
         value = value.detach()
         if cp_group is not None:
-            # Native CP slices replicated latents; summing across CP reconstructs the full leaf grad.
-            # CP-replicated streams are divided by peers (including cp_size), so summing yields 1x too.
+            # Native CP slices replicated latents; summing across CP restores the full grad.
+            # CP-replicated streams divide by peers (including cp_size), so summing gives 1x.
             dist.all_reduce(value, group=cp_group)
         return value.cpu()
 

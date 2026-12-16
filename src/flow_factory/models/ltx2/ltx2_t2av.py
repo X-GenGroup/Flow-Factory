@@ -50,7 +50,6 @@ from ...utils.trajectory_collector import (
     create_trajectory_collector,
 )
 from ..abc import BaseAdapter
-from ..backbone_features import backbone_tap_context
 from ..output_state import DecodedMediaBatch, EncodedOutputState
 from ..parallelism.context import ContextParallelBoundary, ContextParallelCapability
 from ..parallelism.plan import ComposedParallelStyle, ConditionalEntry
@@ -1172,10 +1171,7 @@ class LTX2_T2AV_Adapter(BaseAdapter):
             vid_coords, aud_coords = video_coords, audio_coords
             ts = t
 
-        with (
-            backbone_tap_context(video_shape=(latent_f, latent_h, latent_w)),
-            self.pipeline.transformer.cache_context("cond_uncond"),
-        ):
+        with self.pipeline.transformer.cache_context("cond_uncond"):
             video_pred, audio_pred = self.transformer(
                 hidden_states=lat_in.to(dtype),
                 audio_hidden_states=aud_in.to(dtype),

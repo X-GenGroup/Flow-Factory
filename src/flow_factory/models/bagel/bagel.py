@@ -101,11 +101,11 @@ from ..backbone_features import (
     BlockStackSpec,
     CapturedTokens,
     StreamSpec,
+    TapEntryPolicy,
     TapRuntimeContext,
     attr_blocks_resolver,
-    backbone_tap_context,
     select_output_tensor,
-    suspend_backbone_taps,
+    unwrap_component_root,
 )
 from ..output_state import DecodedMediaBatch, EncodedOutputState, OutputStateCodec
 from ..parallelism.context import ContextParallelCapability, ContextParallelLayout
@@ -201,11 +201,28 @@ class BagelContextParallelLayout(ContextParallelLayout):
 
 
 def _build_bagel_backbone_surface() -> BackboneFeatureSurface:
+    def inspect_entry(_args: Tuple[Any, ...], kwargs: Mapping[str, Any]):
+        if kwargs.get("update_past_key_values", False):
+            return None
+        query_lens = kwargs.get("query_lens")
+        return {
+            "batch_size": len(query_lens) if query_lens is not None else 1,
+            "vae_indexes": kwargs.get("packed_vae_token_indexes"),
+            "text_indexes": kwargs.get("packed_text_indexes"),
+            "packed_seqlens": query_lens,
+        }
+
     def build_image(tokens: torch.Tensor, ctx: TapRuntimeContext) -> CapturedTokens:
         vae_indexes = ctx.call_meta.get("vae_indexes")
         batch_size = int(ctx.call_meta.get("batch_size", len(ctx.samples)))
         if not isinstance(vae_indexes, torch.Tensor):
-            raise ValueError("Bagel image stream requires packed_vae_token_indexes in tap context")
+            text_indexes = ctx.call_meta.get("text_indexes")
+            if isinstance(text_indexes, torch.Tensor):
+                keep = torch.ones(tokens.shape[0], dtype=torch.bool, device=tokens.device)
+                keep[text_indexes.to(device=tokens.device, dtype=torch.long)] = False
+                vae_indexes = torch.nonzero(keep, as_tuple=False).squeeze(-1)
+            else:
+                raise ValueError("Bagel image stream requires packed token indexes in tap context")
         selected = tokens[vae_indexes.to(device=tokens.device, dtype=torch.long)]
         per_sample = selected.shape[0] // batch_size
         reshaped = selected.reshape(batch_size, per_sample, selected.shape[-1])
@@ -265,6 +282,10 @@ def _build_bagel_backbone_surface() -> BackboneFeatureSurface:
             )
         },
         default_stack="layers",
+        entry_policy=TapEntryPolicy(
+            resolve_entry_module=lambda adapter, _s: unwrap_component_root(adapter, "transformer"),
+            inspect_call=inspect_entry,
+        ),
     )
 
 
@@ -1049,12 +1070,11 @@ class BagelAdapter(BaseAdapter):
             new_token_ids=self.new_token_ids,
         )
         generation_input = move_tensors_to_device(generation_input, device, max_depth=1)
-        with suspend_backbone_taps():
-            past_key_values = bagel.forward_cache_update_text(
-                gen_context["past_key_values"],
-                language_model_forward=self.transformer,
-                **generation_input,
-            )
+        past_key_values = bagel.forward_cache_update_text(
+            gen_context["past_key_values"],
+            language_model_forward=self.transformer,
+            **generation_input,
+        )
         return {"kv_lens": kv_lens, "ropes": ropes, "past_key_values": past_key_values}
 
     # ─── _update_context_image ───
@@ -1099,13 +1119,12 @@ class BagelAdapter(BaseAdapter):
                 new_token_ids=self.new_token_ids,
             )
             gen_input = move_tensors_to_device(gen_input, device, max_depth=1)
-            with suspend_backbone_taps():
-                past_key_values = bagel.forward_cache_update_vae(
-                    vae_model,
-                    past_key_values,
-                    language_model_forward=self.transformer,
-                    **gen_input,
-                )
+            past_key_values = bagel.forward_cache_update_vae(
+                vae_model,
+                past_key_values,
+                language_model_forward=self.transformer,
+                **gen_input,
+            )
 
         if vit:
             gen_input, kv_lens, ropes = bagel.prepare_vit_images(
@@ -1116,12 +1135,11 @@ class BagelAdapter(BaseAdapter):
                 new_token_ids=self.new_token_ids,
             )
             gen_input = move_tensors_to_device(gen_input, device, max_depth=1)
-            with suspend_backbone_taps():
-                past_key_values = bagel.forward_cache_update_vit(
-                    past_key_values,
-                    language_model_forward=self.transformer,
-                    **gen_input,
-                )
+            past_key_values = bagel.forward_cache_update_vit(
+                past_key_values,
+                language_model_forward=self.transformer,
+                **gen_input,
+            )
 
         return {"kv_lens": kv_lens, "ropes": ropes, "past_key_values": past_key_values}
 
@@ -1225,25 +1243,20 @@ class BagelAdapter(BaseAdapter):
                 "mode": "gen",
                 "packed_vae_token_indexes": packed_vae_token_indexes,
             }
-        with backbone_tap_context(
-            batch_size=len(packed_seqlens),
-            vae_indexes=packed_vae_token_indexes,
-            packed_seqlens=packed_seqlens,
-        ):
-            output = self.transformer(
-                packed_query_sequence=packed_sequence,
-                query_lens=packed_seqlens,
-                packed_query_position_ids=packed_position_ids,
-                packed_query_indexes=packed_indexes,
-                past_key_values=past_key_values,
-                key_values_lens=key_values_lens,
-                packed_key_value_indexes=packed_key_value_indexes,
-                update_past_key_values=False,
-                is_causal=False,
-                packed_text_ids=packed_text_ids,
-                packed_text_indexes=packed_text_indexes,
-                **extra_inputs,
-            )
+        output = self.transformer(
+            packed_query_sequence=packed_sequence,
+            query_lens=packed_seqlens,
+            packed_query_position_ids=packed_position_ids,
+            packed_query_indexes=packed_indexes,
+            past_key_values=past_key_values,
+            key_values_lens=key_values_lens,
+            packed_key_value_indexes=packed_key_value_indexes,
+            update_past_key_values=False,
+            is_causal=False,
+            packed_text_ids=packed_text_ids,
+            packed_text_indexes=packed_text_indexes,
+            **extra_inputs,
+        )
         v_t = self.pipeline.bagel.llm2vae(output.packed_query_sequence)
         v_t = v_t[packed_vae_token_indexes]
         if cfg_text_scale > 1.0:

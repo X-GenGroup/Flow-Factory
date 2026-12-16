@@ -10,7 +10,7 @@ examples/{algorithm}/{finetune_type}/{model_type}/{variant}.yaml
 
 | Level | Description | Examples |
 |-------|-------------|---------|
-| `algorithm` | Training algorithm | `sft`, `offline_dpo`, `grpo`, `dppo`, `nft`, `awm`, `dgpo`, `dpo`, `crd`, `opd`, `dmd2`, `tdm`, `tdm_r1` |
+| `algorithm` | Training algorithm | `sft`, `offline_dpo`, `grpo`, `dppo`, `nft`, `awm`, `dgpo`, `dpo`, `crd`, `art`, `flowrdm`, `opd`, `dmd2`, `tdm`, `tdm_r1` |
 | `finetune_type` | Parameter-efficient or full | `lora`, `full` |
 | `model_type` | Model family (underscore-separated) | `flux1`, `sd3_5`, `wan2_t2v`, `ltx2_t2av` |
 | `variant` | Config variant | `default.yaml`, `nocfg.yaml`, `t2v.yaml` |
@@ -128,6 +128,14 @@ quality setting. `quality_720p_fsdp2.yaml` is the native-quality path: 768x1344,
 denoising steps, LoRA rank 64 / alpha 128, and two updates from 48 prompt groups per epoch. The
 T2VA default scores with the `clap` and `imagebind` rewards, and FL2VA and Ref2VA with
 `imagebind`; install ImageBind first (see [ImageBind setup](../guidance/training/rewards.md#imagebind-setup)).
+
+## FlowRDM examples
+
+- [`sd3-5` GenEval Table 1 recipe](flowrdm/lora/sd3_5/geneval.yaml) — 3 frozen text-stream taps + terminal latent (`flowrdm_latent_weight: 1/3`, `joint`).
+- [`flux1` pooled image recipe](flowrdm/lora/flux1/default.yaml) — 2 double-block image taps with `adaptive_grid: 16` (`per_tap`).
+- [`qwen-image-edit-plus` multi-reference recipe](flowrdm/lora/qwen_image_edit_plus/default.yaml) — relative-depth target `image` + masked `text` + optional `reference` ablation.
+- [`wan2_i2v` video recipe](flowrdm/lora/wan2_i2v/default.yaml) — 3D spatiotemporal `adaptive_grid` with automatic `boundary_ratio` routing and first-frame masking.
+- [`ltx2_t2av` joint audio-video recipe](flowrdm/lora/ltx2_t2av/default.yaml) — joint `video` + `audio` taps with multi-component VJP.
 
 ## Contributing
 

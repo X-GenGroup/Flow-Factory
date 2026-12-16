@@ -92,9 +92,6 @@ class ZImageSample(T2ISample):
     # Obj var - no extra
 
 
-_ZIMAGE_SEQ_MULTI_OF = 32
-
-
 def _zimage_grid(ctx: TapRuntimeContext) -> Tuple[int, int]:
     latent = ctx.state.components["latent"]
     root = unwrap_component_root(ctx.adapter, "transformer")
@@ -134,6 +131,8 @@ def _build_zimage_text_stream(
 
 
 def _build_zimage_backbone_surface() -> BackboneFeatureSurface:
+    seq_multi_of = 32
+
     def build_image(tokens: torch.Tensor, ctx: TapRuntimeContext) -> CapturedTokens:
         h, w = _zimage_grid(ctx)
         ori_len = h * w
@@ -142,7 +141,7 @@ def _build_zimage_backbone_surface() -> BackboneFeatureSurface:
     def build_unified_text(tokens: torch.Tensor, ctx: TapRuntimeContext) -> CapturedTokens:
         h, w = _zimage_grid(ctx)
         ori_len = h * w
-        padded_img_len = ori_len + ((-ori_len) % _ZIMAGE_SEQ_MULTI_OF)
+        padded_img_len = ori_len + ((-ori_len) % seq_multi_of)
         return _build_zimage_text_stream(tokens, ctx, offset=padded_img_len)
 
     return BackboneFeatureSurface(

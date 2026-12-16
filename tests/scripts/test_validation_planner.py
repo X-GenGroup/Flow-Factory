@@ -4754,9 +4754,9 @@ def test_flowrdm_backbone_focus_preserves_model_fallback():
     path = "src/flow_factory/models/flux/flux1.py"
     scope = {"paths": [path], "scope_complete": True, "facets": []}
     declarations = [
-        "Flux1Adapter.flow_feature_entries",
-        "Flux1Adapter.forward_flow_features",
-        "<import:flow_factory.models.flow_representation.FlowFeature>",
+        "Flux1Adapter.backbone_feature_surface",
+        "_flux1_image_grid",
+        "<import:flow_factory.models.backbone_features.BackboneFeatureSurface>",
     ]
     scope["semantic_symbols"] = {path: declarations}
     added = planner.infer_requirements(scope, policy, {})["obligations"]

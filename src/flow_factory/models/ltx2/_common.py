@@ -1220,7 +1220,6 @@ def build_ltx2_backbone_surface() -> BackboneFeatureSurface:
     """Build the shared joint audio-video ``BackboneFeatureSurface`` for LTX-2 adapters."""
 
     def build_video(tokens: torch.Tensor, ctx: TapRuntimeContext) -> CapturedTokens:
-        video_shape = ctx.call_meta.get("video_shape")
         target_len = int(ctx.state.components["video"].shape[1])
         if tokens.shape[1] > target_len:
             tokens = tokens[:, :target_len]
@@ -1236,8 +1235,15 @@ def build_ltx2_backbone_surface() -> BackboneFeatureSurface:
                 cm = cm.unsqueeze(0).expand(tokens.shape[0], -1)
             valid_mask = (~cm[:, : tokens.shape[1]].bool()).to(device=tokens.device)
         spatial: Optional[Tuple[int, int, int]] = None
-        if video_shape is not None and len(video_shape) == 3:
-            f, h, w = (int(video_shape[0]), int(video_shape[1]), int(video_shape[2]))
+        sample = ctx.samples[0]
+        height = getattr(sample, "height", None)
+        width = getattr(sample, "width", None)
+        num_frames = getattr(sample, "num_frames", None)
+        pipe = getattr(ctx.adapter, "pipeline", None)
+        if height is not None and width is not None and num_frames is not None and pipe is not None:
+            f = (int(num_frames) - 1) // int(pipe.vae_temporal_compression_ratio) + 1
+            h = int(height) // int(pipe.vae_spatial_compression_ratio)
+            w = int(width) // int(pipe.vae_spatial_compression_ratio)
             if f * h * w == tokens.shape[1]:
                 spatial = (f, h, w)
         return CapturedTokens(tokens=tokens, valid_mask=valid_mask, spatial_shape=spatial)

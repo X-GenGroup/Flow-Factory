@@ -16115,6 +16115,10 @@ cases:
     description: Check Gaussian gradients against autograd, the linear ART limit, calibration state and exact CP input gradients.
   artifacts:
   - examples/flowrdm/lora/sd3_5/geneval.yaml
+  - examples/flowrdm/lora/flux1/default.yaml
+  - examples/flowrdm/lora/qwen_image_edit_plus/default.yaml
+  - examples/flowrdm/lora/wan2_i2v/default.yaml
+  - examples/flowrdm/lora/ltx2_t2av/default.yaml
   - tests/trainers/test_flowrdm.py
   - tests/distributed/conftest.py
   - tests/distributed/test_flowrdm_input_vjp.py
@@ -16128,7 +16132,7 @@ cases:
   covers: [algorithm.flowrdm.native]
   facets: [objective, parity, distributed, checkpoint, runtime_state]
   owners: [src/flow_factory/trainers/rl/flowrdm/__init__.py, src/flow_factory/trainers/rl/flowrdm/backbone.py,
-           src/flow_factory/trainers/rl/velocity_replay.py, src/flow_factory/models/flow_representation.py]
+           src/flow_factory/trainers/rl/velocity_replay.py, src/flow_factory/models/backbone_features.py]
   command: [python3, -m, pytest, -q, -s, tests/distributed/test_flowrdm_native.py]
   fixture: Native SD3.5 and rectangular FLUX.1, frozen backbone LoRA features and varying member rewards.
   fixture_kind: model_structure

@@ -83,11 +83,11 @@ from ..backbone_features import (
     BlockStackSpec,
     CapturedTokens,
     StreamSpec,
+    TapEntryPolicy,
     TapRuntimeContext,
     attr_blocks_resolver,
-    backbone_tap_context,
     select_output_tensor,
-    suspend_backbone_taps,
+    unwrap_component_root,
 )
 from ..configured_image_output import ConfiguredImageOutputAdapterMixin, EncodedImageTensor
 from ..parallelism.context import ContextParallelCapability, ContextParallelLayout
@@ -236,6 +236,14 @@ def _build_qwen21_image_stream(tokens: torch.Tensor, ctx: TapRuntimeContext) -> 
     return CapturedTokens(tokens=target, valid_mask=None, spatial_shape=spatial_shape)
 
 
+def _inspect_qwen21_entry(_args: Tuple[Any, ...], kwargs: Mapping[str, Any]):
+    if kwargs.get("kv_cache_mode") == "extract":
+        return None
+    img_shapes = kwargs.get("img_shapes")
+    target_shape = img_shapes[0][-1] if img_shapes and img_shapes[0] else None
+    return {"target_shape": target_shape}
+
+
 class QwenImage21Adapter(ConfiguredImageOutputAdapterMixin, BaseAdapter):
     """Adapter for unified Qwen-Image 2.1 text-to-image and image editing."""
 
@@ -258,6 +266,10 @@ class QwenImage21Adapter(ConfiguredImageOutputAdapterMixin, BaseAdapter):
             )
         },
         default_stack="blocks",
+        entry_policy=TapEntryPolicy(
+            resolve_entry_module=lambda adapter, _s: unwrap_component_root(adapter, "transformer"),
+            inspect_call=_inspect_qwen21_entry,
+        ),
     )
 
     sft_condition_dropout_policy = CAPTION_DROPOUT
@@ -1049,11 +1061,7 @@ class QwenImage21Adapter(ConfiguredImageOutputAdapterMixin, BaseAdapter):
         grad_context = (
             torch.enable_grad() if use_kv_cache and not torch.is_grad_enabled() else nullcontext()
         )
-        with (
-            backbone_tap_context(target_tokens=target_tokens, target_shape=img_shapes[-1]),
-            grad_context,
-            cache_context,
-        ):
+        with grad_context, cache_context:
             velocity = self.transformer(
                 hidden_states=model_input,
                 timestep=timestep / 1000,
@@ -1181,7 +1189,7 @@ class QwenImage21Adapter(ConfiguredImageOutputAdapterMixin, BaseAdapter):
         )
         prefill_timestep = latents.new_zeros((latents.shape[0],))
         grad_context = torch.enable_grad() if not grad_enabled_at_entry else nullcontext()
-        with suspend_backbone_taps(), grad_context, self.transformer.cache_context(context_name):
+        with grad_context, self.transformer.cache_context(context_name):
             self.transformer(
                 hidden_states=prefill_input,
                 timestep=prefill_timestep,

@@ -21,7 +21,6 @@ import sys
 import traceback
 from datetime import timedelta
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -32,6 +31,36 @@ from test_model_preparation import runtime_observation
 MODELS = {
     "sd35": ("sd3-5", [64, 64], 1.0, "JointTransformerBlock"),
     "flux": ("flux1", [64, 96], 3.5, "FluxTransformerBlock,FluxSingleTransformerBlock"),
+}
+
+TAPS_BY_FAMILY = {
+    "sd35": {
+        "flowrdm_latent_weight": 1.0 / 3.0,
+        "flowrdm_feature_normalization": "joint",
+        "flowrdm_backbone_taps": [
+            {
+                "stream": "text",
+                "layer": 0,
+                "sigma": 0.5,
+                "token_limit": 77,
+                "layer_norm": True,
+            }
+        ],
+    },
+    "flux": {
+        "flowrdm_latent_weight": 0.0,
+        "flowrdm_feature_normalization": "per_tap",
+        "flowrdm_backbone_taps": [
+            {
+                "stack": "double",
+                "stream": "image",
+                "layer": 0,
+                "sigma": 0.5,
+                "pool": "adaptive_grid",
+                "grid": 16,
+            }
+        ],
+    },
 }
 
 
@@ -84,7 +113,7 @@ def _config(root, output, family, size, resume):
             },
             "train": {
                 "trainer_type": "flowrdm",
-                "flowrdm_representation": "backbone",
+                **TAPS_BY_FAMILY[family],
                 "max_epochs": 2,
                 "per_device_batch_size": 1,
                 "resolution": resolution,
@@ -133,6 +162,8 @@ def _config(root, output, family, size, resume):
 
 
 def _features(trainer, family):
+    from flow_factory.models.flux.flux1 import Flux1Sample
+    from flow_factory.models.stable_diffusion.sd3_5 import SD3_5Sample
     from flow_factory.samples import LatentState
     from flow_factory.trainers.rl.flowrdm.backbone import (
         collect_backbone_features,
@@ -147,7 +178,7 @@ def _features(trainer, family):
     if family == "sd35":
         latents = rand((2, 16, 8, 8))
         samples = [
-            SimpleNamespace(prompt_embeds=rand((144, 32)), pooled_prompt_embeds=rand((16,)))
+            SD3_5Sample(prompt_embeds=rand((144, 32)), pooled_prompt_embeds=rand((16,)))
             for _ in range(2)
         ]
     else:
@@ -155,7 +186,7 @@ def _features(trainer, family):
         rows, cols = torch.meshgrid(torch.arange(4), torch.arange(6), indexing="ij")
         ids = torch.stack((torch.zeros_like(rows), rows, cols), dim=-1).reshape(24, 3)
         samples = [
-            SimpleNamespace(
+            Flux1Sample(
                 prompt_embeds=rand((16, 16)),
                 pooled_prompt_embeds=rand((8,)),
                 img_ids=ids,
@@ -175,9 +206,6 @@ def _features(trainer, family):
 def _worker(rank, store, directory, options):
     from wan_online_reward import MemberReward
 
-    from flow_factory.models.flow_representation import FlowFeature
-    from flow_factory.models.flux.flux1 import Flux1Adapter
-    from flow_factory.models.stable_diffusion.sd3_5 import SD3_5Adapter
     from flow_factory.trainers.loader import load_trainer
 
     family, size, train = options["family"], options["size"], options["train"]
@@ -208,10 +236,6 @@ def _worker(rank, store, directory, options):
             world_size=world,
             timeout=timedelta(seconds=180),
         )
-        SD3_5Adapter.flow_feature_entries = (
-            FlowFeature(0, 0.5, 0, token_limit=77, layer_norm=True),
-        )
-        Flux1Adapter.flow_feature_entries = (FlowFeature(0, 0.5, 1, grid=16),)
         trainer = load_trainer(
             _config(Path(options["fixture"]), directory, family, size, options["resume"])
         )

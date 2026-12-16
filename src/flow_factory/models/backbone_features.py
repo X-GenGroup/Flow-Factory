@@ -62,6 +62,16 @@ def suspend_backbone_taps() -> Iterator[None]:
 
 
 @contextmanager
+def resume_backbone_taps() -> Iterator[None]:
+    """Explicitly re-enable backbone feature hooks inside a scoped entry call."""
+    token = _taps_suspended.set(False)
+    try:
+        yield
+    finally:
+        _taps_suspended.reset(token)
+
+
+@contextmanager
 def backbone_tap_context(**meta: Any) -> Iterator[None]:
     """Attach dynamic forward-scoped layout metadata for active backbone hooks."""
     merged = dict(_tap_call_meta.get())
@@ -178,12 +188,27 @@ class BlockStackSpec:
 
 
 @dataclass(frozen=True)
+class TapEntryPolicy:
+    """Optional entry-module scope policy installed only during active FlowRDM taps.
+
+    Allows multi-phase adapters (KV-cache prefill, packed sequences) to skip auxiliary
+    passes and capture dynamic call metadata without modifying their production
+    ``forward()`` methods.
+    """
+
+    resolve_entry_module: Callable[[Any, float], nn.Module]
+    inspect_call: Callable[[Tuple[Any, ...], Mapping[str, Any]], Optional[Mapping[str, Any]]]
+    require_entry_scope: bool = False
+
+
+@dataclass(frozen=True)
 class BackboneFeatureSurface:
     """Adapter-owned declaration of hookable backbone stacks and semantic streams."""
 
     stacks: Mapping[str, BlockStackSpec]
     default_stack: str = "blocks"
     max_forward_batch_size: Optional[int] = None
+    entry_policy: Optional[TapEntryPolicy] = None
 
     def __post_init__(self) -> None:
         if not self.stacks:

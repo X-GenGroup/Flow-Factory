@@ -63,8 +63,8 @@ owners:
     requires: [algorithm.flowrdm.contracts]
     reason: FlowRDM config, witness gradients, masks and the CP input reduction have exact CPU controls.
   - paths: [src/flow_factory/trainers/rl/flowrdm/__init__.py, src/flow_factory/trainers/rl/flowrdm/backbone.py,
-            src/flow_factory/trainers/rl/velocity_replay.py, src/flow_factory/models/flow_representation.py,
-            tests/distributed/test_flowrdm_native.py]
+            src/flow_factory/trainers/rl/velocity_replay.py, src/flow_factory/models/backbone_features.py,
+            tests/distributed/test_flowrdm_native.py, tests/distributed/test_flowrdm_backbone_models.py]
     requires: [algorithm.flowrdm.contracts, algorithm.flowrdm.native, algorithm.flowrdm.av_stream,
                optimization.full_output_backward]
     reason: Verify the frozen endpoint gradient, per-replica bandwidth state, prepared replay and asynchronous joint AV.
@@ -1635,13 +1635,53 @@ focused_owners:
     symbols: [Wan2_I2V_Adapter.velocity_replay_mask_fields]
     requires: [algorithm.flowrdm.contracts, algorithm.art.contracts, algorithm.art.wan_composition]
     reason: The opt-in model declaration feeds the velocity objective only. Cover the fixed-frame oracle and native video replay.
-  - paths: [src/flow_factory/models/flux/flux1.py, src/flow_factory/models/stable_diffusion/sd3_5.py]
-    symbols: ['*.flow_feature_component', '*.flow_feature_entries',
-              '*.flow_feature_normalize_entries', '*.flow_feature_latent_weight',
-              '*.flow_feature_grid', '*.forward_flow_features',
-              '<import:flow_factory.models.flow_representation.FlowFeature>']
+  - paths: [src/flow_factory/models/abc.py,
+            src/flow_factory/models/stable_diffusion/sd3_5.py,
+            src/flow_factory/models/flux/flux1.py,
+            src/flow_factory/models/flux/flux1_kontext.py,
+            src/flow_factory/models/flux/flux2.py,
+            src/flow_factory/models/flux/flux2_klein.py,
+            src/flow_factory/models/flux/flux3.py,
+            src/flow_factory/models/qwen_image/qwen_image.py,
+            src/flow_factory/models/qwen_image/qwen_image_edit_plus.py,
+            src/flow_factory/models/qwen_image_21/qwen_image_21.py,
+            src/flow_factory/models/z_image/z_image.py,
+            src/flow_factory/models/wan/wan2_t2v.py,
+            src/flow_factory/models/wan/wan2_i2v.py,
+            src/flow_factory/models/ltx2/_common.py,
+            src/flow_factory/models/ltx2/ltx2_t2av.py,
+            src/flow_factory/models/ltx2/ltx2_i2av.py,
+            src/flow_factory/models/minimax_h3/adapters.py,
+            src/flow_factory/models/bagel/bagel.py,
+            src/flow_factory/models/sensenova/sensenova.py]
+    symbols: ['*.backbone_feature_surface',
+              '_sd35_image_grid', '_flux1_image_grid',
+              '_qwen_image_grid', '_qwen_edit_image_grid',
+              '_build_qwen21_image_stream', '_inspect_qwen21_entry',
+              '_zimage_grid', '_zimage_text_lengths',
+              '_build_zimage_text_stream', '_build_zimage_backbone_surface',
+              '_resolve_wan_blocks', '_build_wan_video_stream',
+              '_resolve_wan_i2v_blocks', '_build_wan_i2v_video_stream',
+              'build_ltx2_backbone_surface', '_build_h3_backbone_surface',
+              '_build_bagel_backbone_surface', '_build_sensenova_backbone_surface',
+              '<import:flow_factory.models.backbone_features.BackboneFeatureSurface>',
+              '<import:flow_factory.models.backbone_features.BlockStackSpec>',
+              '<import:flow_factory.models.backbone_features.CapturedTokens>',
+              '<import:flow_factory.models.backbone_features.StreamSpec>',
+              '<import:flow_factory.models.backbone_features.TapEntryPolicy>',
+              '<import:flow_factory.models.backbone_features.TapRuntimeContext>',
+              '<import:flow_factory.models.backbone_features.attr_blocks_resolver>',
+              '<import:flow_factory.models.backbone_features.build_target_image_stream>',
+              '<import:flow_factory.models.backbone_features.build_text_stream>',
+              '<import:flow_factory.models.backbone_features.flux2_backbone_surface>',
+              '<import:flow_factory.models.backbone_features.mmdit_double_block_stack>',
+              '<import:flow_factory.models.backbone_features.packed_image_grid_from_context>',
+              '<import:flow_factory.models.backbone_features.select_output_tensor>',
+              '<import:flow_factory.models.backbone_features.unwrap_component_root>',
+              '<import:flow_factory.models.ltx2._common.build_ltx2_backbone_surface>',
+              '<definition_order>']
     requires: [algorithm.flowrdm.contracts, algorithm.flowrdm.native]
-    reason: The opt-in frozen-feature entry points need their own model and prepared-TP/SP/CP controls.
+    reason: The opt-in frozen-feature surface declarations feed FlowRDM feature taps and prepared-TP/SP/CP controls.
   - paths: [src/flow_factory/data_utils/dataset.py]
     symbols: [GeneralDataset.collate_fn, collate_model_inputs]
     requires: [evaluation.contracts, sft.dropout.core_contracts, algorithm.offline_dpo.raw_cache]

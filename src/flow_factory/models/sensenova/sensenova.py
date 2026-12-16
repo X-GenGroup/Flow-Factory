@@ -53,11 +53,10 @@ from ..backbone_features import (
     BlockStackSpec,
     CapturedTokens,
     StreamSpec,
+    TapEntryPolicy,
     TapRuntimeContext,
     attr_blocks_resolver,
-    backbone_tap_context,
     select_output_tensor,
-    suspend_backbone_taps,
     unwrap_component_root,
 )
 from ..output_state import DecodedMediaBatch, EncodedOutputState, OutputStateCodec
@@ -214,15 +213,23 @@ class _GenerationBranchLayout(ParallelStyle):
 
 
 def _build_sensenova_backbone_surface() -> BackboneFeatureSurface:
+    def inspect_entry(_args: Tuple[Any, ...], kwargs: Mapping[str, Any]):
+        if kwargs.get("latents") is None:
+            return None
+        return {"image_size": kwargs.get("image_size")}
+
     def build_image(tokens: torch.Tensor, ctx: TapRuntimeContext) -> CapturedTokens:
-        token_h = ctx.call_meta.get("token_h")
-        token_w = ctx.call_meta.get("token_w")
-        if token_h is not None and token_w is not None:
-            num_tokens = int(token_h) * int(token_w)
+        image_size = ctx.call_meta.get("image_size")
+        if image_size is not None and len(image_size) == 2:
+            denoiser_model = unwrap_component_root(ctx.adapter, "transformer").model
+            token_stride = int(denoiser_model.patch_size) * int(1 / denoiser_model.downsample_ratio)
+            token_h = int(image_size[1]) // token_stride
+            token_w = int(image_size[0]) // token_stride
+            num_tokens = token_h * token_w
             return CapturedTokens(
                 tokens=tokens[:, -num_tokens:],
                 valid_mask=None,
-                spatial_shape=(int(token_h), int(token_w)),
+                spatial_shape=(token_h, token_w),
             )
         return CapturedTokens(tokens=tokens, valid_mask=None, spatial_shape=None)
 
@@ -247,6 +254,11 @@ def _build_sensenova_backbone_surface() -> BackboneFeatureSurface:
             )
         },
         default_stack="layers",
+        entry_policy=TapEntryPolicy(
+            resolve_entry_module=lambda adapter, _s: unwrap_component_root(adapter, "transformer"),
+            inspect_call=inspect_entry,
+            require_entry_scope=True,
+        ),
     )
 
 
@@ -1223,17 +1235,16 @@ class SenseNovaAdapter(BaseAdapter):
                         "SenseNovaAdapter.forward requires raw `prompt` when no prebuilt "
                         "prefix cache is supplied."
                     )
-                with suspend_backbone_taps():
-                    context = self._build_context(
-                        prompts[batch_index],
-                        shape,
-                        guidance_scale,
-                        image_guidance_scale,
-                        condition_batch[batch_index],
-                        sft_mask=(
-                            sft_condition_masks[batch_index] if sft_condition_masks else frozenset()
-                        ),
-                    )
+                context = self._build_context(
+                    prompts[batch_index],
+                    shape,
+                    guidance_scale,
+                    image_guidance_scale,
+                    condition_batch[batch_index],
+                    sft_mask=(
+                        sft_condition_masks[batch_index] if sft_condition_masks else frozenset()
+                    ),
+                )
             else:
                 context = {
                     "past_key_values": past_key_values,
@@ -1251,23 +1262,15 @@ class SenseNovaAdapter(BaseAdapter):
             try:
                 native_t = self._native_timestep(times[batch_index])
                 noise_scale = self._noise_scale(shape)
-                denoiser_model = unwrap_component_root(self, "transformer").model
-                token_stride = int(denoiser_model.patch_size) * int(
-                    1 / denoiser_model.downsample_ratio
+                velocity_native = self.transformer(
+                    latents=latents[batch_index : batch_index + 1],
+                    timestep=native_t,
+                    past_key_values=context["past_key_values"],
+                    indexes_image=context["indexes_image"],
+                    attention_mask=context["attention_mask"],
+                    image_size=shape,
+                    noise_scale=noise_scale,
                 )
-                with backbone_tap_context(
-                    token_h=shape[1] // token_stride,
-                    token_w=shape[0] // token_stride,
-                ):
-                    velocity_native = self.transformer(
-                        latents=latents[batch_index : batch_index + 1],
-                        timestep=native_t,
-                        past_key_values=context["past_key_values"],
-                        indexes_image=context["indexes_image"],
-                        attention_mask=context["attention_mask"],
-                        image_size=shape,
-                        noise_scale=noise_scale,
-                    )
                 guidance_requested = (
                     (guidance_scale != 1 or image_guidance_scale != 1)
                     if context["is_i2i"]
