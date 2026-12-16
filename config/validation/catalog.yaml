@@ -16102,7 +16102,7 @@ cases:
 - id: flowrdm-contracts
   covers: [algorithm.flowrdm.contracts]
   facets: [objective, distributed, runtime_state]
-  owners: [src/flow_factory/hparams/training_args/flowrdm.py, src/flow_factory/trainers/rl/flowrdm_objective.py]
+  owners: [src/flow_factory/hparams/training_args/flowrdm.py, src/flow_factory/trainers/rl/flowrdm/objective.py]
   command: [python3, -m, pytest, -q, tests/trainers/test_flowrdm.py, tests/distributed/test_flowrdm_input_vjp.py]
   fixture: Analytic masked endpoint and MMD targets, config registry, and exact two-rank Gloo VJPs.
   fixture_kind: synthetic
@@ -16127,7 +16127,7 @@ cases:
 - id: flowrdm-backbone-native
   covers: [algorithm.flowrdm.native]
   facets: [objective, parity, distributed, checkpoint, runtime_state]
-  owners: [src/flow_factory/trainers/rl/flowrdm.py, src/flow_factory/trainers/rl/flowrdm_backbone.py,
+  owners: [src/flow_factory/trainers/rl/flowrdm/__init__.py, src/flow_factory/trainers/rl/flowrdm/backbone.py,
            src/flow_factory/trainers/rl/velocity_replay.py, src/flow_factory/models/flow_representation.py]
   command: [python3, -m, pytest, -q, -s, tests/distributed/test_flowrdm_native.py]
   fixture: Native SD3.5 and rectangular FLUX.1, frozen backbone LoRA features and varying member rewards.

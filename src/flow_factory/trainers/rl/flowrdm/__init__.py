@@ -12,31 +12,34 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Online FlowRDM with complete prompt groups and cached velocity regression."""
+"""Online FlowRDM with complete prompt groups and cached velocity regression.
+
+The trainer is defined at the package root to preserve its exact-resume identity.
+"""
 
 from collections import defaultdict
 from dataclasses import replace
 
 import torch
 
-from ...contracts.reward_overlap import RANK_LOCAL_REWARD_OPTIMIZATION_OVERLAP
-from ...samples import BaseSample, LatentState
-from ...utils.dist import data_parallel_geometry
-from ..abc import BaseTrainer
-from ..common.context_parallel import ContextParallelTrainingCapability
-from .flowrdm_objective import (
+from ....contracts.reward_overlap import RANK_LOCAL_REWARD_OPTIMIZATION_OVERLAP
+from ....samples import BaseSample, LatentState
+from ....utils.dist import data_parallel_geometry
+from ...abc import BaseTrainer
+from ...common.context_parallel import ContextParallelTrainingCapability
+from ..velocity_replay import (
+    VelocityReplayLoss,
+    complete_groups,
+    optimize_velocity_replay,
+    sample_velocity_trajectory,
+)
+from .objective import (
     BandwidthState,
     centered_reward_weights,
     feature_matrix,
     normalize_direction,
     pair_distances,
     witness_direction,
-)
-from .velocity_replay import (
-    VelocityReplayLoss,
-    complete_groups,
-    optimize_velocity_replay,
-    sample_velocity_trajectory,
 )
 
 
@@ -100,7 +103,7 @@ class FlowRDMTrainer(BaseTrainer):
             for name, latent in state.components.items()
         }
         if self.training_args.flowrdm_representation == "backbone":
-            from .flowrdm_backbone import collect_backbone_features
+            from .backbone import collect_backbone_features
 
             features.update(collect_backbone_features(self, members, state))
         return state, features
@@ -158,7 +161,7 @@ class FlowRDMTrainer(BaseTrainer):
         backbone = {}
         latent_weight = 1.0
         if self.training_args.flowrdm_representation == "backbone":
-            from .flowrdm_backbone import pull_back_backbone
+            from .backbone import pull_back_backbone
 
             backbone = pull_back_backbone(self, members, state, feature_directions)
             latent_weight = self.adapter.flow_feature_latent_weight

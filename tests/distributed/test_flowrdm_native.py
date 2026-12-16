@@ -134,7 +134,7 @@ def _config(root, output, family, size, resume):
 
 def _features(trainer, family):
     from flow_factory.samples import LatentState
-    from flow_factory.trainers.rl.flowrdm_backbone import (
+    from flow_factory.trainers.rl.flowrdm.backbone import (
         collect_backbone_features,
         pull_back_backbone,
     )

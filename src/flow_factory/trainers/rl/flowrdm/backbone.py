@@ -21,12 +21,12 @@ import torch
 import torch.distributed as dist
 from torch.distributed.tensor import DTensor
 
-from ...models.model_bundle import composed_forward
-from ...models.parallelism.collectives import gather_tokens
-from ...models.parallelism.plan import sequence_parallel_enabled
-from ...samples import LatentState
-from ...utils.dist import parallel_topology
-from .flowrdm_objective import normalize_direction
+from ....models.model_bundle import composed_forward
+from ....models.parallelism.collectives import gather_tokens
+from ....models.parallelism.plan import sequence_parallel_enabled
+from ....samples import LatentState
+from ....utils.dist import parallel_topology
+from .objective import normalize_direction
 
 
 def _chunks(trainer, samples, state):

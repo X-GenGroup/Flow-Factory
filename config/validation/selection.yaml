@@ -58,11 +58,11 @@ owners:
       and the SD3.5-only DPM++ 2M rollout; verify the objective, recipes, model-agnostic GPU lifecycles
       and solver parity with the role backward path.
   - paths: [src/flow_factory/hparams/training_args/flowrdm.py, examples/flowrdm/**,
-            src/flow_factory/trainers/rl/flowrdm_objective.py, tests/trainers/test_flowrdm.py,
+            src/flow_factory/trainers/rl/flowrdm/objective.py, tests/trainers/test_flowrdm.py,
             tests/distributed/test_flowrdm_input_vjp.py]
     requires: [algorithm.flowrdm.contracts]
     reason: FlowRDM config, witness gradients, masks and the CP input reduction have exact CPU controls.
-  - paths: [src/flow_factory/trainers/rl/flowrdm.py, src/flow_factory/trainers/rl/flowrdm_backbone.py,
+  - paths: [src/flow_factory/trainers/rl/flowrdm/__init__.py, src/flow_factory/trainers/rl/flowrdm/backbone.py,
             src/flow_factory/trainers/rl/velocity_replay.py, src/flow_factory/models/flow_representation.py,
             tests/distributed/test_flowrdm_native.py]
     requires: [algorithm.flowrdm.contracts, algorithm.flowrdm.native, algorithm.flowrdm.av_stream,

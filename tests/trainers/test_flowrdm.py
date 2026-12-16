@@ -7,7 +7,7 @@ from flow_factory.hparams import Arguments, FlowRDMTrainingArguments
 from flow_factory.trainers.registry import get_trainer_class
 from flow_factory.trainers.rl.art_objective import endpoint_guidance
 from flow_factory.trainers.rl.flowrdm import FlowRDMTrainer
-from flow_factory.trainers.rl.flowrdm_objective import (
+from flow_factory.trainers.rl.flowrdm.objective import (
     BandwidthState,
     centered_reward_weights,
     feature_matrix,
@@ -75,6 +75,7 @@ def test_registry_and_velocity_replay_geometry(dynamics, tmp_path):
     )
     assert isinstance(args.training_args, FlowRDMTrainingArguments)
     assert get_trainer_class("flowrdm") is FlowRDMTrainer
+    assert FlowRDMTrainer.__module__ == "flow_factory.trainers.rl.flowrdm"
     FlowRDMTrainer.validate_training_arguments_contract(args.training_args)
     assert args.training_args.get_num_train_timesteps(args) == 3
     assert args.training_args.gradient_accumulation_steps == 12

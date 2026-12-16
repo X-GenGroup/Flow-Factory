@@ -239,7 +239,7 @@ def _art_trainer():
 def _flowrdm_trainer():
     """Exercise the Gaussian endpoint objective through the full-output owner."""
     from flow_factory.hparams import FlowRDMTrainingArguments
-    from flow_factory.trainers.rl.flowrdm_objective import BandwidthState
+    from flow_factory.trainers.rl.flowrdm.objective import BandwidthState
 
     template, samples, parameters = _art_trainer()
     trainer = object.__new__(get_trainer_class("flowrdm"))

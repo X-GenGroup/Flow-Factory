@@ -29,8 +29,8 @@ from torch.distributed.device_mesh import init_device_mesh
 from flow_factory.models.flow_representation import FlowFeature
 from flow_factory.models.parallelism.collectives import gather_tokens
 from flow_factory.samples import LatentState
-from flow_factory.trainers.rl import flowrdm_backbone
-from flow_factory.trainers.rl.flowrdm_objective import normalize_direction
+from flow_factory.trainers.rl.flowrdm import backbone
+from flow_factory.trainers.rl.flowrdm.objective import normalize_direction
 
 
 def _worker(rank, store_path, result_dir, _options):
@@ -70,10 +70,10 @@ def _worker(rank, store_path, result_dir, _options):
         analytic_gradient = sum(
             weight * (entry.block + 1) for entry, weight in zip(entries, weights.values())
         )
-        with patch.object(flowrdm_backbone, "_feature_pass", feature_pass):
+        with patch.object(backbone, "_feature_pass", feature_pass):
             for separate in (False, True):
                 adapter.flow_feature_normalize_entries = separate
-                actual = flowrdm_backbone.pull_back_backbone(
+                actual = backbone.pull_back_backbone(
                     trainer, [None, None], LatentState({"latent": x}), weights
                 )["latent"]
                 torch.testing.assert_close(actual, normalize_direction(analytic_gradient))
