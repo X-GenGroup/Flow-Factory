@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Check that the endpoint VJP includes every CP rank's input token gradients."""
+"""Check that multi-component endpoint VJPs include every CP rank's input token gradients."""
 
 import json
 import traceback
@@ -26,11 +26,43 @@ import torch.distributed as dist
 from conftest import requires_gloo, run_gloo_ranks
 from torch.distributed.device_mesh import init_device_mesh
 
-from flow_factory.models.flow_representation import FlowFeature
+from flow_factory.hparams.training_args.flowrdm import BackboneTapConfig
+from flow_factory.models.backbone_features import (
+    BlockStackSpec,
+    CapturedTokens,
+    ResolvedBackboneTap,
+    StreamSpec,
+    select_output_tensor,
+)
 from flow_factory.models.parallelism.collectives import gather_tokens
 from flow_factory.samples import LatentState
 from flow_factory.trainers.rl.flowrdm import backbone
 from flow_factory.trainers.rl.flowrdm.objective import normalize_direction
+
+
+def _make_resolved_taps() -> tuple[ResolvedBackboneTap, ...]:
+    stream = StreamSpec(
+        spatial_rank=0,
+        select_raw=select_output_tensor(0),
+        build=lambda tokens, _ctx: CapturedTokens(tokens),
+    )
+    stack = BlockStackSpec(resolve_blocks=lambda _a, _s: (), streams={"video": stream})
+    configs = (
+        BackboneTapConfig(stream="video", layer=0, sigma=0.5, weight=1.0),
+        BackboneTapConfig(stream="video", layer=1, sigma=0.5, weight=2.0),
+    )
+    return tuple(
+        ResolvedBackboneTap(
+            index=index,
+            config=cfg,
+            stack_name="blocks",
+            stack_spec=stack,
+            stream_spec=stream,
+            block_index=cfg.layer,
+            num_layers=2,
+        )
+        for index, cfg in enumerate(configs)
+    )
 
 
 def _worker(rank, store_path, result_dir, _options):
@@ -40,11 +72,10 @@ def _worker(rank, store_path, result_dir, _options):
             "gloo", store=dist.FileStore(store_path, 2), rank=rank, world_size=2
         )
         mesh = init_device_mesh("cpu", (2,), mesh_dim_names=("cp",))
-        entries = (FlowFeature(0, 0.5, 0), FlowFeature(1, 0.5, 0))
+        resolved_taps = _make_resolved_taps()
         adapter = SimpleNamespace(
-            flow_feature_entries=entries,
-            flow_feature_component="latent",
             use_ref_parameters=nullcontext,
+            backbone_feature_surface=None,
         )
         accelerator = SimpleNamespace(
             device=torch.device("cpu"),
@@ -53,30 +84,62 @@ def _worker(rank, store_path, result_dir, _options):
             parallelism_config=SimpleNamespace(cp_size=2, dp_shard_size=1),
             no_sync=nullcontext,
         )
+        training_args = SimpleNamespace(
+            flowrdm_feature_batch_size=2,
+            flowrdm_feature_normalization="joint",
+            flowrdm_backbone_taps=tuple(t.config for t in resolved_taps),
+        )
         trainer = SimpleNamespace(
             adapter=adapter,
             accelerator=accelerator,
             model_bundle=None,
-            training_args=SimpleNamespace(flowrdm_feature_batch_size=2),
+            training_args=training_args,
         )
-        x = torch.arange(1, 17).reshape(2, 8).float()
+        video = torch.arange(1, 17).reshape(2, 8).float()
+        audio = torch.arange(17, 33).reshape(2, 8).float()
+        state = LatentState({"video": video, "audio": audio})
 
-        def feature_pass(_trainer, _samples, latent, block_entries, **_kwargs):
-            local = latent.chunk(2, dim=1)[rank]
-            gathered = gather_tokens(local, mesh, dim=1)
-            return {entry.name: gathered * (entry.block + 1) for entry in block_entries}
+        def feature_pass(_trainer, _samples, leaf_state, _sigma, group_taps, **_kwargs):
+            local_video = leaf_state.components["video"].chunk(2, dim=1)[rank]
+            local_audio = leaf_state.components["audio"].chunk(2, dim=1)[rank]
+            gathered_video = gather_tokens(local_video, mesh, dim=1)
+            gathered_audio = gather_tokens(local_audio, mesh, dim=1)
+            return {
+                tap.name: gathered_video * (tap.block_index + 1)
+                + gathered_audio * (tap.block_index + 3)
+                for tap in group_taps
+            }
 
-        weights = {entry.name: torch.full_like(x, float(entry.block + 1)) * x for entry in entries}
-        analytic_gradient = sum(
-            weight * (entry.block + 1) for entry, weight in zip(entries, weights.values())
-        )
+        directions = {
+            tap.name: torch.full_like(video, float(tap.block_index + 1)) * video
+            for tap in resolved_taps
+        }
         with patch.object(backbone, "_feature_pass", feature_pass):
-            for separate in (False, True):
-                adapter.flow_feature_normalize_entries = separate
+            for mode in ("joint", "per_tap"):
+                training_args.flowrdm_feature_normalization = mode
                 actual = backbone.pull_back_backbone(
-                    trainer, [None, None], LatentState({"latent": x}), weights
-                )["latent"]
-                torch.testing.assert_close(actual, normalize_direction(analytic_gradient))
+                    trainer, [None, None], state, directions, resolved_taps
+                )
+                for comp, scale_offset in (("video", 1), ("audio", 3)):
+                    per_tap_grads = [
+                        directions[tap.name] * (tap.block_index + scale_offset)
+                        for tap in resolved_taps
+                    ]
+                    if mode == "joint":
+                        expected = normalize_direction(
+                            sum(
+                                tap.config.weight * grad
+                                for tap, grad in zip(resolved_taps, per_tap_grads)
+                            )
+                        )
+                    else:
+                        expected = normalize_direction(
+                            sum(
+                                tap.config.weight * normalize_direction(grad)
+                                for tap, grad in zip(resolved_taps, per_tap_grads)
+                            )
+                        )
+                    torch.testing.assert_close(actual[comp], expected)
     except Exception:
         result["error"] = traceback.format_exc()
     finally:

@@ -50,11 +50,15 @@ from ...utils.trajectory_collector import (
     create_trajectory_collector,
 )
 from ..abc import BaseAdapter
+from ..backbone_features import (
+    BackboneFeatureSurface,
+    TapRuntimeContext,
+    mmdit_double_block_stack,
+)
 from ..configured_image_output import (
     ConfiguredImageOutputAdapterMixin,
     EncodedImageTensor,
 )
-from ..flow_representation import FlowFeature
 from ..parallelism.context import (
     ContextParallelBoundary,
     ContextParallelCapability,
@@ -98,36 +102,32 @@ class Flux1Sample(T2ISample):
     img_ids: Optional[torch.Tensor] = None
 
 
+def _flux1_image_grid(ctx: TapRuntimeContext) -> Tuple[int, int]:
+    sample = ctx.samples[0]
+    height = getattr(sample, "height", None)
+    width = getattr(sample, "width", None)
+    if height is not None and width is not None:
+        token_stride = 2 * ctx.adapter.pipeline.vae_scale_factor
+        return int(height) // token_stride, int(width) // token_stride
+    img_ids = ctx.batch.get("img_ids")
+    if isinstance(img_ids, torch.Tensor) and img_ids.ndim >= 2:
+        coords = img_ids[0] if img_ids.ndim == 3 else img_ids
+        return int(coords[:, 1].max().item()) + 1, int(coords[:, 2].max().item()) + 1
+    raise ValueError("Flux1Adapter requires sample height/width or img_ids to resolve image grid")
+
+
 class Flux1Adapter(ConfiguredImageOutputAdapterMixin, BaseAdapter):
     """Concrete implementation for Flow Matching models (FLUX.1)."""
 
-    flow_feature_component = "latent"
-    flow_feature_entries = (
-        FlowFeature(8, 0.50, 1, grid=16),
-        FlowFeature(12, 0.50, 1, grid=16),
+    backbone_feature_surface = BackboneFeatureSurface(
+        stacks={
+            "double": mmdit_double_block_stack(image_grid=_flux1_image_grid),
+            "single": mmdit_double_block_stack(
+                attr_path="single_transformer_blocks", image_grid=_flux1_image_grid
+            ),
+        },
+        default_stack="double",
     )
-    flow_feature_normalize_entries = True
-    flow_feature_latent_weight = 0.0
-
-    def flow_feature_grid(self, samples) -> tuple[int, int]:
-        sample = samples[0]
-        token_stride = 2 * self.pipeline.vae_scale_factor
-        return sample.height // token_stride, sample.width // token_stride
-
-    def forward_flow_features(self, transformer, samples, latents, sigma, guidance_scale):
-        """Tap the image stream with the rollout's packed FLUX conditioning."""
-        prompt = torch.stack([sample.prompt_embeds for sample in samples]).to(latents)
-        pooled = torch.stack([sample.pooled_prompt_embeds for sample in samples]).to(latents)
-        return transformer(
-            hidden_states=latents,
-            timestep=latents.new_full((len(samples),), sigma),
-            guidance=latents.new_full((len(samples),), guidance_scale),
-            pooled_projections=pooled,
-            encoder_hidden_states=prompt,
-            txt_ids=latents.new_zeros((prompt.shape[1], 3)),
-            img_ids=samples[0].img_ids.to(latents),
-            return_dict=False,
-        )
 
     sft_condition_dropout_policy = CAPTION_DROPOUT
     differentiable_decode_fields = ("image",)

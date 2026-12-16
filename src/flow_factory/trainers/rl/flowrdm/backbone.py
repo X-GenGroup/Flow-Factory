@@ -12,186 +12,492 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Pull group directions through the frozen model representation in bounded chunks."""
+"""Model-agnostic backbone feature tapping and multi-component input VJP engine."""
 
 from collections import defaultdict
+from collections.abc import Mapping, Sequence
 from contextlib import ExitStack
+from typing import Any
 
 import torch
 import torch.distributed as dist
+import torch.nn as nn
 from torch.distributed.tensor import DTensor
 
+from ....models.backbone_features import (
+    ResolvedBackboneTap,
+    TapRuntimeContext,
+    current_backbone_tap_meta,
+    is_backbone_taps_suspended,
+    project_captured_tokens,
+    resolve_backbone_taps,
+)
 from ....models.model_bundle import composed_forward
 from ....models.parallelism.collectives import gather_tokens
 from ....models.parallelism.plan import sequence_parallel_enabled
-from ....samples import LatentState
+from ....samples import BaseSample, LatentState, StackedSampleBatch
 from ....utils.dist import parallel_topology
+from ....utils.noise_schedule import TIMESTEP_MAX
 from .objective import normalize_direction
 
+_NOISE_BASE_SEED = 20261105
 
-def _chunks(trainer, samples, state):
+
+def _slice_latent_state(state: LatentState, start: int, stop: int) -> LatentState:
+    """Slice every component and optional active mask along the batch dimension."""
+    components = {name: value[start:stop] for name, value in state.components.items()}
+    masks = (
+        None
+        if state.active_masks is None
+        else {name: mask[start:stop] for name, mask in state.active_masks.items()}
+    )
+    return LatentState(components, active_masks=masks)
+
+
+def _move_latent_state(
+    state: LatentState,
+    device: torch.device,
+    *,
+    dtype: torch.dtype | None = None,
+) -> LatentState:
+    """Move all component tensors to ``device`` (and optional floating ``dtype``)."""
+    components = {
+        name: value.to(device=device, dtype=dtype if dtype is not None else value.dtype)
+        for name, value in state.components.items()
+    }
+    masks = (
+        None
+        if state.active_masks is None
+        else {name: mask.to(device=device) for name, mask in state.active_masks.items()}
+    )
+    return LatentState(components, active_masks=masks)
+
+
+def _align_value(value: Any, device: torch.device, float_dtype: torch.dtype | None) -> Any:
+    """Recursively move tensors to ``device`` and optionally align floating dtypes."""
+    if isinstance(value, torch.Tensor):
+        if float_dtype is not None and value.is_floating_point():
+            return value.to(device=device, dtype=float_dtype)
+        return value.to(device=device)
+    if isinstance(value, dict):
+        return {k: _align_value(v, device, float_dtype) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_align_value(item, device, float_dtype) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_align_value(item, device, float_dtype) for item in value)
+    return value
+
+
+def _build_device_batch(
+    samples: Sequence[BaseSample],
+    device: torch.device,
+    *,
+    float_dtype: torch.dtype | None,
+) -> StackedSampleBatch:
+    """Stack ``samples`` onto ``device`` without mutating the caller's CPU records."""
+    batch = BaseSample.stack(list(samples))
+    for key in list(batch.keys()):
+        batch[key] = _align_value(batch[key], device, float_dtype)
+    return batch
+
+
+def _slice_batch(
+    chunk_batch: StackedSampleBatch,
+    sub_samples: Sequence[BaseSample],
+    start: int,
+    stop: int,
+    device: torch.device,
+    *,
+    float_dtype: torch.dtype | None,
+) -> StackedSampleBatch:
+    """Return a sub-batch matching ``[start:stop]`` (zero-copy when the full chunk ran)."""
+    if start == 0 and stop == len(chunk_batch.samples):
+        return chunk_batch
+    return _build_device_batch(sub_samples, device, float_dtype=float_dtype)
+
+
+def _chunks(trainer: Any, samples: Sequence[BaseSample], state: LatentState):
+    """Yield bounded micro-chunks obeying both user and adapter forward batch ceilings."""
     size = trainer.training_args.flowrdm_feature_batch_size
+    surface = getattr(trainer.adapter, "backbone_feature_surface", None)
+    if surface is not None and surface.max_forward_batch_size is not None:
+        size = min(size, surface.max_forward_batch_size)
+    device = trainer.accelerator.device
     for start in range(0, len(samples), size):
-        stop = start + size
-        yield start, stop, samples[start:stop], state[start:stop].to(trainer.accelerator.device)
+        stop = min(start + size, len(samples))
+        yield (
+            start,
+            stop,
+            samples[start:stop],
+            _move_latent_state(_slice_latent_state(state, start, stop), device),
+        )
 
 
-def _token_meshes(trainer):
+def _active_token_meshes(trainer: Any) -> dict[str, Any]:
+    """Return active sequence-sharding device meshes keyed by ``'tp'`` and ``'cp'``."""
     topology = parallel_topology(trainer.accelerator)
-    mesh = trainer.accelerator.torch_device_mesh
-    meshes = []
+    mesh = getattr(trainer.accelerator, "torch_device_mesh", None)
+    active: dict[str, Any] = {}
+    if mesh is None:
+        return active
     if topology.tp_size > 1 and sequence_parallel_enabled(
         trainer.adapter, trainer.config.parallelism_args.sequence_parallel
     ):
-        meshes.append(mesh["tp"])
+        active["tp"] = mesh["tp"]
     if topology.cp_size > 1:
-        meshes.append(mesh["cp"])
-    return meshes
+        active["cp"] = mesh["cp"]
+    return active
 
 
-def _feature_pass(trainer, samples, latent, entries, *, autocast_enabled):
-    adapter = trainer.adapter
+def _first_parameter_dtype(adapter: Any, taps: Sequence[ResolvedBackboneTap]) -> torch.dtype:
+    """Resolve the active parameter dtype from the hooked block stack or primary transformer."""
+    for tap in taps:
+        blocks = tap.stack_spec.resolve_blocks(adapter, tap.config.sigma)
+        if blocks:
+            for param in blocks[tap.block_index].parameters():
+                return param.dtype
     component = adapter.get_component("transformer")
-    root = adapter._unwrap(component)
-    if hasattr(root, "get_base_model"):
-        root = root.get_base_model()
-    meshes = _token_meshes(trainer)
+    root = adapter._unwrap(component) if hasattr(adapter, "_unwrap") else component
+    for param in root.parameters():
+        return param.dtype
+    return torch.float32
+
+
+def _deterministic_noise(clean_state: LatentState, sigma: float) -> LatentState:
+    """Draw cross-rank, cross-device identical group noise per component for ``sigma``."""
+    sigma_tag = int(round(sigma * 1_000_000))
+    noise: dict[str, torch.Tensor] = {}
+    for comp_index, (name, tensor) in enumerate(clean_state.components.items()):
+        generator = torch.Generator(device="cpu").manual_seed(
+            _NOISE_BASE_SEED + sigma_tag * 31 + comp_index
+        )
+        one = torch.randn(
+            (1, *tensor.shape[1:]), generator=generator, device="cpu", dtype=torch.float32
+        )
+        noise[name] = one.to(device=tensor.device, dtype=tensor.dtype).expand_as(tensor)
+    return LatentState(noise, active_masks=clean_state.active_masks)
+
+
+def _group_taps_by_sigma(
+    taps: Sequence[ResolvedBackboneTap],
+) -> list[tuple[float, list[ResolvedBackboneTap]]]:
+    """Group taps sharing the same ``sigma`` so they execute in a single forward pass."""
+    grouped: dict[float, list[ResolvedBackboneTap]] = defaultdict(list)
+    for tap in taps:
+        grouped[tap.config.sigma].append(tap)
+    return list(grouped.items())
+
+
+def _collect_checkpoint_modules(
+    adapter: Any, taps: Sequence[ResolvedBackboneTap]
+) -> list[nn.Module]:
+    """Return unique target roots whose gradient checkpointing must be paused during taps."""
+    seen: set[int] = set()
+    roots: list[nn.Module] = []
+
+    def add(module: nn.Module) -> None:
+        if id(module) not in seen:
+            seen.add(id(module))
+            roots.append(module)
+
+    target_names = getattr(adapter, "target_components", None) or ()
+    for name in target_names:
+        if hasattr(adapter, "has_component") and not adapter.has_component(name):
+            continue
+        component = adapter.get_component(name)
+        root = adapter._unwrap(component) if hasattr(adapter, "_unwrap") else component
+        if hasattr(root, "get_base_model"):
+            root = root.get_base_model()
+        add(root)
+    for tap in taps:
+        for block in tap.stack_spec.resolve_blocks(adapter, tap.config.sigma):
+            add(block)
+    return roots
+
+
+def _feature_forward_kwargs(adapter: Any) -> dict[str, Any]:
+    """Return single-pass conditional forward overrides (CFG disabled) owned by the adapter."""
+    overrides = getattr(adapter, "offline_training_forward_overrides", None)
+    return dict(overrides) if overrides else {}
+
+
+def _feature_pass(
+    trainer: Any,
+    samples: Sequence[BaseSample],
+    clean_state: LatentState,
+    sigma: float,
+    taps: Sequence[ResolvedBackboneTap],
+    *,
+    autocast_enabled: bool,
+) -> dict[str, torch.Tensor]:
+    """Run one frozen ``forward_state`` pass at ``sigma`` and return all tapped projections."""
+    adapter = trainer.adapter
+    device = trainer.accelerator.device
+    chunk_size = len(samples)
     policy = getattr(
         getattr(trainer.accelerator.state, "fsdp_plugin", None), "mixed_precision_policy", None
     )
-    parameter_dtype = getattr(policy, "param_dtype", None) or next(root.parameters()).dtype
+    parameter_dtype = getattr(policy, "param_dtype", None) or _first_parameter_dtype(adapter, taps)
     compute_dtype = torch.bfloat16 if autocast_enabled else parameter_dtype
-    features = {}
-    grid_shape = (
-        adapter.flow_feature_grid(samples) if any(entry.grid for entry in entries) else None
-    )
-    sigma = entries[0].sigma
-    generator = torch.Generator(device=latent.device).manual_seed(20261105 + round(sigma * 100))
-    noise = torch.randn((1, *latent.shape[1:]), device=latent.device, generator=generator)
-    noised = (1 - sigma) * latent + sigma * noise
+    # When autocast is disabled (e.g. FP32 VJP with fp16 cached text embeddings),
+    # align floating conditioning tensors to ``compute_dtype`` so linear layers agree.
+    align_dtype = None if autocast_enabled else compute_dtype
+    chunk_batch = _build_device_batch(samples, device, float_dtype=align_dtype)
 
-    def capture(entry):
-        def hook(_module, _inputs, output):
-            tokens = output[entry.stream_index]
-            if tokens is None:
-                raise ValueError(f"Missing transformer stream for {entry.name}")
-            if isinstance(tokens, DTensor):
-                tokens = tokens.full_tensor()
+    working_state = _move_latent_state(
+        clean_state,
+        device,
+        dtype=compute_dtype if not autocast_enabled else torch.float32,
+    )
+    primary_timesteps = torch.full(
+        (chunk_size,), sigma * TIMESTEP_MAX, device=device, dtype=torch.float32
+    )
+    times = adapter.build_training_component_times(primary_timesteps, batch=chunk_batch)
+    noise = _deterministic_noise(working_state, sigma)
+    noised = adapter.apply_forward_process_noise(working_state, times, noise)
+
+    active_meshes = _active_token_meshes(trainer)
+    captured_chunks: dict[str, list[torch.Tensor]] = {tap.name: [] for tap in taps}
+    seen_counts: dict[str, int] = {tap.name: 0 for tap in taps}
+
+    def make_hook(tap: ResolvedBackboneTap):
+        def hook(_module: nn.Module, _inputs: Any, output: Any) -> None:
+            if is_backbone_taps_suspended():
+                return
+            raw = tap.stream_spec.select_raw(output)
+            if isinstance(raw, DTensor):
+                tokens = raw.full_tensor()
             else:
-                for mesh in meshes:
-                    tokens = gather_tokens(tokens, mesh, dim=1)
-            features[entry.name] = entry.project(tokens, grid_shape)
+                tokens = raw
+                for axis in tap.stream_spec.sharded_meshes:
+                    axis_mesh = active_meshes.get(axis)
+                    if axis_mesh is not None:
+                        tokens = gather_tokens(tokens, axis_mesh, dim=tap.stream_spec.gather_dim)
+            meta = current_backbone_tap_meta()
+            seen = seen_counts[tap.name]
+            if tap.stream_spec.gather_dim == 0:
+                batch_step = int(meta.get("batch_size", chunk_size - seen))
+            else:
+                batch_step = int(tokens.shape[0])
+            if batch_step < 1 or seen + batch_step > chunk_size:
+                raise RuntimeError(
+                    f"Backbone tap {tap.name!r} captured batch step {batch_step} at offset {seen}, "
+                    f"exceeding chunk_size={chunk_size}; verify CFG is disabled and auxiliary "
+                    "prefill passes use suspend_backbone_taps()"
+                )
+            sub_samples = samples[seen : seen + batch_step]
+            sub_batch = _slice_batch(
+                chunk_batch, sub_samples, seen, seen + batch_step, device, float_dtype=align_dtype
+            )
+            sub_state = _slice_latent_state(working_state, seen, seen + batch_step)
+            ctx = TapRuntimeContext(
+                adapter=adapter,
+                batch=sub_batch,
+                samples=sub_samples,
+                state=sub_state,
+                sigma=sigma,
+                call_meta=meta,
+            )
+            captured = tap.stream_spec.build(tokens, ctx)
+            if captured.tokens.shape[0] != batch_step:
+                raise RuntimeError(
+                    f"Backbone tap {tap.name!r} built batch size {captured.tokens.shape[0]}, "
+                    f"expected {batch_step}"
+                )
+            captured_chunks[tap.name].append(project_captured_tokens(captured, tap.config))
+            seen_counts[tap.name] = seen + batch_step
 
         return hook
+
+    forward_kwargs = _feature_forward_kwargs(adapter)
 
     # Keep prepared-root entry/exit hooks balanced, including FSDP parameter resharding.
     # Checkpoint recomputation would re-enter a tap after the feature session ends.
     with ExitStack() as stack:
-        for module in root.modules():
-            if getattr(module, "gradient_checkpointing", False):
-                module.gradient_checkpointing = False
-                stack.callback(setattr, module, "gradient_checkpointing", True)
-        for entry in entries:
-            if entry.block >= len(root.transformer_blocks):
-                raise ValueError(f"Missing transformer block {entry.block} for {entry.name}")
-            handle = root.transformer_blocks[entry.block].register_forward_hook(capture(entry))
+        for root in _collect_checkpoint_modules(adapter, taps):
+            for module in root.modules():
+                if getattr(module, "gradient_checkpointing", False):
+                    module.gradient_checkpointing = False
+                    stack.callback(setattr, module, "gradient_checkpointing", True)
+        for tap in taps:
+            blocks = tap.stack_spec.resolve_blocks(adapter, sigma)
+            if tap.block_index >= len(blocks):
+                raise ValueError(
+                    f"Missing block {tap.block_index} on stack {tap.stack_name!r} for {tap.name}"
+                )
+            handle = blocks[tap.block_index].register_forward_hook(make_hook(tap))
             stack.callback(handle.remove)
 
         def predict():
             # Enter inside the prepared root so Accelerate's autocast cannot
             # override the feature or vector-Jacobian precision.
             with torch.autocast(
-                latent.device.type,
+                device.type,
                 dtype=compute_dtype,
                 enabled=compute_dtype in (torch.float16, torch.bfloat16),
             ):
-                return adapter.forward_flow_features(
-                    component, samples, noised, sigma, trainer.training_args.guidance_scale
+                return adapter.forward_state(
+                    batch=chunk_batch,
+                    state=noised.state,
+                    times=times,
+                    next_state=None,
+                    compute_log_prob=False,
+                    return_fields=("velocity",),
+                    **forward_kwargs,
                 )
 
-        composed_forward(trainer.model_bundle, predict)
-    if set(features) != {entry.name for entry in entries}:
-        raise RuntimeError("The prepared transformer did not execute all requested feature taps")
+        if trainer.model_bundle is not None:
+            composed_forward(trainer.model_bundle, predict)
+        else:
+            predict()
+
+    features: dict[str, torch.Tensor] = {}
+    for tap in taps:
+        if seen_counts[tap.name] != chunk_size:
+            raise RuntimeError(
+                f"Backbone tap {tap.name!r} captured {seen_counts[tap.name]} samples, "
+                f"expected {chunk_size}; verify the hooked block stack executed at sigma={sigma!r}"
+            )
+        parts = captured_chunks[tap.name]
+        features[tap.name] = parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
     return features
-
-
-def _entries_by_sigma(adapter):
-    entries = defaultdict(list)
-    for entry in adapter.flow_feature_entries:
-        entries[entry.sigma].append(entry)
-    return entries.values()
 
 
 @torch.no_grad()
 def collect_backbone_features(
-    trainer, samples: list, state: LatentState
+    trainer: Any,
+    samples: Sequence[BaseSample],
+    state: LatentState,
+    resolved_taps: Sequence[ResolvedBackboneTap] | None = None,
 ) -> dict[str, torch.Tensor]:
-    adapter = trainer.adapter
-    latent = state.components[adapter.flow_feature_component]
-    outputs = defaultdict(list)
-    with adapter.use_ref_parameters():
-        for _, _, members, chunk in _chunks(trainer, samples, latent):
-            for entries in _entries_by_sigma(adapter):
+    """Collect frozen backbone feature matrices ``(K, D_proj)`` for all configured taps."""
+    taps = (
+        tuple(resolved_taps)
+        if resolved_taps is not None
+        else resolve_backbone_taps(trainer.adapter, trainer.training_args.flowrdm_backbone_taps)
+    )
+    if not taps:
+        return {}
+    outputs: dict[str, list[torch.Tensor]] = defaultdict(list)
+    with trainer.adapter.use_ref_parameters():
+        for _, _, members, chunk_state in _chunks(trainer, samples, state):
+            for sigma, group_taps in _group_taps_by_sigma(taps):
                 for name, feature in _feature_pass(
-                    trainer, members, chunk.float(), entries, autocast_enabled=True
+                    trainer, members, chunk_state, sigma, group_taps, autocast_enabled=True
                 ).items():
                     outputs[name].append(feature.float().cpu())
-    return {name: torch.cat(parts) for name, parts in outputs.items()}
+    return {name: torch.cat(parts, dim=0) for name, parts in outputs.items()}
 
 
-def pull_back_backbone(trainer, samples, state, directions):
-    """Compute only input VJPs, with reference weights still installed at backward."""
+def pull_back_backbone(
+    trainer: Any,
+    samples: Sequence[BaseSample],
+    state: LatentState,
+    directions: Mapping[str, torch.Tensor],
+    resolved_taps: Sequence[ResolvedBackboneTap] | None = None,
+) -> dict[str, torch.Tensor]:
+    """Compute multi-component endpoint input VJPs with reference weights installed."""
+    taps = (
+        tuple(resolved_taps)
+        if resolved_taps is not None
+        else resolve_backbone_taps(trainer.adapter, trainer.training_args.flowrdm_backbone_taps)
+    )
+    if not taps:
+        return {}
     adapter = trainer.adapter
-    component_name = adapter.flow_feature_component
-    latent = state.components[component_name]
-    mask = None if state.active_masks is None else state.active_masks[component_name]
-    per_entry = defaultdict(list)
-    combined = []
+    component_names = state.component_names
+    masks = state.active_masks or {}
+
+    active_meshes = _active_token_meshes(trainer)
     peers = 1
-    for mesh in _token_meshes(trainer):
-        peers *= mesh.size()
+    for axis_mesh in active_meshes.values():
+        peers *= axis_mesh.size()
     topology = parallel_topology(trainer.accelerator)
     cp_group = (
         trainer.accelerator.torch_device_mesh["cp"].get_group() if topology.cp_size > 1 else None
     )
 
-    def replicated_input_gradient(value):
+    def replicated_input_gradient(value: torch.Tensor) -> torch.Tensor:
         value = value.detach()
         if cp_group is not None:
-            # The native CP entry slices the replicated latent. Its backward
-            # writes only this rank's token contribution into the input leaf.
+            # Native CP slices replicated latents; summing across CP reconstructs the full leaf grad.
+            # CP-replicated streams are divided by peers (including cp_size), so summing yields 1x too.
             dist.all_reduce(value, group=cp_group)
         return value.cpu()
 
-    separate = adapter.flow_feature_normalize_entries
-    with adapter.use_ref_parameters(), trainer.accelerator.no_sync(trainer.model_bundle):
+    separate = trainer.training_args.flowrdm_feature_normalization == "per_tap"
+    per_tap_chunks: dict[str, dict[str, list[torch.Tensor]]] = {
+        tap.name: {comp: [] for comp in component_names} for tap in taps
+    }
+    joint_chunks: dict[str, list[torch.Tensor]] = {comp: [] for comp in component_names}
+
+    no_sync_ctx = (
+        trainer.accelerator.no_sync(trainer.model_bundle)
+        if trainer.model_bundle is not None
+        else ExitStack()
+    )
+
+    with adapter.use_ref_parameters(), no_sync_ctx:
         with torch.enable_grad():
-            for start, stop, members, chunk in _chunks(trainer, samples, latent):
-                x = chunk.detach().float().requires_grad_(True)
-                pulled = torch.zeros_like(x)
-                for entries in _entries_by_sigma(adapter):
-                    features = _feature_pass(trainer, members, x, entries, autocast_enabled=False)
+            for start, stop, members, chunk_state in _chunks(trainer, samples, state):
+                leaves = {
+                    comp: chunk_state.components[comp].detach().float().requires_grad_(True)
+                    for comp in component_names
+                }
+                leaf_list = [leaves[comp] for comp in component_names]
+                leaf_state = LatentState(leaves, active_masks=chunk_state.active_masks)
+                pulled = {comp: torch.zeros_like(leaves[comp]) for comp in component_names}
+
+                for sigma, group_taps in _group_taps_by_sigma(taps):
+                    features = _feature_pass(
+                        trainer, members, leaf_state, sigma, group_taps, autocast_enabled=False
+                    )
                     terms = [
                         (
-                            features[entry.name]
-                            * directions[entry.name][start:stop].to(features[entry.name])
+                            features[tap.name]
+                            * directions[tap.name][start:stop].to(features[tap.name])
                         ).sum()
+                        * (1.0 if separate else tap.config.weight)
                         / peers
-                        for entry in entries
+                        for tap in group_taps
                     ]
                     if separate:
-                        for index, (entry, term) in enumerate(zip(entries, terms)):
-                            (value,) = torch.autograd.grad(
-                                term, x, retain_graph=index + 1 < len(terms)
+                        for index, (tap, term) in enumerate(zip(group_taps, terms)):
+                            grads = torch.autograd.grad(
+                                term,
+                                leaf_list,
+                                retain_graph=index + 1 < len(terms),
+                                allow_unused=True,
                             )
-                            per_entry[entry.name].append(replicated_input_gradient(value))
+                            for comp, leaf, grad in zip(component_names, leaf_list, grads):
+                                zero_or_grad = torch.zeros_like(leaf) if grad is None else grad
+                                per_tap_chunks[tap.name][comp].append(
+                                    replicated_input_gradient(zero_or_grad)
+                                )
                     else:
-                        (value,) = torch.autograd.grad(torch.stack(terms).sum(), x)
-                        pulled.add_(value.detach())
+                        grads = torch.autograd.grad(
+                            torch.stack(terms).sum(),
+                            leaf_list,
+                            allow_unused=True,
+                        )
+                        for comp, grad in zip(component_names, grads):
+                            if grad is not None:
+                                pulled[comp].add_(grad.detach())
+
                 if not separate:
-                    combined.append(replicated_input_gradient(pulled))
-    if separate:
-        combined = [
-            sum(normalize_direction(torch.cat(parts), mask) for parts in per_entry.values())
-        ]
-    return {component_name: normalize_direction(torch.cat(combined), mask)}
+                    for comp in component_names:
+                        joint_chunks[comp].append(replicated_input_gradient(pulled[comp]))
+
+    result: dict[str, torch.Tensor] = {}
+    for comp in component_names:
+        mask = masks.get(comp)
+        if separate:
+            summed = sum(
+                tap.config.weight
+                * normalize_direction(torch.cat(per_tap_chunks[tap.name][comp], dim=0), mask)
+                for tap in taps
+            )
+            result[comp] = normalize_direction(summed, mask)
+        else:
+            result[comp] = normalize_direction(torch.cat(joint_chunks[comp], dim=0), mask)
+    return result

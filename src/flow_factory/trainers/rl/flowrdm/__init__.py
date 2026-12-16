@@ -23,6 +23,7 @@ from dataclasses import replace
 import torch
 
 from ....contracts.reward_overlap import RANK_LOCAL_REWARD_OPTIMIZATION_OVERLAP
+from ....models.backbone_features import ResolvedBackboneTap, resolve_backbone_taps
 from ....samples import BaseSample, LatentState
 from ....utils.dist import data_parallel_geometry
 from ...abc import BaseTrainer
@@ -35,6 +36,7 @@ from ..velocity_replay import (
     velocity_replay_identity,
     velocity_replay_terminal_state,
 )
+from .backbone import collect_backbone_features, pull_back_backbone
 from .objective import (
     BandwidthState,
     centered_reward_weights,
@@ -80,22 +82,38 @@ class FlowRDMTrainer(BaseTrainer):
 
     def _initialize_snapshots(self) -> None:
         self._flowrdm_bandwidth = BandwidthState()
+        self._resolved_backbone_taps: tuple[ResolvedBackboneTap, ...] = ()
         if self._algorithm_runtime_child_names():
             self.register_runtime_child("flowrdm_bandwidth", self._flowrdm_bandwidth)
 
+    def _get_resolved_backbone_taps(self) -> tuple[ResolvedBackboneTap, ...]:
+        """Return resolved taps lazily so lightweight test harnesses stay valid."""
+        configured = self.training_args.flowrdm_backbone_taps
+        if not configured:
+            return ()
+        resolved = getattr(self, "_resolved_backbone_taps", ())
+        if len(resolved) != len(configured):
+            resolved = resolve_backbone_taps(self.adapter, configured)
+            self._resolved_backbone_taps = resolved
+        return resolved
+
     def _validate_paradigm_dynamics(self):
-        if self.training_args.flowrdm_representation == "backbone":
-            if not getattr(self.adapter, "flow_feature_entries", ()):
-                raise ValueError(
-                    f"{type(self.adapter).__name__} has no declared frozen backbone representation; "
-                    "select train.flowrdm_representation='latent'"
-                )
+        if self.training_args.flowrdm_backbone_taps:
+            self._resolved_backbone_taps = resolve_backbone_taps(
+                self.adapter, self.training_args.flowrdm_backbone_taps
+            )
 
     def runtime_execution_identity_payload(self) -> dict:
-        return {
+        payload = {
             **super().runtime_execution_identity_payload(),
             **velocity_replay_identity(self.adapter),
+            "flowrdm_latent_weight": float(self.training_args.flowrdm_latent_weight),
+            "flowrdm_feature_normalization": self.training_args.flowrdm_feature_normalization,
         }
+        taps = self._get_resolved_backbone_taps()
+        if taps:
+            payload["flowrdm_backbone_taps"] = [tap.identity_dict() for tap in taps]
+        return payload
 
     def sample(self) -> list[BaseSample]:
         return sample_velocity_trajectory(self)
@@ -106,14 +124,13 @@ class FlowRDMTrainer(BaseTrainer):
     def _representation(self, members):
         state = terminal_group(self.adapter, members)
         masks = state.active_masks or {}
-        features = {
-            name: feature_matrix(latent, masks.get(name))
-            for name, latent in state.components.items()
-        }
-        if self.training_args.flowrdm_representation == "backbone":
-            from .backbone import collect_backbone_features
-
-            features.update(collect_backbone_features(self, members, state))
+        features: dict[str, torch.Tensor] = {}
+        if self.training_args.flowrdm_latent_weight > 0.0:
+            for name, latent in state.components.items():
+                features[name] = feature_matrix(latent, masks.get(name))
+        taps = self._get_resolved_backbone_taps()
+        if taps:
+            features.update(collect_backbone_features(self, members, state, taps))
         return state, features
 
     def _calibrate(self, groups) -> None:
@@ -166,19 +183,19 @@ class FlowRDMTrainer(BaseTrainer):
             )
             for name, feature in features.items()
         }
-        backbone = {}
-        latent_weight = 1.0
-        if self.training_args.flowrdm_representation == "backbone":
-            from .backbone import pull_back_backbone
-
-            backbone = pull_back_backbone(self, members, state, feature_directions)
-            latent_weight = self.adapter.flow_feature_latent_weight
+        taps = self._get_resolved_backbone_taps()
+        backbone = (
+            pull_back_backbone(self, members, state, feature_directions, taps) if taps else {}
+        )
+        latent_weight = self.training_args.flowrdm_latent_weight
         directions = {}
         for name, latent in state.components.items():
             mask = masks.get(name)
-            direction = latent_weight * normalize_direction(
-                feature_directions[name].reshape_as(latent), mask
-            )
+            direction = torch.zeros_like(latent, dtype=torch.float32)
+            if latent_weight > 0.0:
+                direction = direction + latent_weight * normalize_direction(
+                    feature_directions[name].reshape_as(latent), mask
+                )
             if name in backbone:
                 direction = direction + backbone[name]
             directions[name] = normalize_direction(direction, mask)

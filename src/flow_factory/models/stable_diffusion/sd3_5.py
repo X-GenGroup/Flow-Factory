@@ -48,12 +48,17 @@ from ...utils.trajectory_collector import (
     create_trajectory_collector,
 )
 from ..abc import BaseAdapter
+from ..backbone_features import (
+    BackboneFeatureSurface,
+    TapRuntimeContext,
+    mmdit_double_block_stack,
+    unwrap_component_root,
+)
 from ..configured_image_output import (
     ConfiguredImageOutputAdapterMixin,
     EncodedImageTensor,
     encode_shift_scale_vae_image,
 )
-from ..flow_representation import FlowFeature
 from ..parallelism.context import ContextParallelCapability, ContextParallelLayout
 from ..parallelism.plan import ConditionalEntry
 from ..parallelism.sequence import (
@@ -88,30 +93,20 @@ class SD3_5Sample(BaseSample):
     negative_pooled_prompt_embeds: Optional[torch.Tensor] = None
 
 
+def _sd35_image_grid(ctx: TapRuntimeContext) -> Tuple[int, int]:
+    latent = ctx.state.components["latent"]
+    patch_size = int(unwrap_component_root(ctx.adapter, "transformer").config.patch_size)
+    return int(latent.shape[2]) // patch_size, int(latent.shape[3]) // patch_size
+
+
 class SD3_5Adapter(ConfiguredImageOutputAdapterMixin, BaseAdapter):
     """Concrete implementation for Stable Diffusion 3.5 medium."""
 
     sequence_parallel_by_default = True
-    flow_feature_component = "latent"
-    flow_feature_entries = (
-        FlowFeature(6, 0.65, 0, token_limit=77, layer_norm=True),
-        FlowFeature(8, 0.50, 0, token_limit=77, layer_norm=True),
-        FlowFeature(12, 0.80, 0, token_limit=77, layer_norm=True),
+    backbone_feature_surface = BackboneFeatureSurface(
+        stacks={"blocks": mmdit_double_block_stack(image_grid=_sd35_image_grid)},
+        default_stack="blocks",
     )
-    flow_feature_normalize_entries = False
-    flow_feature_latent_weight = 1 / 3
-
-    def forward_flow_features(self, transformer, samples, latents, sigma, guidance_scale):
-        """Run the prepared joint transformer on re-noised endpoints for feature taps."""
-        prompt = torch.stack([sample.prompt_embeds for sample in samples]).to(latents)
-        pooled = torch.stack([sample.pooled_prompt_embeds for sample in samples]).to(latents)
-        return transformer(
-            hidden_states=latents,
-            timestep=latents.new_full((len(samples),), sigma * 1000),
-            encoder_hidden_states=prompt,
-            pooled_projections=pooled,
-            return_dict=False,
-        )
 
     sft_condition_dropout_policy = CAPTION_DROPOUT
     differentiable_decode_fields = ("image",)

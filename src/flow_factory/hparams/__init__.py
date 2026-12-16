@@ -36,6 +36,7 @@ from .scheduler_args import SchedulerArguments
 from .training_args import (
     ARTTrainingArguments,
     AWMTrainingArguments,
+    BackboneTapConfig,
     CRDTrainingArguments,
     DGPOTrainingArguments,
     DiffusionOPDTrainingArguments,
@@ -70,6 +71,7 @@ __all__ = [
     "GRPOTrainingArguments",
     "DPPOTrainingArguments",
     "NFTTrainingArguments",
+    "BackboneTapConfig",
     "FlowRDMTrainingArguments",
     "ReFLTrainingArguments",
     "DRaFTTrainingArguments",
