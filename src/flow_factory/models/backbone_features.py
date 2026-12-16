@@ -209,6 +209,7 @@ class BackboneFeatureSurface:
     default_stack: str = "blocks"
     max_forward_batch_size: Optional[int] = None
     entry_policy: Optional[TapEntryPolicy] = None
+    vjp_requires_autocast: bool = False
 
     def __post_init__(self) -> None:
         if not self.stacks:

@@ -232,7 +232,7 @@ def _build_bagel_backbone_surface() -> BackboneFeatureSurface:
             image_shape = getattr(ctx.samples[0], "image_shape", None)
         if image_shape is not None and len(image_shape) == 2:
             bagel = ctx.adapter.pipeline.bagel
-            stride = int(bagel.latent_downsample) * int(bagel.latent_patch_size)
+            stride = int(bagel.latent_downsample)
             h_tok, w_tok = int(image_shape[0]) // stride, int(image_shape[1]) // stride
             if h_tok * w_tok == per_sample:
                 spatial = (h_tok, w_tok)
@@ -286,6 +286,7 @@ def _build_bagel_backbone_surface() -> BackboneFeatureSurface:
             resolve_entry_module=lambda adapter, _s: unwrap_component_root(adapter, "transformer"),
             inspect_call=inspect_entry,
         ),
+        vjp_requires_autocast=True,
     )
 
 

@@ -120,11 +120,13 @@ def _slice_batch(
 
 
 def _chunks(trainer: Any, samples: Sequence[BaseSample], state: LatentState):
-    """Yield bounded micro-chunks obeying both user and adapter forward batch ceilings."""
+    """Yield bounded micro-chunks obeying user, adapter, and CP batch ceilings."""
     size = trainer.training_args.flowrdm_feature_batch_size
     surface = getattr(trainer.adapter, "backbone_feature_surface", None)
     if surface is not None and surface.max_forward_batch_size is not None:
         size = min(size, surface.max_forward_batch_size)
+    if parallel_topology(trainer.accelerator).cp_size > 1:
+        size = 1
     device = trainer.accelerator.device
     for start in range(0, len(samples), size):
         stop = min(start + size, len(samples))
@@ -271,10 +273,21 @@ def _feature_pass(
         getattr(trainer.accelerator.state, "fsdp_plugin", None), "mixed_precision_policy", None
     )
     parameter_dtype = getattr(policy, "param_dtype", None) or _first_parameter_dtype(adapter, taps)
-    compute_dtype = torch.bfloat16 if autocast_enabled else parameter_dtype
+    surface = getattr(adapter, "backbone_feature_surface", None)
+    use_autocast = autocast_enabled or (
+        surface is not None
+        and surface.vjp_requires_autocast
+        and getattr(trainer.accelerator, "mixed_precision", "no") in ("bf16", "fp16")
+    )
+    mixed_dtype = (
+        torch.float16
+        if getattr(trainer.accelerator, "mixed_precision", "no") == "fp16"
+        else torch.bfloat16
+    )
+    compute_dtype = mixed_dtype if use_autocast else parameter_dtype
     # Only upcast fp16/bf16 cached embeddings to fp32 when running an fp32 VJP without autocast;
     # never downcast fp32/fp64 positional coordinates (e.g. MiniMax H3 position_ids).
-    upcast_to_fp32 = (not autocast_enabled) and compute_dtype == torch.float32
+    upcast_to_fp32 = (not use_autocast) and compute_dtype == torch.float32
     chunk_batch = _build_device_batch(samples, device, upcast_to_fp32=upcast_to_fp32)
 
     working_state = _move_latent_state(
@@ -351,7 +364,6 @@ def _feature_pass(
 
     # Keep prepared-root entry/exit hooks balanced, including FSDP parameter resharding.
     # Checkpoint recomputation would re-enter a tap after the feature session ends.
-    surface = getattr(adapter, "backbone_feature_surface", None)
     entry_policy = surface.entry_policy if surface is not None else None
     entry_scope_stack: list[tuple[Any, Any]] = []
 
@@ -424,6 +436,7 @@ def _feature_pass(
                     next_state=None,
                     compute_log_prob=False,
                     return_fields=("velocity",),
+                    noise_level=0.0,
                     **forward_kwargs,
                 )
 
