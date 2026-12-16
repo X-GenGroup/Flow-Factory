@@ -45,6 +45,15 @@ from ...utils.trajectory_collector import (
     create_trajectory_collector,
 )
 from ..abc import BaseAdapter
+from ..backbone_features import (
+    BackboneFeatureSurface,
+    BlockStackSpec,
+    CapturedTokens,
+    StreamSpec,
+    TapRuntimeContext,
+    select_output_tensor,
+    unwrap_component_root,
+)
 from ..compute_precision import ComputePrecisionPolicy, ComputePrecisionRule
 from ..output_state import DecodedMediaBatch, EncodedOutputState, OutputStateCodec
 from ..parallelism.context import ContextParallelBoundary, ContextParallelCapability
@@ -81,7 +90,50 @@ class WanT2VSample(T2VSample):
     _shared_fields: ClassVar[frozenset[str]] = frozenset({})
 
 
+def _resolve_wan_blocks(adapter: Any, sigma: float):
+    boundary_ratio = getattr(getattr(adapter.pipeline, "config", None), "boundary_ratio", None)
+    if boundary_ratio is None or sigma >= float(boundary_ratio):
+        return unwrap_component_root(adapter, "transformer").blocks
+    return unwrap_component_root(adapter, "transformer_2").blocks
+
+
+def _build_wan_video_stream(tokens: torch.Tensor, ctx: TapRuntimeContext) -> CapturedTokens:
+    latent = ctx.state.components["latent"]
+    boundary_ratio = getattr(getattr(ctx.adapter.pipeline, "config", None), "boundary_ratio", None)
+    comp = (
+        "transformer"
+        if (boundary_ratio is None or ctx.sigma >= float(boundary_ratio))
+        else "transformer_2"
+    )
+    pt, ph, pw = unwrap_component_root(ctx.adapter, comp).config.patch_size
+    spatial_shape = (
+        int(latent.shape[2]) // int(pt),
+        int(latent.shape[3]) // int(ph),
+        int(latent.shape[4]) // int(pw),
+    )
+    target_len = spatial_shape[0] * spatial_shape[1] * spatial_shape[2]
+    if tokens.shape[1] > target_len:
+        tokens = tokens[:, :target_len]
+    return CapturedTokens(tokens=tokens, valid_mask=None, spatial_shape=spatial_shape)
+
+
 class Wan2_T2V_Adapter(BaseAdapter):
+
+    backbone_feature_surface = BackboneFeatureSurface(
+        stacks={
+            "blocks": BlockStackSpec(
+                resolve_blocks=_resolve_wan_blocks,
+                streams={
+                    "video": StreamSpec(
+                        spatial_rank=3,
+                        select_raw=select_output_tensor(None),
+                        build=_build_wan_video_stream,
+                    )
+                },
+            )
+        },
+        default_stack="blocks",
+    )
 
     differentiable_decode_fields = ("video",)
     supports_sharded_target_materialization = True

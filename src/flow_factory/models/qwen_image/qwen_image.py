@@ -53,6 +53,12 @@ from ...utils.trajectory_collector import (
     create_trajectory_collector,
 )
 from ..abc import BaseAdapter
+from ..backbone_features import (
+    BackboneFeatureSurface,
+    TapRuntimeContext,
+    mmdit_double_block_stack,
+    packed_image_grid_from_context,
+)
 from ..configured_image_output import (
     ConfiguredImageOutputAdapterMixin,
     EncodedImageTensor,
@@ -98,8 +104,20 @@ class QwenImageSample(T2ISample):
     img_shapes: Optional[List[Tuple[int, int, int]]] = None
 
 
+def _qwen_image_grid(ctx: TapRuntimeContext) -> Tuple[int, int]:
+    shapes = getattr(ctx.samples[0], "img_shapes", None)
+    if shapes and isinstance(shapes[0], (list, tuple)) and len(shapes[0]) == 3:
+        return int(shapes[0][1]), int(shapes[0][2])
+    return packed_image_grid_from_context(ctx)
+
+
 class QwenImageAdapter(ConfiguredImageOutputAdapterMixin, BaseAdapter):
     """Adapter for Qwen-Image text-to-image models."""
+
+    backbone_feature_surface = BackboneFeatureSurface(
+        stacks={"blocks": mmdit_double_block_stack(image_grid=_qwen_image_grid)},
+        default_stack="blocks",
+    )
 
     sft_condition_dropout_policy = CAPTION_DROPOUT
     differentiable_decode_fields = ("image",)

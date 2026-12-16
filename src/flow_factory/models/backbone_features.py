@@ -467,6 +467,15 @@ def build_text_stream(
     embeds = ctx.batch.get(embeds_key)
     orig_len: Optional[int] = None
     mask_tensor: Optional[torch.Tensor] = None
+    if isinstance(mask, list) and mask and all(isinstance(m, torch.Tensor) for m in mask):
+        max_len = max(int(m.shape[-1]) for m in mask)
+        padded = torch.zeros((len(mask), max_len), dtype=torch.bool, device=tokens.device)
+        for row, item in enumerate(mask):
+            flat = item.reshape(-1)
+            padded[row, : flat.numel()] = flat.to(device=tokens.device, dtype=torch.bool)
+        mask = padded
+    if isinstance(mask, torch.Tensor) and mask.ndim == 3 and mask.shape[1] == 1:
+        mask = mask.squeeze(1)
     if isinstance(mask, torch.Tensor) and mask.ndim == 2:
         orig_len = mask.shape[1]
         mask_tensor = mask.to(device=tokens.device, dtype=torch.bool)
@@ -567,4 +576,98 @@ def mmdit_double_block_stack(
     return BlockStackSpec(
         resolve_blocks=attr_blocks_resolver(component_name, attr_path),
         streams=streams,
+    )
+
+
+def packed_image_grid_from_context(
+    ctx: TapRuntimeContext,
+    *,
+    ids_keys: Tuple[str, ...] = ("latent_ids", "img_ids"),
+) -> Tuple[int, int]:
+    """Resolve 2D ``(H_tok, W_tok)`` grid for packed-token image models (FLUX / Qwen)."""
+    sample = ctx.samples[0]
+    height = getattr(sample, "height", None)
+    width = getattr(sample, "width", None)
+    vae_scale = getattr(getattr(ctx.adapter, "pipeline", None), "vae_scale_factor", None)
+    if height is not None and width is not None and vae_scale is not None:
+        token_stride = 2 * int(vae_scale)
+        return int(height) // token_stride, int(width) // token_stride
+    for key in ids_keys:
+        ids = ctx.batch.get(key)
+        if isinstance(ids, list) and ids:
+            ids = ids[0]
+        if isinstance(ids, torch.Tensor) and ids.ndim >= 2:
+            coords = ids[0] if ids.ndim == 3 else ids
+            if coords.shape[-1] == 3:
+                return int(coords[:, 1].max().item()) + 1, int(coords[:, 2].max().item()) + 1
+            if coords.shape[-1] >= 4:
+                return int(coords[:, 1].max().item()) + 1, int(coords[:, 2].max().item()) + 1
+    raise ValueError(
+        f"{type(ctx.adapter).__name__} could not infer 2D packed image grid from sample geometry or {ids_keys}"
+    )
+
+
+def flux2_backbone_surface() -> BackboneFeatureSurface:
+    """Build the shared ``BackboneFeatureSurface`` for ``Flux2Transformer2DModel`` adapters."""
+
+    def _text_len(ctx: TapRuntimeContext) -> int:
+        prompt = ctx.batch.get("prompt_embeds")
+        if isinstance(prompt, torch.Tensor) and prompt.ndim == 3:
+            return int(prompt.shape[1])
+        raise ValueError("Flux2 single-block stream extraction requires 3D prompt_embeds in batch")
+
+    def _single_text(tokens: torch.Tensor, ctx: TapRuntimeContext) -> CapturedTokens:
+        t_len = _text_len(ctx)
+        return CapturedTokens(tokens=tokens[:, :t_len], valid_mask=None, spatial_shape=None)
+
+    def _single_image(tokens: torch.Tensor, ctx: TapRuntimeContext) -> CapturedTokens:
+        t_len = _text_len(ctx)
+        grid = packed_image_grid_from_context(ctx)
+        target_len = grid[0] * grid[1]
+        return build_target_image_stream(
+            tokens[:, t_len:], target_len=target_len, spatial_shape=grid
+        )
+
+    def _single_reference(tokens: torch.Tensor, ctx: TapRuntimeContext) -> CapturedTokens:
+        t_len = _text_len(ctx)
+        grid = packed_image_grid_from_context(ctx)
+        target_len = grid[0] * grid[1]
+        return build_reference_image_stream(tokens[:, t_len:], target_len=target_len)
+
+    def _single_joint(tokens: torch.Tensor, _ctx: TapRuntimeContext) -> CapturedTokens:
+        return CapturedTokens(tokens=tokens, valid_mask=None, spatial_shape=None)
+
+    return BackboneFeatureSurface(
+        stacks={
+            "double": mmdit_double_block_stack(
+                image_grid=packed_image_grid_from_context,
+                has_reference=True,
+            ),
+            "single": BlockStackSpec(
+                resolve_blocks=attr_blocks_resolver("transformer", "single_transformer_blocks"),
+                streams={
+                    "joint": StreamSpec(
+                        spatial_rank=0,
+                        select_raw=select_output_tensor(None),
+                        build=_single_joint,
+                    ),
+                    "text": StreamSpec(
+                        spatial_rank=0,
+                        select_raw=select_output_tensor(None),
+                        build=_single_text,
+                    ),
+                    "image": StreamSpec(
+                        spatial_rank=2,
+                        select_raw=select_output_tensor(None),
+                        build=_single_image,
+                    ),
+                    "reference": StreamSpec(
+                        spatial_rank=0,
+                        select_raw=select_output_tensor(None),
+                        build=_single_reference,
+                    ),
+                },
+            ),
+        },
+        default_stack="double",
     )

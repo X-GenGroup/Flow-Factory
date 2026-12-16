@@ -50,6 +50,7 @@ from ...utils.trajectory_collector import (
     create_trajectory_collector,
 )
 from ..abc import BaseAdapter
+from ..backbone_features import backbone_tap_context
 from ..output_state import DecodedMediaBatch, EncodedOutputState
 from ..parallelism.context import ContextParallelBoundary, ContextParallelCapability
 from ..parallelism.plan import ComposedParallelStyle, ConditionalEntry
@@ -65,6 +66,7 @@ from ..sft_dropout import CAPTION_DROPOUT
 from ._common import (
     LTX2_COMPONENT_ORDER,
     attach_ltx2_state_masks,
+    build_ltx2_backbone_surface,
     build_ltx2_component_step_output,
     build_ltx2_full_component_schedule,
     build_ltx2_joint_forward_kwargs,
@@ -222,6 +224,7 @@ class LTX2_T2AV_Adapter(BaseAdapter):
     log_probs is the joint policy log_prob that drives policy gradient training.
     """
 
+    backbone_feature_surface = build_ltx2_backbone_surface()
     differentiable_decode_fields = ("video", "audio")
     differentiable_decode_modules = ("vae", "audio_vae", "vocoder")
 
@@ -1169,7 +1172,10 @@ class LTX2_T2AV_Adapter(BaseAdapter):
             vid_coords, aud_coords = video_coords, audio_coords
             ts = t
 
-        with self.pipeline.transformer.cache_context("cond_uncond"):
+        with (
+            backbone_tap_context(video_shape=(latent_f, latent_h, latent_w)),
+            self.pipeline.transformer.cache_context("cond_uncond"),
+        ):
             video_pred, audio_pred = self.transformer(
                 hidden_states=lat_in.to(dtype),
                 audio_hidden_states=aud_in.to(dtype),

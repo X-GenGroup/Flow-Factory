@@ -73,18 +73,18 @@ def _move_latent_state(
     return LatentState(components, active_masks=masks)
 
 
-def _align_value(value: Any, device: torch.device, float_dtype: torch.dtype | None) -> Any:
-    """Recursively move tensors to ``device`` and optionally align floating dtypes."""
+def _align_value(value: Any, device: torch.device, upcast_to_fp32: bool) -> Any:
+    """Recursively move tensors to ``device`` and upcast low-precision floats for FP32 VJP."""
     if isinstance(value, torch.Tensor):
-        if float_dtype is not None and value.is_floating_point():
-            return value.to(device=device, dtype=float_dtype)
+        if upcast_to_fp32 and value.dtype in (torch.float16, torch.bfloat16):
+            return value.to(device=device, dtype=torch.float32)
         return value.to(device=device)
     if isinstance(value, dict):
-        return {k: _align_value(v, device, float_dtype) for k, v in value.items()}
+        return {k: _align_value(v, device, upcast_to_fp32) for k, v in value.items()}
     if isinstance(value, list):
-        return [_align_value(item, device, float_dtype) for item in value]
+        return [_align_value(item, device, upcast_to_fp32) for item in value]
     if isinstance(value, tuple):
-        return tuple(_align_value(item, device, float_dtype) for item in value)
+        return tuple(_align_value(item, device, upcast_to_fp32) for item in value)
     return value
 
 
@@ -92,12 +92,12 @@ def _build_device_batch(
     samples: Sequence[BaseSample],
     device: torch.device,
     *,
-    float_dtype: torch.dtype | None,
+    upcast_to_fp32: bool,
 ) -> StackedSampleBatch:
     """Stack ``samples`` onto ``device`` without mutating the caller's CPU records."""
     batch = BaseSample.stack(list(samples))
     for key in list(batch.keys()):
-        batch[key] = _align_value(batch[key], device, float_dtype)
+        batch[key] = _align_value(batch[key], device, upcast_to_fp32)
     return batch
 
 
@@ -108,12 +108,12 @@ def _slice_batch(
     stop: int,
     device: torch.device,
     *,
-    float_dtype: torch.dtype | None,
+    upcast_to_fp32: bool,
 ) -> StackedSampleBatch:
     """Return a sub-batch matching ``[start:stop]`` (zero-copy when the full chunk ran)."""
     if start == 0 and stop == len(chunk_batch.samples):
         return chunk_batch
-    return _build_device_batch(sub_samples, device, float_dtype=float_dtype)
+    return _build_device_batch(sub_samples, device, upcast_to_fp32=upcast_to_fp32)
 
 
 def _chunks(trainer: Any, samples: Sequence[BaseSample], state: LatentState):
@@ -150,14 +150,21 @@ def _active_token_meshes(trainer: Any) -> dict[str, Any]:
 
 
 def _first_parameter_dtype(adapter: Any, taps: Sequence[ResolvedBackboneTap]) -> torch.dtype:
-    """Resolve the active parameter dtype from the hooked block stack or primary transformer."""
+    """Resolve the active linear weight dtype from hooked blocks, avoiding fp32 norm tables."""
     for tap in taps:
         blocks = tap.stack_spec.resolve_blocks(adapter, tap.config.sigma)
         if blocks:
-            for param in blocks[tap.block_index].parameters():
+            block = blocks[tap.block_index]
+            for module in block.modules():
+                if isinstance(module, (nn.Linear, nn.Conv1d, nn.Conv2d, nn.Conv3d)):
+                    return module.weight.dtype
+            for param in block.parameters():
                 return param.dtype
     component = adapter.get_component("transformer")
     root = adapter._unwrap(component) if hasattr(adapter, "_unwrap") else component
+    for module in root.modules():
+        if isinstance(module, (nn.Linear, nn.Conv1d, nn.Conv2d, nn.Conv3d)):
+            return module.weight.dtype
     for param in root.parameters():
         return param.dtype
     return torch.float32
@@ -189,26 +196,49 @@ def _group_taps_by_sigma(
 
 
 def _collect_checkpoint_modules(
-    adapter: Any, taps: Sequence[ResolvedBackboneTap]
+    trainer: Any, adapter: Any, taps: Sequence[ResolvedBackboneTap]
 ) -> list[nn.Module]:
     """Return unique target roots whose gradient checkpointing must be paused during taps."""
     seen: set[int] = set()
     roots: list[nn.Module] = []
 
-    def add(module: nn.Module) -> None:
-        if id(module) not in seen:
-            seen.add(id(module))
-            roots.append(module)
+    def add(module: Any) -> None:
+        if module is None:
+            return
+        candidate = getattr(module, "inner", module)
+        if hasattr(adapter, "_unwrap"):
+            candidate = adapter._unwrap(candidate)
+        if hasattr(candidate, "get_base_model"):
+            candidate = candidate.get_base_model()
+        if isinstance(candidate, nn.Module) and id(candidate) not in seen:
+            seen.add(id(candidate))
+            roots.append(candidate)
 
-    target_names = getattr(adapter, "target_components", None) or ()
-    for name in target_names:
+    bundle = getattr(trainer, "model_bundle", None)
+    if bundle is not None:
+        inner_bundle = adapter._unwrap(bundle) if hasattr(adapter, "_unwrap") else bundle
+        members = getattr(inner_bundle, "members", None)
+        if members is not None and hasattr(members, "values"):
+            for member in members.values():
+                add(member)
+
+    component_names: list[str] = []
+    model_args = getattr(adapter, "model_args", None)
+    raw_targets = getattr(model_args, "target_components", None) if model_args is not None else None
+    if isinstance(raw_targets, str):
+        component_names.append(raw_targets)
+    elif raw_targets:
+        component_names.extend(raw_targets)
+    for attr in ("target_components", "trainable_component_names"):
+        extra = getattr(adapter, attr, None)
+        if isinstance(extra, str):
+            component_names.append(extra)
+        elif extra:
+            component_names.extend(extra)
+    for name in dict.fromkeys(component_names):
         if hasattr(adapter, "has_component") and not adapter.has_component(name):
             continue
-        component = adapter.get_component(name)
-        root = adapter._unwrap(component) if hasattr(adapter, "_unwrap") else component
-        if hasattr(root, "get_base_model"):
-            root = root.get_base_model()
-        add(root)
+        add(adapter.get_component(name))
     for tap in taps:
         for block in tap.stack_spec.resolve_blocks(adapter, tap.config.sigma):
             add(block)
@@ -239,10 +269,10 @@ def _feature_pass(
     )
     parameter_dtype = getattr(policy, "param_dtype", None) or _first_parameter_dtype(adapter, taps)
     compute_dtype = torch.bfloat16 if autocast_enabled else parameter_dtype
-    # When autocast is disabled (e.g. FP32 VJP with fp16 cached text embeddings),
-    # align floating conditioning tensors to ``compute_dtype`` so linear layers agree.
-    align_dtype = None if autocast_enabled else compute_dtype
-    chunk_batch = _build_device_batch(samples, device, float_dtype=align_dtype)
+    # Only upcast fp16/bf16 cached embeddings to fp32 when running an fp32 VJP without autocast;
+    # never downcast fp32/fp64 positional coordinates (e.g. MiniMax H3 position_ids).
+    upcast_to_fp32 = (not autocast_enabled) and compute_dtype == torch.float32
+    chunk_batch = _build_device_batch(samples, device, upcast_to_fp32=upcast_to_fp32)
 
     working_state = _move_latent_state(
         clean_state,
@@ -287,7 +317,12 @@ def _feature_pass(
                 )
             sub_samples = samples[seen : seen + batch_step]
             sub_batch = _slice_batch(
-                chunk_batch, sub_samples, seen, seen + batch_step, device, float_dtype=align_dtype
+                chunk_batch,
+                sub_samples,
+                seen,
+                seen + batch_step,
+                device,
+                upcast_to_fp32=upcast_to_fp32,
             )
             sub_state = _slice_latent_state(working_state, seen, seen + batch_step)
             ctx = TapRuntimeContext(
@@ -314,7 +349,7 @@ def _feature_pass(
     # Keep prepared-root entry/exit hooks balanced, including FSDP parameter resharding.
     # Checkpoint recomputation would re-enter a tap after the feature session ends.
     with ExitStack() as stack:
-        for root in _collect_checkpoint_modules(adapter, taps):
+        for root in _collect_checkpoint_modules(trainer, adapter, taps):
             for module in root.modules():
                 if getattr(module, "gradient_checkpointing", False):
                     module.gradient_checkpointing = False
@@ -385,7 +420,7 @@ def collect_backbone_features(
                 for name, feature in _feature_pass(
                     trainer, members, chunk_state, sigma, group_taps, autocast_enabled=True
                 ).items():
-                    outputs[name].append(feature.float().cpu())
+                    outputs[name].append(feature.detach().float().cpu())
     return {name: torch.cat(parts, dim=0) for name, parts in outputs.items()}
 
 

@@ -47,6 +47,15 @@ from ...samples import (
 from ...scheduler import MiniMaxH3SDEScheduler, SchedulerGroup
 from ...utils.logger_utils import setup_logger
 from ..abc import BaseAdapter
+from ..backbone_features import (
+    BackboneFeatureSurface,
+    BlockStackSpec,
+    CapturedTokens,
+    StreamSpec,
+    TapRuntimeContext,
+    select_output_tensor,
+    unwrap_component_root,
+)
 from ..checkpointing import CheckpointUnit
 from ..output_state import DecodedMediaBatch, EncodedOutputState, OutputStateCodec
 from ..parallelism.context import ContextParallelBoundary, ContextParallelCapability
@@ -105,6 +114,81 @@ _H3_OPTIONAL_AUDIO_REFERENCE_FORMAT = MediaFormat(
 )
 
 
+def _build_h3_backbone_surface() -> BackboneFeatureSurface:
+    """Build the shared packed audio-video-text backbone surface for MiniMax H3."""
+
+    def resolve_blocks(adapter: Any, _sigma: float):
+        return unwrap_component_root(adapter, adapter.transformer_component_name).transformer_blocks
+
+    def _select_rows(
+        tokens: torch.Tensor, indices: Optional[torch.Tensor], label: str
+    ) -> torch.Tensor:
+        if indices is None or indices.numel() == 0:
+            raise ValueError(f"MiniMax H3 {label} stream has no tokens in the current forward")
+        return tokens.index_select(1, indices.to(device=tokens.device, dtype=torch.long))
+
+    def build_video(tokens: torch.Tensor, ctx: TapRuntimeContext) -> CapturedTokens:
+        selected = _select_rows(tokens, ctx.call_meta.get("video_indices"), "video")
+        shape = ctx.call_meta.get("video_shape")
+        spatial = (
+            shape
+            if shape is not None
+            and len(shape) == 3
+            and shape[0] * shape[1] * shape[2] == selected.shape[1]
+            else None
+        )
+        return CapturedTokens(tokens=selected, valid_mask=None, spatial_shape=spatial)
+
+    def build_audio(tokens: torch.Tensor, ctx: TapRuntimeContext) -> CapturedTokens:
+        selected = _select_rows(tokens, ctx.call_meta.get("audio_indices"), "audio")
+        return CapturedTokens(tokens=selected, valid_mask=None, spatial_shape=None)
+
+    def build_text(tokens: torch.Tensor, ctx: TapRuntimeContext) -> CapturedTokens:
+        selected = _select_rows(tokens, ctx.call_meta.get("text_indices"), "text")
+        return CapturedTokens(tokens=selected, valid_mask=None, spatial_shape=None)
+
+    def build_reference(tokens: torch.Tensor, ctx: TapRuntimeContext) -> CapturedTokens:
+        selected = _select_rows(tokens, ctx.call_meta.get("ref_video_indices"), "reference")
+        return CapturedTokens(tokens=selected, valid_mask=None, spatial_shape=None)
+
+    return BackboneFeatureSurface(
+        stacks={
+            "blocks": BlockStackSpec(
+                resolve_blocks=resolve_blocks,
+                streams={
+                    "video": StreamSpec(
+                        spatial_rank=3,
+                        select_raw=select_output_tensor(None),
+                        build=build_video,
+                    ),
+                    "audio": StreamSpec(
+                        spatial_rank=0,
+                        select_raw=select_output_tensor(None),
+                        build=build_audio,
+                    ),
+                    "text": StreamSpec(
+                        spatial_rank=0,
+                        select_raw=select_output_tensor(None),
+                        build=build_text,
+                    ),
+                    "reference": StreamSpec(
+                        spatial_rank=0,
+                        select_raw=select_output_tensor(None),
+                        build=build_reference,
+                    ),
+                    "joint": StreamSpec(
+                        spatial_rank=0,
+                        select_raw=select_output_tensor(None),
+                        build=lambda tokens, _ctx: CapturedTokens(tokens=tokens),
+                    ),
+                },
+            )
+        },
+        default_stack="blocks",
+        max_forward_batch_size=1,
+    )
+
+
 class _MiniMaxH3WorkflowAdapter:
     """Workflow-invariant behavior shared by the MiniMax H3 adapters.
 
@@ -114,6 +198,7 @@ class _MiniMaxH3WorkflowAdapter:
     to chunk LoRA projections under FSDP2.
     """
 
+    backbone_feature_surface = _build_h3_backbone_surface()
     sft_condition_dropout_policy = CAPTION_DROPOUT
     trajectory_component_order: ClassVar[Tuple[str, ...]] = ("video", "audio")
     differentiable_decode_fields = ("video", "audio")

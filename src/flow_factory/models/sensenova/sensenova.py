@@ -48,6 +48,18 @@ from ...utils.trajectory_collector import (
     create_trajectory_collector,
 )
 from ..abc import BaseAdapter
+from ..backbone_features import (
+    BackboneFeatureSurface,
+    BlockStackSpec,
+    CapturedTokens,
+    StreamSpec,
+    TapRuntimeContext,
+    attr_blocks_resolver,
+    backbone_tap_context,
+    select_output_tensor,
+    suspend_backbone_taps,
+    unwrap_component_root,
+)
 from ..output_state import DecodedMediaBatch, EncodedOutputState, OutputStateCodec
 from ..parallelism.context import (
     ContextParallelBoundary,
@@ -201,6 +213,43 @@ class _GenerationBranchLayout(ParallelStyle):
         return module
 
 
+def _build_sensenova_backbone_surface() -> BackboneFeatureSurface:
+    def build_image(tokens: torch.Tensor, ctx: TapRuntimeContext) -> CapturedTokens:
+        token_h = ctx.call_meta.get("token_h")
+        token_w = ctx.call_meta.get("token_w")
+        if token_h is not None and token_w is not None:
+            num_tokens = int(token_h) * int(token_w)
+            return CapturedTokens(
+                tokens=tokens[:, -num_tokens:],
+                valid_mask=None,
+                spatial_shape=(int(token_h), int(token_w)),
+            )
+        return CapturedTokens(tokens=tokens, valid_mask=None, spatial_shape=None)
+
+    return BackboneFeatureSurface(
+        stacks={
+            "layers": BlockStackSpec(
+                resolve_blocks=attr_blocks_resolver(
+                    "transformer", "model.language_model.model.layers"
+                ),
+                streams={
+                    "image": StreamSpec(
+                        spatial_rank=2,
+                        select_raw=select_output_tensor(None),
+                        build=build_image,
+                    ),
+                    "joint": StreamSpec(
+                        spatial_rank=0,
+                        select_raw=select_output_tensor(None),
+                        build=lambda tokens, _ctx: CapturedTokens(tokens=tokens),
+                    ),
+                },
+            )
+        },
+        default_stack="layers",
+    )
+
+
 class SenseNovaAdapter(BaseAdapter):
     """Adapter for SenseNova-U1 1.0/1.5 T2I and ordered multi-reference I2I.
 
@@ -222,6 +271,7 @@ class SenseNovaAdapter(BaseAdapter):
     standalone Flow-Factory VAE or text encoder.
     """
 
+    backbone_feature_surface = _build_sensenova_backbone_surface()
     differentiable_decode_fields = ("image",)
     differentiable_decode_modules = ()
 
@@ -1173,16 +1223,17 @@ class SenseNovaAdapter(BaseAdapter):
                         "SenseNovaAdapter.forward requires raw `prompt` when no prebuilt "
                         "prefix cache is supplied."
                     )
-                context = self._build_context(
-                    prompts[batch_index],
-                    shape,
-                    guidance_scale,
-                    image_guidance_scale,
-                    condition_batch[batch_index],
-                    sft_mask=(
-                        sft_condition_masks[batch_index] if sft_condition_masks else frozenset()
-                    ),
-                )
+                with suspend_backbone_taps():
+                    context = self._build_context(
+                        prompts[batch_index],
+                        shape,
+                        guidance_scale,
+                        image_guidance_scale,
+                        condition_batch[batch_index],
+                        sft_mask=(
+                            sft_condition_masks[batch_index] if sft_condition_masks else frozenset()
+                        ),
+                    )
             else:
                 context = {
                     "past_key_values": past_key_values,
@@ -1200,15 +1251,23 @@ class SenseNovaAdapter(BaseAdapter):
             try:
                 native_t = self._native_timestep(times[batch_index])
                 noise_scale = self._noise_scale(shape)
-                velocity_native = self.transformer(
-                    latents=latents[batch_index : batch_index + 1],
-                    timestep=native_t,
-                    past_key_values=context["past_key_values"],
-                    indexes_image=context["indexes_image"],
-                    attention_mask=context["attention_mask"],
-                    image_size=shape,
-                    noise_scale=noise_scale,
+                denoiser_model = unwrap_component_root(self, "transformer").model
+                token_stride = int(denoiser_model.patch_size) * int(
+                    1 / denoiser_model.downsample_ratio
                 )
+                with backbone_tap_context(
+                    token_h=shape[1] // token_stride,
+                    token_w=shape[0] // token_stride,
+                ):
+                    velocity_native = self.transformer(
+                        latents=latents[batch_index : batch_index + 1],
+                        timestep=native_t,
+                        past_key_values=context["past_key_values"],
+                        indexes_image=context["indexes_image"],
+                        attention_mask=context["attention_mask"],
+                        image_size=shape,
+                        noise_scale=noise_scale,
+                    )
                 guidance_requested = (
                     (guidance_scale != 1 or image_guidance_scale != 1)
                     if context["is_i2i"]

@@ -58,6 +58,11 @@ from ...utils.trajectory_collector import (
     create_trajectory_collector,
 )
 from ..abc import BaseAdapter
+from ..backbone_features import (
+    BackboneFeatureSurface,
+    mmdit_double_block_stack,
+    packed_image_grid_from_context,
+)
 from ..configured_image_output import (
     ConfiguredImageOutputAdapterMixin,
     EncodedImageTensor,
@@ -145,6 +150,21 @@ class FluxKontextContextParallelLayout(ContextParallelLayout):
 
 class Flux1KontextAdapter(ConfiguredImageOutputAdapterMixin, BaseAdapter):
     """Concrete implementation for Flow Matching models (FLUX.1 Kontext)."""
+
+    backbone_feature_surface = BackboneFeatureSurface(
+        stacks={
+            "double": mmdit_double_block_stack(
+                image_grid=packed_image_grid_from_context,
+                has_reference=True,
+            ),
+            "single": mmdit_double_block_stack(
+                attr_path="single_transformer_blocks",
+                image_grid=packed_image_grid_from_context,
+                has_reference=True,
+            ),
+        },
+        default_stack="double",
+    )
 
     sft_condition_dropout_policy = SEPARABLE_CAPTION_DROPOUT
     differentiable_decode_fields = ("image",)

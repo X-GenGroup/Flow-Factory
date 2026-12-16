@@ -195,6 +195,72 @@ def test_preload_surface_validation_catches_bad_stack_stream_and_grid():
         )
 
 
+def test_every_registered_model_declares_valid_backbone_feature_surface():
+    import ast
+    from pathlib import Path
+
+    from flow_factory.models.registry import get_model_adapter_class, list_registered_models
+
+    models = list_registered_models()
+    assert len(models) >= 19
+    for model_key in models:
+        try:
+            adapter_cls = get_model_adapter_class(model_key)
+        except ImportError as exc:
+            if model_key == "bagel" and "flash-attn" in str(exc):
+                path = (
+                    Path(__file__).resolve().parents[2] / "src/flow_factory/models/bagel/bagel.py"
+                )
+                cls_node = next(
+                    node
+                    for node in ast.parse(path.read_text(encoding="utf-8")).body
+                    if isinstance(node, ast.ClassDef) and node.name == "BagelAdapter"
+                )
+                assigned = {
+                    target.id
+                    for stmt in cls_node.body
+                    if isinstance(stmt, ast.Assign)
+                    for target in stmt.targets
+                    if isinstance(target, ast.Name)
+                }
+                assert "backbone_feature_surface" in assigned
+                continue
+            raise
+        surface = adapter_cls.backbone_feature_surface
+        assert isinstance(surface, BackboneFeatureSurface), f"{model_key} missing surface"
+        for stack_name, stack_spec in surface.stacks.items():
+            for stream_name, stream_spec in stack_spec.streams.items():
+                tap = BackboneTapConfig(
+                    stack=stack_name,
+                    stream=stream_name,
+                    depth=0.5,
+                    sigma=0.5,
+                    pool="adaptive_grid" if stream_spec.spatial_rank > 0 else "mean",
+                    grid=2 if stream_spec.spatial_rank > 0 else None,
+                )
+                validate_backbone_taps_for_adapter_class(adapter_cls, (tap,))
+                if stream_spec.spatial_rank == 0:
+                    with pytest.raises(ValueError, match="non-spatial stream"):
+                        validate_backbone_taps_for_adapter_class(
+                            adapter_cls,
+                            (
+                                BackboneTapConfig(
+                                    stack=stack_name,
+                                    stream=stream_name,
+                                    depth=0.5,
+                                    sigma=0.5,
+                                    pool="adaptive_grid",
+                                    grid=2,
+                                ),
+                            ),
+                        )
+        with pytest.raises(ValueError, match="unknown stack"):
+            validate_backbone_taps_for_adapter_class(
+                adapter_cls,
+                (BackboneTapConfig(stack="__missing__", stream="image", depth=0.5, sigma=0.5),),
+            )
+
+
 @pytest.mark.parametrize("pool,grid", [("none", None), ("mean", None), ("adaptive_grid", (2, 2))])
 def test_project_captured_tokens_masks_inactive_tokens_in_value_and_gradient(pool, grid):
     mask = torch.tensor([[True, True, False, False], [True, True, False, False]])
