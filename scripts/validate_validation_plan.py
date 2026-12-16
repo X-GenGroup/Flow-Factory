@@ -306,6 +306,7 @@ def validate_topology(case: dict) -> None:
                     "z-image-grpo-guard-cp-v1",
                     "sd3-5-dppo-cp-v1",
                     "sd3-5-itdm-cp-v1",
+                    "sd3-5-flowrdm-cp-v1",
                     "wan-itdm-cp-v1",
                     "qwen-image-2.1-grpo-guard-cp-v1",
                     "flux-dppo-cp-v1",
@@ -349,7 +350,7 @@ def validate_topology(case: dict) -> None:
                     topo["tp"] == topo["cp"] == topo["dp_shard"] == 2,
                     f"{name}: LTX2 lifecycle evidence requires DP2 TP2 CP2",
                 )
-            elif case["execution_capability"] == "sd3-5-dppo-cp-v1":
+            elif case["execution_capability"] in {"sd3-5-dppo-cp-v1", "sd3-5-flowrdm-cp-v1"}:
                 require(
                     topo["tp"] == topo["cp"] == topo["dp_shard"] == 2,
                     f"{name}: SD3.5 lifecycle evidence requires DP2 TP2 CP2",
@@ -461,6 +462,7 @@ def validate_topology(case: dict) -> None:
                     "z-image-grpo-guard-cp-v1",
                     "sd3-5-dppo-cp-v1",
                     "sd3-5-itdm-cp-v1",
+                    "sd3-5-flowrdm-cp-v1",
                     "wan-itdm-cp-v1",
                     "qwen-image-2.1-grpo-guard-cp-v1",
                     "flux-dppo-cp-v1",

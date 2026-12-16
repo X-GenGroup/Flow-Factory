@@ -53,6 +53,7 @@ from ..configured_image_output import (
     EncodedImageTensor,
     encode_shift_scale_vae_image,
 )
+from ..flow_representation import FlowFeature
 from ..parallelism.context import ContextParallelCapability, ContextParallelLayout
 from ..parallelism.plan import ConditionalEntry
 from ..parallelism.sequence import (
@@ -91,6 +92,27 @@ class SD3_5Adapter(ConfiguredImageOutputAdapterMixin, BaseAdapter):
     """Concrete implementation for Stable Diffusion 3.5 medium."""
 
     sequence_parallel_by_default = True
+    flow_feature_component = "latent"
+    flow_feature_entries = (
+        FlowFeature(6, 0.65, 0, token_limit=77, layer_norm=True),
+        FlowFeature(8, 0.50, 0, token_limit=77, layer_norm=True),
+        FlowFeature(12, 0.80, 0, token_limit=77, layer_norm=True),
+    )
+    flow_feature_normalize_entries = False
+    flow_feature_latent_weight = 1 / 3
+
+    def forward_flow_features(self, transformer, samples, latents, sigma, guidance_scale):
+        """Run the prepared joint transformer on re-noised endpoints for feature taps."""
+        prompt = torch.stack([sample.prompt_embeds for sample in samples]).to(latents)
+        pooled = torch.stack([sample.pooled_prompt_embeds for sample in samples]).to(latents)
+        return transformer(
+            hidden_states=latents,
+            timestep=latents.new_full((len(samples),), sigma * 1000),
+            encoder_hidden_states=prompt,
+            pooled_projections=pooled,
+            return_dict=False,
+        )
+
     sft_condition_dropout_policy = CAPTION_DROPOUT
     differentiable_decode_fields = ("image",)
     supports_sharded_target_materialization = True

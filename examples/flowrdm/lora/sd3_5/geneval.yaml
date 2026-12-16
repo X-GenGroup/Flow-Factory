@@ -1,0 +1,104 @@
+# FlowRDM SD3.5-Medium GenEval recipe, pinned upstream source:
+# https://github.com/vita-epfl/FlowRDM/blob/e3b5f20bef570bd142594725505ea40cab39e4c3/visual/configs/flowrdm/sd3_geneval_flowrdm.yaml
+# The local launcher uses 8 GPUs and two optimizer updates per rollout.
+launcher: accelerate
+config_file: config/accelerate_configs/multi_gpu.yaml
+num_processes: 8
+mixed_precision: fp16
+
+model:
+  model_type: sd3-5
+  model_name_or_path: stabilityai/stable-diffusion-3.5-medium
+  finetune_type: lora
+  lora_rank: 32
+  lora_alpha: 64
+  target_modules:
+    - attn.add_k_proj
+    - attn.add_q_proj
+    - attn.add_v_proj
+    - attn.to_add_out
+    - attn.to_k
+    - attn.to_out.0
+    - attn.to_q
+    - attn.to_v
+  trainable_parameters_dtype: float32
+  component_load_dtypes:
+    default: float32
+    text_encoder: float16
+    text_encoder_2: float16
+    text_encoder_3: float16
+
+data:
+  datasets:
+    - name: geneval
+      dataset_dir: dataset/geneval
+      train:
+        weight: 1
+  sampler_type: rank_local
+  preprocessing_batch_size: 8
+  dataloader_num_workers: 0
+
+train:
+  trainer_type: flowrdm
+  max_epochs: 250
+  resolution: 512
+  max_sequence_length: 128
+  num_inference_steps: 10
+  guidance_scale: 1.0
+  group_size: 24
+  unique_sample_num_per_epoch: 48
+  per_device_batch_size: 9
+  gradient_step_per_epoch: 2
+  gradient_accumulation_steps: auto
+  num_inner_epochs: 1
+  enable_gradient_checkpointing: true
+  shuffle_samples: false
+  latent_storage_dtype: float32
+  global_std: false
+  advantage_aggregation: sum
+  flowrdm_representation: backbone
+  flowrdm_bandwidth_multiplier: 0.5
+  flowrdm_guidance_scale: 1.0
+  flowrdm_kl_threshold: 1.0e-05
+  flowrdm_reference_noise_level: 0.8
+  ema_decay: 0.0
+  seed: 42
+
+scheduler:
+  shift: 3
+  dynamics_type: Flow-SDE
+  noise_level: 0.7
+  sde_steps: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+  num_sde_steps: null
+  replay_steps: all
+
+rewards:
+  - name: geneval
+    reward_model: geneval
+    device: cuda
+    dtype: float32
+    batch_size: 1
+
+optimizers:
+  - name: default
+    learning_rate: 0.0003
+    weight_decay: 0.0001
+    max_grad_norm: 1.0
+    betas: [0.9, 0.999]
+    eps: 1.0e-08
+
+log:
+  logging_backend: tensorboard
+  save_dir: saves/flowrdm-sd35-geneval
+  save_freq: 50
+  save_model_only: false
+  run_name: flowrdm-sd35-geneval
+
+eval:
+  eval_freq: 25
+  num_inference_steps: 40
+  guidance_scale: 1.0
+  resolution: 512
+  max_sequence_length: 128
+  per_device_batch_size: 9
+  seed: 42

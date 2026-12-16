@@ -24,13 +24,16 @@ from ...contracts.reward_overlap import RANK_LOCAL_REWARD_OPTIMIZATION_OVERLAP
 from ...samples import BaseSample
 from ...samples.identity import GroupKey, sample_group_key
 from ...scheduler.minimax_h3 import MiniMaxH3SDEScheduler
-from ...utils.noise_schedule import flow_match_sigma
-from ...utils.trajectory_collector import compute_trajectory_indices
 from ..abc import BaseTrainer
 from ..common.context_parallel import ContextParallelTrainingCapability
 from ..common.euler_reward import validate_euler_ode_schedulers
-from ..common.forward_kwargs import reference_forward_kwargs, replay_forward_kwargs
-from .art_objective import art_objective, endpoint_guidance, reference_velocity_mse
+from .art_objective import endpoint_guidance
+from .velocity_replay import (
+    VelocityReplayLoss,
+    complete_groups,
+    optimize_velocity_replay,
+    sample_velocity_trajectory,
+)
 
 
 def _group_key(sample: BaseSample) -> GroupKey:
@@ -68,33 +71,15 @@ class DiffusionARTTrainer(BaseTrainer):
 
     def sample(self) -> list[BaseSample]:
         """Store selected states, terminal endpoints and the actual rollout velocity."""
-        indices = compute_trajectory_indices(
-            train_timestep_indices=self.adapter.get_train_step_indices(),
-            num_inference_steps=self.training_args.num_inference_steps,
-            include_terminal=True,
-        )
-        return self.generate_samples(
-            reward_buffer=self.reward_buffer,
-            compute_log_prob=False,
-            trajectory_indices=indices,
-            extra_call_back_kwargs=["velocity"],
-        )
+        return sample_velocity_trajectory(self)
 
     def _group_guidance(
         self, samples: list[BaseSample], component: str = "latent"
     ) -> dict[GroupKey, torch.Tensor]:
         """Aggregate complete groups before shuffling or optimizer microbatching."""
-        groups = defaultdict(list)
-        for sample in samples:
-            groups[_group_key(sample)].append(sample)
+        groups = complete_groups(samples, self.training_args.group_size, "ART")
         result = {}
         for key, members in groups.items():
-            if len(members) != self.training_args.group_size or sorted(
-                s.sampling_group_member_id for s in members
-            ) != list(range(self.training_args.group_size)):
-                raise ValueError(
-                    f"ART requires exactly one member 0..K-1 for group {key}; received {[s.sampling_group_member_id for s in members]}"
-                )
             # A terminal view may retain its entire stacked CPU trajectory.
             # Copy each endpoint before stacking the next member, bounding that
             # temporary residency to one trajectory plus the group endpoints.
@@ -169,95 +154,32 @@ class DiffusionARTTrainer(BaseTrainer):
             )
         return {}
 
-    def _reference_velocity(self, batch, replay):
-        """Predict the replayed state's velocity with the frozen reference parameters."""
-        with torch.no_grad(), self.adapter.use_ref_parameters(), self.autocast():
-            return self.adapter.forward_state(
-                batch=batch,
-                state=replay.state,
-                times=replay.times,
-                next_state=replay.next_state,
-                compute_log_prob=False,
-                return_fields=("velocity",),
-                **reference_forward_kwargs(self, batch),
-            ).velocity
-
     def _optimize_partition(self, ordered, loss_info):
         """Consume complete groups using saved anchors and the shared accumulator."""
         components = self.adapter.trajectory_component_order
         guidance = {name: self._group_guidance(ordered, name) for name in components}
-        self.adapter.train()
-        updates = 0
-        for batch in self._iter_prefetched_batches(
-            ordered, self.training_args.per_device_batch_size
-        ):
-            directions = {
+
+        def directions_for_batch(batch):
+            return {
                 name: torch.cat([guidance[name][_group_key(s)] for s in batch.samples]).to(
                     self.accelerator.device
                 )
                 for name in components
             }
-            for step_index in self.adapter.get_train_step_indices().tolist():
-                with self.accumulate_gradients():
-                    replay = self.adapter.get_replay_step(batch, step_index)
-                    old = self.adapter.get_replay_callback(batch, step_index, "velocity")
-                    with self.autocast():
-                        output = self.adapter.forward_state(
-                            batch=batch,
-                            state=replay.state,
-                            times=replay.times,
-                            next_state=replay.next_state,
-                            compute_log_prob=False,
-                            return_fields=("velocity", "dt"),
-                            **replay_forward_kwargs(self, batch),
-                        )
-                    reference = (
-                        self._reference_velocity(batch, replay)
-                        if self.training_args.kl_beta > 0
-                        else None
-                    )
-                    component_losses, component_kl = [], []
-                    for name in components:
-                        mask = (
-                            None
-                            if replay.state.active_masks is None
-                            else replay.state.active_masks[name]
-                        )
-                        terms = art_objective(
-                            self._art_velocity_sign * output.velocity.components[name],
-                            self._art_velocity_sign * old.components[name],
-                            directions[name],
-                            flow_match_sigma(replay.times.timestep[name]),
-                            output.dt[name],
-                            guidance_scale=self.training_args.art_guidance_scale,
-                            kl_threshold=self.training_args.art_kl_threshold,
-                            reference_noise_level=self.training_args.art_reference_noise_level,
-                            epsilon=self.training_args.art_epsilon,
-                            active_mask=mask,
-                        )
-                        component_losses.append(terms["per_sample_loss"])
-                        loss_info[f"art_keep_fraction/{name}"].append(terms["keep"].float().mean())
-                        loss_info[f"art_reference_kl/{name}"].append(terms["kl"].mean())
-                        if reference is not None:
-                            component_kl.append(
-                                reference_velocity_mse(
-                                    self._art_velocity_sign * output.velocity.components[name],
-                                    self._art_velocity_sign * reference.components[name],
-                                    mask,
-                                )
-                            )
-                    # Equal component means match the upstream AV objective and prevent
-                    # a larger video latent from implicitly overwhelming audio.
-                    loss = torch.stack(component_losses).mean()
-                    if reference is not None:
-                        kl_div = torch.stack(component_kl).mean()
-                        kl_loss = self.training_args.kl_beta * kl_div
-                        loss = loss + kl_loss
-                        loss_info["kl_div"].append(kl_div.detach())
-                        loss_info["kl_loss"].append(kl_loss.detach())
-                    loss_info["loss"].append(loss.detach())
-                    self._backward_full_output_loss(loss)
-                    if self.accelerator.sync_gradients:
-                        loss_info = self._apply_optimizer_step(loss_info)
-                        updates += 1
-        return updates, loss_info
+
+        args = self.training_args
+        return optimize_velocity_replay(
+            self,
+            ordered,
+            directions_for_batch,
+            VelocityReplayLoss(
+                args.art_guidance_scale,
+                args.art_kl_threshold,
+                args.art_reference_noise_level,
+                args.art_epsilon,
+                args.kl_beta,
+            ),
+            loss_info,
+            metric_prefix="art",
+            velocity_sign=self._art_velocity_sign,
+        )

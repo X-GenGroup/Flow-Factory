@@ -29,6 +29,7 @@ from .dpo import DPOTrainingArguments
 from .dppo import DPPOTrainingArguments
 from .draft import DRaFTTrainingArguments
 from .drtune import DRTuneTrainingArguments
+from .flowrdm import FlowRDMTrainingArguments
 from .grpo import GRPOTrainingArguments
 from .itdm import ITDMTrainingArguments
 from .nft import NFTTrainingArguments
@@ -49,6 +50,7 @@ _TRAINING_ARGS_REGISTRY: Dict[str, Type[TrainingArguments]] = {
     "dppo": DPPOTrainingArguments,
     "nft": NFTTrainingArguments,
     "art": ARTTrainingArguments,
+    "flowrdm": FlowRDMTrainingArguments,
     "refl": ReFLTrainingArguments,
     "draft": DRaFTTrainingArguments,
     "drtune": DRTuneTrainingArguments,

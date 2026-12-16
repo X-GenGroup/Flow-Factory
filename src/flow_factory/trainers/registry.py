@@ -33,6 +33,7 @@ _TRAINER_REGISTRY: Dict[str, str] = {
     "draft": "flow_factory.trainers.rl.draft.DRaFTTrainer",
     "drtune": "flow_factory.trainers.rl.drtune.DRTuneTrainer",
     "art": "flow_factory.trainers.rl.art.DiffusionARTTrainer",
+    "flowrdm": "flow_factory.trainers.rl.flowrdm.FlowRDMTrainer",
     "nft": "flow_factory.trainers.rl.nft.DiffusionNFTTrainer",
     "awm": "flow_factory.trainers.rl.awm.AWMTrainer",
     "dgpo": "flow_factory.trainers.rl.dgpo.DGPOTrainer",

@@ -36,6 +36,7 @@ from .dpo import DPOTrainingArguments
 from .dppo import DPPOTrainingArguments
 from .draft import DRaFTTrainingArguments
 from .drtune import DRTuneTrainingArguments
+from .flowrdm import FlowRDMTrainingArguments
 from .grpo import GRPOTrainingArguments
 from .itdm import ITDMTrainingArguments
 from .nft import NFTTrainingArguments
@@ -55,6 +56,7 @@ __all__ = [
     "DPPOTrainingArguments",
     "NFTTrainingArguments",
     "ARTTrainingArguments",
+    "FlowRDMTrainingArguments",
     "ReFLTrainingArguments",
     "DRaFTTrainingArguments",
     "DRTuneTrainingArguments",

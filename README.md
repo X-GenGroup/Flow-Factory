@@ -16,7 +16,7 @@ Choose an objective and a model first, then a compatible tuning method and GPU l
 |---|---|---|
 | Model and modality | SD3.5, FLUX, Qwen Image, Z-Image, Wan, LTX-2, Bagel, SenseNova and MiniMax H3 families | [Model catalog](#-supported-models) |
 | Training paradigm | Offline demonstrations/preferences, online reward optimization, differentiable feedback, and distillation | [Feature overview](guidance/overview.md) |
-| Algorithm | 19 registered trainers, including SFT, DPO, GRPO/Guard, DiffusionART, iTDM, ReFL, DRaFT-K and DRTune | [Algorithm catalog](#-supported-algorithms) |
+| Algorithm | 20 registered trainers, including SFT, DPO, GRPO/Guard, FlowRDM, DiffusionART, iTDM, ReFL, DRaFT-K and DRTune | [Algorithm catalog](#-supported-algorithms) |
 | Tuning | Full weights or LoRA, within the selected algorithm/model contract | [Algorithm guide](guidance/training/algorithms.md) |
 | Training backend | DDP, DeepSpeed ZeRO-2 and FSDP2 | [Choose a backend](guidance/overview.md#choose-a-training-backend) |
 | Parallel layout | Model-owned TP/SP and Ulysses CP, composed with FSDP2 | [4/4/8-GPU quickstart](guidance/parallelism/quickstart.md) |
@@ -171,6 +171,7 @@ acceleration:
 | DRaFT-K        | draft          | [Model-agnostic Euler ODE suffix reward training](guidance/training/draft.md) |
 | DRTune         | drtune         | [Model-agnostic sparse Euler reward training](guidance/training/drtune.md) |
 | DiffusionART   | art            | [DiffusionART](https://arxiv.org/abs/2610.12572) · [usage](guidance/training/art.md) |
+| FlowRDM        | flowrdm        | [FlowRDM](https://arxiv.org/abs/2612.16508) · [usage](guidance/training/flowrdm.md) |
 | DiffusionNFT   | nft            | [DiffusionNFT](https://arxiv.org/abs/2509.16117) |
 | AWM            | awm            | [Advantage Weighted Matching](https://arxiv.org/abs/2509.25050) |
 | DGPO           | dgpo           | [DGPO](https://arxiv.org/abs/2510.08425) |

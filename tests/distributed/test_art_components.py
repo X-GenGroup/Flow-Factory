@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Native audio/video ART and complete-group streaming integration."""
+"""Native audio/video velocity replay and complete-group streaming integration."""
 
 import json
 import os
@@ -40,7 +40,7 @@ class PendingMemberReward(MemberReward):
             position = type(self).calls
             type(self).calls += len(sampling_sample_id)
         if position >= 2 and not self.began_backward.wait(timeout=60):
-            raise RuntimeError("ART did not begin optimization while later rewards were pending")
+            raise RuntimeError("Optimization did not begin while later rewards were pending")
         return super().__call__(sampling_sample_id, sampling_group_member_id)
 
 
@@ -103,8 +103,9 @@ def _worker(rank, store_path, result_dir, options):
         # The source recipe's reference KL settings are GRPO's; ART keeps its own defaults.
         c["train"].pop("kl_type", None)
         c["train"].pop("kl_beta", None)
+        algorithm = options.get("algorithm", "art")
         c["train"].update(
-            trainer_type="art",
+            trainer_type=algorithm,
             ema_decay=0.0,
             gradient_accumulation_steps="auto",
             gradient_step_per_epoch=2 if options["family"] == "ltx2" else 3,
@@ -197,7 +198,8 @@ def _worker(rank, store_path, result_dir, options):
             "audio",
         }
         assert all(
-            "art_keep_fraction/audio" in u and "art_keep_fraction/video" in u for u in updates
+            f"{algorithm}_keep_fraction/audio" in u and f"{algorithm}_keep_fraction/video" in u
+            for u in updates
         )
         if options["overlap"]:
             assert any(
@@ -277,5 +279,38 @@ def test_cuda_art_joint_av_ordered_stream(tmp_path, family):
         a = torch.cat([v.flatten() for v in left.values()])
         b = torch.cat([right[n].flatten() for n in left])
         assert (a - b).norm() / a.norm().clamp_min(1e-12) < 1e-5
+    for name, value in outputs[0].items():
+        torch.testing.assert_close(value, outputs[1][name], rtol=1e-5, atol=1e-7)
+
+
+def test_cuda_flowrdm_joint_av_ordered_stream(tmp_path):
+    if not torch.cuda.is_available() or torch.cuda.device_count() < 2:
+        pytest.skip("requires two CUDA devices")
+    from ltx2_coupled_fixture import build_fixture
+
+    root = tmp_path / "fixture"
+    build_fixture(root, 2, "ltx20_t2av")
+    (root / "tiny").mkdir()
+    (root / "tiny" / "train.jsonl").write_text(
+        "".join(json.dumps({"prompt": f"a red bird {i}"}) + "\n" for i in range(16))
+    )
+    outputs = []
+    for mode in ("drained", "ordered"):
+        out = tmp_path / mode
+        records = run_gloo_ranks(
+            _worker,
+            out,
+            2,
+            {
+                "root": str(root),
+                "overlap": mode == "ordered",
+                "family": "ltx2",
+                "mode": mode,
+                "algorithm": "flowrdm",
+            },
+            timeout=360,
+        )
+        assert all("error" not in record for record in records), records
+        outputs.append(torch.load(out / "state-0.pt", weights_only=True))
     for name, value in outputs[0].items():
         torch.testing.assert_close(value, outputs[1][name], rtol=1e-5, atol=1e-7)
