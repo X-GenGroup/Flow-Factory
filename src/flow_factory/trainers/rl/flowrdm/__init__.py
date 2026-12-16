@@ -32,6 +32,8 @@ from ..velocity_replay import (
     complete_groups,
     optimize_velocity_replay,
     sample_velocity_trajectory,
+    velocity_replay_identity,
+    velocity_replay_terminal_state,
 )
 from .objective import (
     BandwidthState,
@@ -47,7 +49,7 @@ def terminal_group(adapter, members: list[BaseSample]) -> LatentState:
     """Copy endpoints without retaining their source trajectories."""
     components, masks = defaultdict(list), defaultdict(list)
     for sample in members:
-        state = adapter.get_terminal_state(BaseSample.stack([sample]))
+        state = velocity_replay_terminal_state(adapter, sample)
         for name, value in state.components.items():
             components[name].append(value.detach().to("cpu", copy=True))
         if state.active_masks is not None:
@@ -88,6 +90,12 @@ class FlowRDMTrainer(BaseTrainer):
                     f"{type(self.adapter).__name__} has no declared frozen backbone representation; "
                     "select train.flowrdm_representation='latent'"
                 )
+
+    def runtime_execution_identity_payload(self) -> dict:
+        return {
+            **super().runtime_execution_identity_payload(),
+            **velocity_replay_identity(self.adapter),
+        }
 
     def sample(self) -> list[BaseSample]:
         return sample_velocity_trajectory(self)

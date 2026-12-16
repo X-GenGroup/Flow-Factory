@@ -1631,6 +1631,10 @@ reviewed_transitions:
     after_sha256: 41b40f8e339f296e1d6eafa2ed7413ce80742cb5b36b9536b3d40e0ee2274318
 
 focused_owners:
+  - paths: [src/flow_factory/models/wan/wan2_i2v.py]
+    symbols: [Wan2_I2V_Adapter.velocity_replay_mask_fields]
+    requires: [algorithm.flowrdm.contracts, algorithm.art.contracts, algorithm.art.wan_composition]
+    reason: The opt-in model declaration feeds the velocity objective only. Cover the fixed-frame oracle and native video replay.
   - paths: [src/flow_factory/models/flux/flux1.py, src/flow_factory/models/stable_diffusion/sd3_5.py]
     symbols: ['*.flow_feature_component', '*.flow_feature_entries',
               '*.flow_feature_normalize_entries', '*.flow_feature_latent_weight',

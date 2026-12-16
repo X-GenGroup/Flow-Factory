@@ -15,6 +15,12 @@ prepared weights permit it and retains the backend's lower compute dtype
 when the backend stores or gathers weights in that dtype. Reward models score
 completed rollouts.
 
+Wan I2V with expanded timesteps uses its first-frame mask for endpoint matching
+and velocity regression, so the reference frame contributes neither distance
+nor gradient. Exact-state checkpoints from before this mask was used encode a
+different objective for that workflow. Start that workflow from model weights
+when switching to the masked objective.
+
 Use `data.sampler_type: rank_local` to keep each comparison group complete.
 `scheduler.replay_steps` controls which rollout velocities enter the regression.
 Use `all` for the published SD3.5 recipe, including the final transition.

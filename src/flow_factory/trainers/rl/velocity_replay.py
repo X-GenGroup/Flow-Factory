@@ -15,13 +15,13 @@
 """Replay on-policy velocities against frozen endpoint directions."""
 
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
 
-from ...samples import BaseSample, StackedSampleBatch
+from ...samples import BaseSample, LatentState, StackedSampleBatch
 from ...samples.identity import GroupKey, sample_group_key
 from ...utils.noise_schedule import flow_match_sigma
 from ...utils.trajectory_collector import compute_trajectory_indices
@@ -29,6 +29,7 @@ from ..common.forward_kwargs import reference_forward_kwargs, replay_forward_kwa
 from .art_objective import art_objective, reference_velocity_mse
 
 if TYPE_CHECKING:
+    from ...models.abc import BaseAdapter
     from ..abc import BaseTrainer
 
 
@@ -44,6 +45,32 @@ def sample_velocity_trajectory(trainer: "BaseTrainer") -> list[BaseSample]:
         trajectory_indices=indices,
         extra_call_back_kwargs=["velocity"],
     )
+
+
+def velocity_replay_state(
+    adapter: "BaseAdapter", batch: StackedSampleBatch, state: LatentState
+) -> LatentState:
+    """Bind adapter-declared active coordinates to the velocity matching objective."""
+    fields: Mapping[str, str] = getattr(adapter, "velocity_replay_mask_fields", {})
+    if not fields:
+        return state
+    masks = dict(state.active_masks or {})
+    for component, field in fields.items():
+        mask = batch[field].to(device=state.components[component].device, dtype=torch.bool)
+        masks[component] = mask if component not in masks else masks[component] & mask
+    return LatentState(state.components, active_masks=masks)
+
+
+def velocity_replay_terminal_state(adapter: "BaseAdapter", sample: BaseSample) -> LatentState:
+    """Read the terminal state and apply the same mask as the velocity loss."""
+    batch = BaseSample.stack([sample])
+    return velocity_replay_state(adapter, batch, adapter.get_terminal_state(batch))
+
+
+def velocity_replay_identity(adapter: "BaseAdapter") -> dict:
+    """Include additional objective masks in the exact-resume identity."""
+    fields: Mapping[str, str] = getattr(adapter, "velocity_replay_mask_fields", {})
+    return {"velocity_replay_mask_fields": dict(fields)} if fields else {}
 
 
 def complete_groups(
@@ -123,12 +150,9 @@ def optimize_velocity_replay(
                             **reference_forward_kwargs(trainer, batch),
                         ).velocity
                 component_losses, component_kl = [], []
+                masks = velocity_replay_state(adapter, batch, replay.state).active_masks or {}
                 for name in components:
-                    mask = (
-                        None
-                        if replay.state.active_masks is None
-                        else replay.state.active_masks[name]
-                    )
+                    mask = masks.get(name)
                     terms = art_objective(
                         velocity_sign * output.velocity.components[name],
                         velocity_sign * old.components[name],

@@ -33,6 +33,8 @@ from .velocity_replay import (
     complete_groups,
     optimize_velocity_replay,
     sample_velocity_trajectory,
+    velocity_replay_identity,
+    velocity_replay_terminal_state,
 )
 
 
@@ -69,6 +71,12 @@ class DiffusionARTTrainer(BaseTrainer):
             -1.0 if isinstance(self.adapter.scheduler, MiniMaxH3SDEScheduler) else 1.0
         )
 
+    def runtime_execution_identity_payload(self) -> dict:
+        return {
+            **super().runtime_execution_identity_payload(),
+            **velocity_replay_identity(self.adapter),
+        }
+
     def sample(self) -> list[BaseSample]:
         """Store selected states, terminal endpoints and the actual rollout velocity."""
         return sample_velocity_trajectory(self)
@@ -85,7 +93,7 @@ class DiffusionARTTrainer(BaseTrainer):
             # temporary residency to one trajectory plus the group endpoints.
             endpoints, masks = [], []
             for sample in members:
-                state = self.adapter.get_terminal_state(BaseSample.stack([sample]))
+                state = velocity_replay_terminal_state(self.adapter, sample)
                 latent = state.components[component]
                 endpoints.append(latent.detach().to("cpu", copy=True))
                 masks.append(

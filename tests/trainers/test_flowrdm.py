@@ -79,3 +79,80 @@ def test_registry_and_velocity_replay_geometry(dynamics, tmp_path):
     FlowRDMTrainer.validate_training_arguments_contract(args.training_args)
     assert args.training_args.get_num_train_timesteps(args) == 3
     assert args.training_args.gradient_accumulation_steps == 12
+
+
+@pytest.mark.parametrize("algorithm", ["flowrdm", "art"])
+@pytest.mark.parametrize("expanded", [True, False])
+def test_wan_i2v_velocity_matching_uses_only_generated_coordinates(
+    algorithm, expanded, monkeypatch
+):
+    from collections import defaultdict
+    from types import SimpleNamespace
+
+    from test_full_output_backward import _art_trainer, _flowrdm_trainer
+
+    from flow_factory.models.wan.wan2_i2v import Wan2_I2V_Adapter, WanI2VSample
+    from flow_factory.samples import LatentState
+    from flow_factory.trainers.abc import BaseTrainer
+
+    trainer, _, _ = (_flowrdm_trainer if algorithm == "flowrdm" else _art_trainer)()
+    adapter = object.__new__(Wan2_I2V_Adapter)
+    adapter.pipeline = SimpleNamespace(config=SimpleNamespace(expand_timesteps=expanded))
+    adapter.train = lambda: None
+    adapter.get_train_step_indices = lambda: torch.tensor([0])
+    gradients = []
+
+    def forward_state(**kwargs):
+        velocity = torch.zeros_like(kwargs["state"].components["latent"], requires_grad=True)
+        velocity.register_hook(lambda grad: gradients.append(grad.detach().clone()))
+        return SimpleNamespace(
+            velocity=LatentState({"latent": velocity}), dt={"latent": torch.tensor([-0.5])}
+        )
+
+    adapter.forward_state = forward_state
+    trainer.adapter = adapter
+    trainer._apply_optimizer_step = lambda metrics: defaultdict(list)
+
+    def samples(condition_scale):
+        return [
+            WanI2VSample(
+                all_latents=torch.tensor([0.0, 0.0, sign * condition_scale, sign * 2.0]).reshape(
+                    2, 1, 2, 1, 1
+                ),
+                timesteps=torch.tensor([500.0]),
+                latent_index_map=torch.tensor([0, 1]),
+                first_frame_mask=torch.tensor([0.0, 1.0]).reshape(1, 2, 1, 1) if expanded else None,
+                sampling_group_id=0,
+                sampling_group_member_id=index,
+                sampling_sample_id=index,
+                extra_kwargs={
+                    "advantage": torch.tensor(sign),
+                    "velocity": torch.zeros(1, 1, 2, 1, 1),
+                    "callback_index_map": torch.tensor([0]),
+                },
+            )
+            for index, sign in enumerate((-1.0, 1.0))
+        ]
+
+    for scale in (2.0, 200.0):
+        if algorithm == "flowrdm":
+            trainer._flowrdm_bandwidth = BandwidthState()
+        trainer.optimize(samples(scale))
+        if algorithm == "flowrdm":
+            bandwidth = trainer._flowrdm_bandwidth.values["latent"]
+            if expanded:
+                assert bandwidth == [2.0]
+
+    monkeypatch.setattr(BaseTrainer, "runtime_execution_identity_payload", lambda self: {})
+    assert trainer.runtime_execution_identity_payload().get("velocity_replay_mask_fields") == (
+        {"latent": "first_frame_mask"} if expanded else None
+    )
+
+    before, after = (torch.stack(gradients[:2]), torch.stack(gradients[2:]))
+    assert torch.count_nonzero(before[:, :, :, 1]) == 2
+    if expanded:
+        assert torch.count_nonzero(before[:, :, :, 0]) == 0
+        torch.testing.assert_close(before, after, atol=0, rtol=0)
+    else:
+        assert torch.count_nonzero(before[:, :, :, 0]) == 2
+        assert not torch.equal(before, after)

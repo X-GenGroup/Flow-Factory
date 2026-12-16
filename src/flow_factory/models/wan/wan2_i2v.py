@@ -159,6 +159,11 @@ class Wan2_I2V_Adapter(BaseAdapter):
         self.pipeline: WanImageToVideoPipeline
         self.scheduler: UniPCMultistepSDEScheduler
 
+    @property
+    def velocity_replay_mask_fields(self) -> Mapping[str, str]:
+        """Exclude the reference frame blended into expanded-timestep trajectories."""
+        return {"latent": "first_frame_mask"} if self.pipeline.config.expand_timesteps else {}
+
     def load_pipeline(self) -> WanImageToVideoPipeline:
         if self.config.parallelism_args.effective_context_parallel_size > 1:
             from diffusers import WanTransformer3DModel
