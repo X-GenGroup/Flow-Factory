@@ -1,0 +1,170 @@
+[
+  {
+    "index": 4,
+    "tag": "single_object",
+    "prompt": "a photo of a bowl",
+    "seed": 46,
+    "file": "images/0004.jpg"
+  },
+  {
+    "index": 260,
+    "tag": "single_object",
+    "prompt": "a photo of a broccoli",
+    "seed": 302,
+    "file": "images/0260.jpg"
+  },
+  {
+    "index": 436,
+    "tag": "single_object",
+    "prompt": "a photo of a handbag",
+    "seed": 478,
+    "file": "images/0436.jpg"
+  },
+  {
+    "index": 549,
+    "tag": "single_object",
+    "prompt": "a photo of a toaster",
+    "seed": 591,
+    "file": "images/0549.jpg"
+  },
+  {
+    "index": 9,
+    "tag": "two_object",
+    "prompt": "a photo of a bowl and a skis",
+    "seed": 51,
+    "file": "images/0009.jpg"
+  },
+  {
+    "index": 167,
+    "tag": "two_object",
+    "prompt": "a photo of a hair drier and a cake",
+    "seed": 209,
+    "file": "images/0167.jpg"
+  },
+  {
+    "index": 393,
+    "tag": "two_object",
+    "prompt": "a photo of a horse and a giraffe",
+    "seed": 435,
+    "file": "images/0393.jpg"
+  },
+  {
+    "index": 551,
+    "tag": "two_object",
+    "prompt": "a photo of a person and a snowboard",
+    "seed": 593,
+    "file": "images/0551.jpg"
+  },
+  {
+    "index": 0,
+    "tag": "counting",
+    "prompt": "a photo of two wine glasses",
+    "seed": 42,
+    "file": "images/0000.jpg"
+  },
+  {
+    "index": 156,
+    "tag": "counting",
+    "prompt": "a photo of two ovens",
+    "seed": 198,
+    "file": "images/0156.jpg"
+  },
+  {
+    "index": 313,
+    "tag": "counting",
+    "prompt": "a photo of two bears",
+    "seed": 355,
+    "file": "images/0313.jpg"
+  },
+  {
+    "index": 552,
+    "tag": "counting",
+    "prompt": "a photo of four apples",
+    "seed": 594,
+    "file": "images/0552.jpg"
+  },
+  {
+    "index": 15,
+    "tag": "colors",
+    "prompt": "a photo of a purple cup",
+    "seed": 57,
+    "file": "images/0015.jpg"
+  },
+  {
+    "index": 244,
+    "tag": "colors",
+    "prompt": "a photo of a white orange",
+    "seed": 286,
+    "file": "images/0244.jpg"
+  },
+  {
+    "index": 373,
+    "tag": "colors",
+    "prompt": "a photo of a red cell phone",
+    "seed": 415,
+    "file": "images/0373.jpg"
+  },
+  {
+    "index": 548,
+    "tag": "colors",
+    "prompt": "a photo of a red backpack",
+    "seed": 590,
+    "file": "images/0548.jpg"
+  },
+  {
+    "index": 7,
+    "tag": "position",
+    "prompt": "a photo of a cow right of a laptop",
+    "seed": 49,
+    "file": "images/0007.jpg"
+  },
+  {
+    "index": 195,
+    "tag": "position",
+    "prompt": "a photo of a pizza right of a banana",
+    "seed": 237,
+    "file": "images/0195.jpg"
+  },
+  {
+    "index": 364,
+    "tag": "position",
+    "prompt": "a photo of a parking meter above a broccoli",
+    "seed": 406,
+    "file": "images/0364.jpg"
+  },
+  {
+    "index": 546,
+    "tag": "position",
+    "prompt": "a photo of a tennis racket right of a spoon",
+    "seed": 588,
+    "file": "images/0546.jpg"
+  },
+  {
+    "index": 1,
+    "tag": "color_attr",
+    "prompt": "a photo of a pink handbag and a black scissors",
+    "seed": 43,
+    "file": "images/0001.jpg"
+  },
+  {
+    "index": 154,
+    "tag": "color_attr",
+    "prompt": "a photo of a brown bed and a pink cell phone",
+    "seed": 196,
+    "file": "images/0154.jpg"
+  },
+  {
+    "index": 330,
+    "tag": "color_attr",
+    "prompt": "a photo of a blue toilet and a white suitcase",
+    "seed": 372,
+    "file": "images/0330.jpg"
+  },
+  {
+    "index": 550,
+    "tag": "color_attr",
+    "prompt": "a photo of a red bowl and a pink sink",
+    "seed": 592,
+    "file": "images/0550.jpg"
+  }
+]
