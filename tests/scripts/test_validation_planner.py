@@ -2035,6 +2035,7 @@ def test_flux_tp_cp_catalog_preserves_cp_identity_and_binds_runtime_topology(
                 "refl-real-pickscore-cuda",
                 "scheduler-replay-flux-native",
                 "art-flux-ddp-native",
+                "flowrdm-backbone-native",
                 "native-attention-runtime",
                 "flux-complete-tp-sft",
                 "flux2-guard-ordered-full",
@@ -4746,3 +4747,22 @@ def test_offline_decoder_route_keeps_unclassified_dataset_changes_visible():
         "algorithm.offline_dpo.raw_cache",
     } <= set(obligations(["resolve_media_decoders"]))
     assert f"review.owner:{path}" in obligations(["resolve_media_decoders", "unrecognized"])
+
+
+def test_flowrdm_backbone_focus_preserves_model_fallback():
+    policy = yaml.safe_load((ROOT / planner.POLICY).read_text())
+    path = "src/flow_factory/models/flux/flux1.py"
+    scope = {"paths": [path], "scope_complete": True, "facets": []}
+    declarations = [
+        "Flux1Adapter.flow_feature_entries",
+        "Flux1Adapter.forward_flow_features",
+        "<import:flow_factory.models.flow_representation.FlowFeature>",
+    ]
+    scope["semantic_symbols"] = {path: declarations}
+    added = planner.infer_requirements(scope, policy, {})["obligations"]
+    assert {"algorithm.flowrdm.contracts", "algorithm.flowrdm.native"} <= added.keys()
+    assert "parallel.flux_tp_cp.dppo_lora" not in added
+
+    scope["semantic_symbols"] = {path: [*declarations, "Flux1Adapter.forward"]}
+    mixed = planner.infer_requirements(scope, policy, {})["obligations"]
+    assert "parallel.flux_tp_cp.dppo_lora" in mixed

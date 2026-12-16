@@ -57,6 +57,20 @@ owners:
     reason: iTDM owns the online DSM fit, detached reward revision, multi-modal masking, TTUR cadence
       and the SD3.5-only DPM++ 2M rollout; verify the objective, recipes, model-agnostic GPU lifecycles
       and solver parity with the role backward path.
+  - paths: [src/flow_factory/hparams/training_args/flowrdm.py, examples/flowrdm/**,
+            src/flow_factory/trainers/rl/flowrdm_objective.py, tests/trainers/test_flowrdm.py,
+            tests/distributed/test_flowrdm_input_vjp.py]
+    requires: [algorithm.flowrdm.contracts]
+    reason: FlowRDM config, witness gradients, masks and the CP input reduction have exact CPU controls.
+  - paths: [src/flow_factory/trainers/rl/flowrdm.py, src/flow_factory/trainers/rl/flowrdm_backbone.py,
+            src/flow_factory/trainers/rl/velocity_replay.py, src/flow_factory/models/flow_representation.py,
+            tests/distributed/test_flowrdm_native.py]
+    requires: [algorithm.flowrdm.contracts, algorithm.flowrdm.native, algorithm.flowrdm.av_stream,
+               optimization.full_output_backward]
+    reason: Verify the frozen endpoint gradient, per-replica bandwidth state, prepared replay and asynchronous joint AV.
+  - paths: [src/flow_factory/trainers/rl/velocity_replay.py]
+    requires: [algorithm.art.contracts, algorithm.art.flux_lifecycle, algorithm.art.wan_composition, algorithm.art.av_stream]
+    reason: The shared replay loop also owns the previous ART execution contract.
   - paths: [src/flow_factory/trainers/common/reward_gradient.py]
     requires: [algorithm.draft.contracts, algorithm.refl.contracts]
     reason: Both differentiable trainers resolve reward sources and scorer identities through this owner.
@@ -1617,6 +1631,13 @@ reviewed_transitions:
     after_sha256: 41b40f8e339f296e1d6eafa2ed7413ce80742cb5b36b9536b3d40e0ee2274318
 
 focused_owners:
+  - paths: [src/flow_factory/models/flux/flux1.py, src/flow_factory/models/stable_diffusion/sd3_5.py]
+    symbols: ['*.flow_feature_component', '*.flow_feature_entries',
+              '*.flow_feature_normalize_entries', '*.flow_feature_latent_weight',
+              '*.flow_feature_grid', '*.forward_flow_features',
+              '<import:flow_factory.models.flow_representation.FlowFeature>']
+    requires: [algorithm.flowrdm.contracts, algorithm.flowrdm.native]
+    reason: The opt-in frozen-feature entry points need their own model and prepared-TP/SP/CP controls.
   - paths: [src/flow_factory/data_utils/dataset.py]
     symbols: [GeneralDataset.collate_fn, collate_model_inputs]
     requires: [evaluation.contracts, sft.dropout.core_contracts, algorithm.offline_dpo.raw_cache]

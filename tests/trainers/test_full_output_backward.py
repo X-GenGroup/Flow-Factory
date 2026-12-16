@@ -236,6 +236,29 @@ def _art_trainer():
     return trainer, samples, (weight,)
 
 
+def _flowrdm_trainer():
+    """Exercise the Gaussian endpoint objective through the full-output owner."""
+    from flow_factory.hparams import FlowRDMTrainingArguments
+    from flow_factory.trainers.rl.flowrdm_objective import BandwidthState
+
+    template, samples, parameters = _art_trainer()
+    trainer = object.__new__(get_trainer_class("flowrdm"))
+    trainer.__dict__.update(template.__dict__)
+    trainer.training_args = FlowRDMTrainingArguments(
+        unique_sample_num_per_epoch=1,
+        group_size=2,
+        num_inference_steps=1,
+        gradient_accumulation_steps=1,
+        shuffle_samples=False,
+    )
+    trainer.training_args.num_batches_per_epoch = 2
+    trainer._flowrdm_bandwidth = BandwidthState()
+    trainer.adapter.flow_velocity_direction = "noise"
+    for index, sample in enumerate(samples):
+        sample.sampling_sample_id = index
+    return trainer, samples, parameters
+
+
 def _refl_trainer():
     """Exercise ReFL's real objective through the common full-output backward owner."""
     from flow_factory.hparams import ReFLTrainingArguments
@@ -440,6 +463,8 @@ def _case(name, monkeypatch):
         trainer, samples, parameters = _euler_reward_trainer(name)
     elif name == "art":
         trainer, samples, parameters = _art_trainer()
+    elif name == "flowrdm":
+        trainer, samples, parameters = _flowrdm_trainer()
     elif name in {"dgpo", "crd"}:
         adapter = grouped._adapter()
         factory = grouped._dgpo_trainer if name == "dgpo" else grouped._crd_trainer
