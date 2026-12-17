@@ -373,7 +373,7 @@ def test_art_flux_ddp_resume(tmp_path, updates, inner_epochs):
     _build_fixture(fixture, "flux")
     train = {"gradient_step_per_epoch": updates, "num_inner_epochs": inner_epochs}
     if inner_epochs > 1:
-        train["art_kl_threshold"] = 1e6  # Isolate scheduling from separately tested mask branches.
+        train["kl_threshold"] = 1e6  # Isolate scheduling from separately tested mask branches.
     baseline = _run(tmp_path / "baseline", fixture, "flux", train=train)
     checkpoints = list((tmp_path / "baseline" / "saves").rglob("checkpoint-1"))
     assert len(checkpoints) == 1

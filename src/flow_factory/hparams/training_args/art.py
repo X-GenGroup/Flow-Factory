@@ -42,20 +42,20 @@ class ARTTrainingArguments(TrainingArguments):
     num_inner_epochs: int = field(default=1)
     global_std: bool = field(default=False)
     advantage_aggregation: Literal["sum", "gdpo"] = field(default="gdpo")
-    art_guidance_scale: float = field(
+    endpoint_guidance_scale: float = field(
         default=1.0, metadata={"help": "Magnitude of normalized endpoint covariance guidance."}
     )
-    art_kl_threshold: float = field(
+    kl_threshold: float = field(
         default=1e-5,
         metadata={"help": "Reference-transition KL threshold for the directional trust mask."},
     )
-    art_reference_noise_level: float = field(
+    reference_noise_level: float = field(
         default=0.8,
         metadata={
             "help": "Virtual Flow-SDE noise for the ODE trust metric; does not change sampling."
         },
     )
-    art_epsilon: float = field(
+    epsilon: float = field(
         default=1e-5,
         metadata={"help": "Numerical floor for reward direction and transition variance."},
     )
@@ -79,14 +79,14 @@ class ARTTrainingArguments(TrainingArguments):
         if self.kl_type != "v-based":
             raise ValueError(f"ART supports kl_type='v-based' only, received {self.kl_type!r}")
         for name in (
-            "art_guidance_scale",
-            "art_kl_threshold",
-            "art_reference_noise_level",
-            "art_epsilon",
+            "endpoint_guidance_scale",
+            "kl_threshold",
+            "reference_noise_level",
+            "epsilon",
             "kl_beta",
         ):
             value = float(getattr(self, name))
-            positive = name in ("art_reference_noise_level", "art_epsilon")
+            positive = name in ("reference_noise_level", "epsilon")
             if not math.isfinite(value) or value < 0 or (positive and value == 0):
                 domain = "positive" if positive else "non-negative"
                 raise ValueError(f"{name} must be finite and {domain}, received {value!r}")
