@@ -166,6 +166,172 @@ def unpack_flux3_latents(
     return latents.view(batch_size, latent_height, latent_width, channels).permute(0, 3, 1, 2)
 
 
+def build_flux2_multiscale_surface():
+    """Build the shared ``MultiScaleSurface`` for FLUX.2 and FLUX.2-Klein adapters."""
+    from ...samples import LatentState, StackedSampleBatch
+    from ..multiscale import (
+        MultiScaleSurface,
+        ScaleGeometry,
+        SpatialTransformFn,
+        clone_batch_with_updates,
+        make_divisibility_validator,
+    )
+
+    def resolve_grid(adapter: Any, geometry: ScaleGeometry) -> Tuple[int, int]:
+        scale = int(adapter.pipeline.vae_scale_factor)
+        if geometry.height % (2 * scale) != 0 or geometry.width % (2 * scale) != 0:
+            raise ValueError(
+                f"{type(adapter).__name__} geometry {(geometry.height, geometry.width)} "
+                f"must be divisible by {2 * scale}"
+            )
+        return geometry.height // scale, geometry.width // scale
+
+    def apply_transform(
+        adapter: Any,
+        state: LatentState,
+        source_geometry: ScaleGeometry,
+        target_geometry: ScaleGeometry,
+        transform_fn: SpatialTransformFn,
+    ) -> LatentState:
+        src_h_lat, src_w_lat = resolve_grid(adapter, source_geometry)
+        dst_h_lat, dst_w_lat = resolve_grid(adapter, target_geometry)
+        packed = state.components["latent"]
+        patchified = unpack_flux3_latents(packed, src_h_lat // 2, src_w_lat // 2)
+        grid = unpatchify_flux2_latents(patchified)
+        resized = transform_fn(grid, (dst_h_lat, dst_w_lat))
+        repacked = adapter.pipeline._pack_latents(patchify_flux2_latents(resized))
+        if (
+            state.active_masks is not None
+            and "latent" in state.active_masks
+            and state.active_masks["latent"].shape
+            != repacked.shape[: state.active_masks["latent"].ndim]
+        ):
+            raise ValueError(
+                "FLUX.2 packed multi-scale transform does not support resizing "
+                f"spatial active_masks from {tuple(state.active_masks['latent'].shape)} to "
+                f"seq_len={repacked.shape[1]}"
+            )
+        return LatentState({"latent": repacked}, active_masks=state.active_masks)
+
+    def build_context(
+        adapter: Any,
+        batch: StackedSampleBatch,
+        target_geometry: ScaleGeometry,
+    ) -> StackedSampleBatch:
+        dst_h_lat, dst_w_lat = resolve_grid(adapter, target_geometry)
+        existing_ids = batch.get("latent_ids")
+        ref_tensor = (
+            existing_ids[0] if isinstance(existing_ids, list) and existing_ids else existing_ids
+        )
+        device = ref_tensor.device if isinstance(ref_tensor, torch.Tensor) else adapter.device
+        dummy = torch.empty((len(batch.samples), 1, dst_h_lat // 2, dst_w_lat // 2), device=device)
+        target_ids = adapter.pipeline._prepare_latent_ids(dummy).to(device)
+        # Preserve image_latents and image_latent_ids untouched.
+        return clone_batch_with_updates(
+            batch,
+            {
+                "latent_ids": target_ids,
+                "height": target_geometry.height,
+                "width": target_geometry.width,
+            },
+        )
+
+    return MultiScaleSurface(
+        spatial_components=("latent",),
+        apply_spatial_transform=apply_transform,
+        build_scale_forward_context=build_context,
+        validate_scale_geometry=make_divisibility_validator(spatial_multiple=16, token_stride=16),
+        resolve_latent_grid=resolve_grid,
+    )
+
+
+def build_flux3_multiscale_surface(*, image_rope_scale: float = 0.5):
+    """Build the ``MultiScaleSurface`` for FLUX.3 (preserving reference conditions untouched)."""
+    from ...samples import LatentState, StackedSampleBatch
+    from ..multiscale import (
+        MultiScaleSurface,
+        ScaleGeometry,
+        SpatialTransformFn,
+        clone_batch_with_updates,
+        make_divisibility_validator,
+    )
+
+    def resolve_grid(adapter: Any, geometry: ScaleGeometry) -> Tuple[int, int]:
+        scale = int(adapter.pipeline.vae_scale_factor)
+        if geometry.height % (2 * scale) != 0 or geometry.width % (2 * scale) != 0:
+            raise ValueError(
+                f"Flux3 geometry {(geometry.height, geometry.width)} must be divisible by {2 * scale}"
+            )
+        return geometry.height // scale, geometry.width // scale
+
+    def apply_transform(
+        adapter: Any,
+        state: LatentState,
+        source_geometry: ScaleGeometry,
+        target_geometry: ScaleGeometry,
+        transform_fn: SpatialTransformFn,
+    ) -> LatentState:
+        src_h_lat, src_w_lat = resolve_grid(adapter, source_geometry)
+        dst_h_lat, dst_w_lat = resolve_grid(adapter, target_geometry)
+        patchified = unpack_flux3_latents(
+            state.components["latent"], src_h_lat // 2, src_w_lat // 2
+        )
+        grid = unpatchify_flux2_latents(patchified)
+        resized = transform_fn(grid, (dst_h_lat, dst_w_lat))
+        repacked = pack_flux3_latents(patchify_flux2_latents(resized))
+        if (
+            state.active_masks is not None
+            and "latent" in state.active_masks
+            and state.active_masks["latent"].shape
+            != repacked.shape[: state.active_masks["latent"].ndim]
+        ):
+            raise ValueError(
+                "FLUX.3 packed multi-scale transform does not support resizing "
+                f"spatial active_masks from {tuple(state.active_masks['latent'].shape)} to "
+                f"seq_len={repacked.shape[1]}"
+            )
+        return LatentState({"latent": repacked}, active_masks=state.active_masks)
+
+    def build_context(
+        adapter: Any,
+        batch: StackedSampleBatch,
+        target_geometry: ScaleGeometry,
+    ) -> StackedSampleBatch:
+        dst_h_lat, dst_w_lat = resolve_grid(adapter, target_geometry)
+        existing_ids = batch.get("latent_ids")
+        ref_tensor = (
+            existing_ids[0] if isinstance(existing_ids, list) and existing_ids else existing_ids
+        )
+        device = ref_tensor.device if isinstance(ref_tensor, torch.Tensor) else adapter.device
+        target_ids = (
+            prepare_flux3_image_ids(
+                dst_h_lat // 2,
+                dst_w_lat // 2,
+                image_rope_scale=image_rope_scale,
+                l_coord=0,
+                device=device,
+            )
+            .unsqueeze(0)
+            .repeat(len(batch.samples), 1, 1)
+        )
+        return clone_batch_with_updates(
+            batch,
+            {
+                "latent_ids": target_ids,
+                "height": target_geometry.height,
+                "width": target_geometry.width,
+            },
+        )
+
+    return MultiScaleSurface(
+        spatial_components=("latent",),
+        apply_spatial_transform=apply_transform,
+        build_scale_forward_context=build_context,
+        validate_scale_geometry=make_divisibility_validator(spatial_multiple=16, token_stride=16),
+        resolve_latent_grid=resolve_grid,
+    )
+
+
 def prepare_flux3_image_ids(
     latent_height: int,
     latent_width: int,

@@ -252,9 +252,57 @@ def test_preload_validation_for_supported_and_unsupported_adapters():
     )
     validate_multiscale_schedule_for_adapter_class(LTX2_T2AV_Adapter, schedule_ltx)
 
-    # Adapter without multiscale_surface fails fast pre-load in PR 3a.
+    # Adapter without multiscale_surface fails fast pre-load.
+    class _UnsupportedAdapter:
+        multiscale_surface = None
+
     with pytest.raises(ValueError, match="does not declare a multiscale_surface"):
-        validate_multiscale_schedule_for_adapter_class(Flux2Adapter, schedule_2d)
+        validate_multiscale_schedule_for_adapter_class(_UnsupportedAdapter, schedule_2d)
+
+    # Every one of the 19 registered model adapters declares a valid MultiScaleSurface.
+    import ast
+    from pathlib import Path
+
+    from flow_factory.models.multiscale import MultiScaleSurface
+    from flow_factory.models.registry import get_model_adapter_class, list_registered_models
+
+    models = list_registered_models()
+    assert len(models) >= 19
+    for model_key in models:
+        try:
+            adapter_cls = get_model_adapter_class(model_key)
+        except ImportError as exc:
+            if model_key == "bagel" and "flash-attn" in str(exc):
+                path = (
+                    Path(__file__).resolve().parents[2] / "src/flow_factory/models/bagel/bagel.py"
+                )
+                cls_node = next(
+                    node
+                    for node in ast.parse(path.read_text(encoding="utf-8")).body
+                    if isinstance(node, ast.ClassDef) and node.name == "BagelAdapter"
+                )
+                assigned = {
+                    target.id
+                    for stmt in cls_node.body
+                    if isinstance(stmt, ast.Assign)
+                    for target in stmt.targets
+                    if isinstance(target, ast.Name)
+                }
+                assert "multiscale_surface" in assigned
+                continue
+            raise
+        assert isinstance(
+            adapter_cls.multiscale_surface, MultiScaleSurface
+        ), f"{model_key} missing multiscale_surface"
+        validate_multiscale_schedule_for_adapter_class(
+            adapter_cls,
+            ScaleSchedule(
+                (
+                    ScaleStage(geometry=ScaleGeometry(64, 64), sigma_start=1.0, sigma_end=0.5),
+                    ScaleStage(geometry=ScaleGeometry(128, 128), sigma_start=0.8, sigma_end=0.0),
+                )
+            ),
+        )
 
 
 def test_six_representative_surfaces_transform_context_and_progressive_sampling():
@@ -756,3 +804,88 @@ def test_progressive_sampling_preserves_initial_noise_variance_broadcast_cond_an
     torch.testing.assert_close(audio_after_stage0[1], torch.full((1, 5, 8), 9.0))
     # Step 1 audio sigma: 0.5 -> 0.0 (ds=-0.5, v=2.0 -> 9.0 - 1.0 = 8.0).
     torch.testing.assert_close(ltx_out.components["audio"], torch.full((1, 5, 8), 8.0))
+
+
+def test_pr3b_adapter_edge_contracts_sensenova_qwen21_kontext_edit_and_packed_masks():
+    from flow_factory.models.flux.flux1_kontext import Flux1KontextAdapter
+    from flow_factory.models.qwen_image.qwen_image_edit_plus import QwenImageEditPlusAdapter
+    from flow_factory.models.qwen_image_21.qwen_image_21 import QwenImage21Adapter
+    from flow_factory.models.sensenova.sensenova import SenseNovaAdapter
+
+    # 1. SenseNova uses _base_model() (PEFT-safe) and allows U1.0 patch=14, merge=2 -> divisor=28.
+    u10_sched = ScaleSchedule((ScaleStage(ScaleGeometry(56, 56), sigma_start=1.0, sigma_end=0.0),))
+    validate_multiscale_schedule_for_adapter_class(SenseNovaAdapter, u10_sched)
+    u10_stub = SimpleNamespace(
+        _base_model=lambda: SimpleNamespace(patch_size=14, downsample_ratio=0.5)
+    )
+    assert SenseNovaAdapter.multiscale_surface.resolve_latent_grid(
+        u10_stub, ScaleGeometry(56, 56)
+    ) == (56, 56)
+    with pytest.raises(ValueError, match="divisible by 28"):
+        SenseNovaAdapter.multiscale_surface.resolve_latent_grid(u10_stub, ScaleGeometry(64, 64))
+
+    # 2. Qwen-Image 2.1 enforces spatial_multiple=32 (vae_scale_factor=16 * 2).
+    bad_qwen21 = ScaleSchedule((ScaleStage(ScaleGeometry(48, 48), sigma_start=1.0, sigma_end=0.0),))
+    with pytest.raises(ValueError, match="spatial_multiple=32"):
+        validate_multiscale_schedule_for_adapter_class(QwenImage21Adapter, bad_qwen21)
+
+    # 3. Flux1Kontext rejects mismatched cross-sample reference latent_ids in B > 1 batches.
+    kontext_batch = StackedSampleBatch([BaseSample(height=64, width=64) for _ in range(2)])
+    ids0 = torch.tensor([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
+    ids1 = torch.tensor([[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]])
+    kontext_batch["latent_ids"] = torch.stack([ids0, ids1], dim=0)
+    kontext_stub = SimpleNamespace(
+        device=torch.device("cpu"),
+        pipeline=SimpleNamespace(vae_scale_factor=8),
+    )
+    with pytest.raises(ValueError, match="identical reference latent_ids"):
+        Flux1KontextAdapter.multiscale_surface.build_scale_forward_context(
+            kontext_stub, kontext_batch, ScaleGeometry(32, 32)
+        )
+
+    # 4. QwenImageEditPlus rejects missing img_shapes when reference latents are present.
+    edit_batch = StackedSampleBatch([BaseSample(height=64, width=64)])
+    edit_batch["image_latents"] = torch.zeros(1, 4, 16)
+    edit_stub = SimpleNamespace(pipeline=SimpleNamespace(vae_scale_factor=8))
+    with pytest.raises(ValueError, match="requires per-sample img_shapes"):
+        QwenImageEditPlusAdapter.multiscale_surface.build_scale_forward_context(
+            edit_stub, edit_batch, ScaleGeometry(32, 32)
+        )
+
+    # 5. Bagel packed layout transform, seq_len mismatch guard, and generation_input invalidation.
+    import importlib.util
+
+    if importlib.util.find_spec("flash_attn") is not None:
+        from flow_factory.models.bagel.bagel import BagelAdapter
+
+        bagel_stub = SimpleNamespace(
+            pipeline=SimpleNamespace(
+                bagel=SimpleNamespace(latent_downsample=16, latent_patch_size=2, latent_channel=4)
+            )
+        )
+        bagel_surface = BagelAdapter.multiscale_surface
+        # 32x32 -> 2x2 tokens (4 tokens), each token = 2*2*4 = 16 dims -> 64x64 -> 4x4 tokens (16 tokens)
+        g0, g1 = ScaleGeometry(32, 32), ScaleGeometry(64, 64)
+        st_out = bagel_surface.apply_spatial_transform(
+            bagel_stub,
+            LatentState({"latent": torch.ones(2, 4, 16)}),
+            g0,
+            g1,
+            lambda grid, hw: resample_spatial_grid(grid, hw, mode="area"),
+        )
+        assert st_out.components["latent"].shape == (2, 16, 16)
+        torch.testing.assert_close(st_out.components["latent"], torch.ones(2, 16, 16))
+        with pytest.raises(ValueError, match="disagrees with source geometry"):
+            bagel_surface.apply_spatial_transform(
+                bagel_stub,
+                LatentState({"latent": torch.ones(2, 9, 16)}),
+                g0,
+                g1,
+                lambda grid, hw: resample_spatial_grid(grid, hw, mode="area"),
+            )
+        bagel_ctx = bagel_surface.build_scale_forward_context(
+            bagel_stub,
+            StackedSampleBatch([BaseSample(height=32, width=32)]),
+            g1,
+        )
+        assert bagel_ctx["image_shape"] == (64, 64) and bagel_ctx["generation_input"] is None

@@ -233,6 +233,192 @@ def _build_h3_backbone_surface() -> BackboneFeatureSurface:
     )
 
 
+def _build_h3_multiscale_surface():
+    from ..multiscale import (
+        MultiScaleSurface,
+        ScaleGeometry,
+        SpatialTransformFn,
+        clone_batch_with_updates,
+        make_divisibility_validator,
+    )
+    from ._common import pack_video_latents, unpack_video_latents
+    from .blocks import require_minimax_h3_support
+
+    def resolve_grid(adapter: Any, geometry: ScaleGeometry) -> Tuple[int, int]:
+        ratio = int(adapter.pipeline.vae_spatial_compression_ratio)
+        if geometry.height % (2 * ratio) != 0 or geometry.width % (2 * ratio) != 0:
+            raise ValueError(
+                f"{type(adapter).__name__} geometry {(geometry.height, geometry.width)} "
+                f"must be divisible by {2 * ratio}"
+            )
+        return geometry.height // ratio, geometry.width // ratio
+
+    def apply_transform(
+        adapter: Any,
+        state: LatentState,
+        source_geometry: ScaleGeometry,
+        target_geometry: ScaleGeometry,
+        transform_fn: SpatialTransformFn,
+    ) -> LatentState:
+        src_h_lat, src_w_lat = resolve_grid(adapter, source_geometry)
+        dst_h_lat, dst_w_lat = resolve_grid(adapter, target_geometry)
+        video = state.components["video"]
+        rows_per_frame = (src_h_lat // 2) * (src_w_lat // 2)
+        if rows_per_frame < 1 or video.shape[1] % rows_per_frame != 0:
+            raise ValueError(
+                f"MiniMax H3 video seq_len={video.shape[1]} not divisible by "
+                f"rows_per_frame={rows_per_frame} for latent_hw={(src_h_lat, src_w_lat)}"
+            )
+        frames = int(video.shape[1]) // rows_per_frame
+        grid = unpack_video_latents(video, frames=frames, height=src_h_lat, width=src_w_lat)
+        resized = transform_fn(grid, (dst_h_lat, dst_w_lat))
+        repacked = pack_video_latents(resized)
+        new_components = dict(state.components)
+        new_components["video"] = repacked
+        new_masks = None
+        if state.active_masks is not None:
+            from ..multiscale import resample_binary_mask
+
+            new_masks = dict(state.active_masks)
+            if "video" in new_masks:
+                vm = new_masks["video"]
+                bsz = int(vm.shape[0])
+                has_trailing = vm.ndim == 3
+                h_tok_src, w_tok_src = src_h_lat // 2, src_w_lat // 2
+                h_tok_dst, w_tok_dst = dst_h_lat // 2, dst_w_lat // 2
+                mask_grid = vm.reshape(bsz, 1, frames, h_tok_src, w_tok_src)
+                resized_mask = resample_binary_mask(mask_grid, (h_tok_dst, w_tok_dst)).reshape(
+                    bsz, frames * h_tok_dst * w_tok_dst
+                )
+                new_masks["video"] = resized_mask.unsqueeze(-1) if has_trailing else resized_mask
+        return LatentState(new_components, active_masks=new_masks)
+
+    def _rebuild_layout_dict(
+        adapter: Any,
+        layout: Mapping[str, Any],
+        dst_h_lat: int,
+        dst_w_lat: int,
+    ) -> Dict[str, Any]:
+        sym = require_minimax_h3_support()
+        frame_pos_fn = sym.PrepareLayoutStep.build_packed_sequence.__globals__[
+            "_frame_position_grid"
+        ]
+        _, patch_h, patch_w = adapter.pipeline.patch_size
+        pos_ids = layout["position_ids"]
+        if pos_ids.ndim == 3:
+            pos_ids = pos_ids[0]
+        token_tags = layout["token_tags"]
+        if token_tags.ndim == 2:
+            token_tags = token_tags[0]
+        video_indices = layout["video_indices"]
+        if video_indices.ndim == 2:
+            video_indices = video_indices[0]
+        cond_video_raw = layout["num_condition_video_rows"]
+        cond_video = (
+            int(cond_video_raw.item())
+            if isinstance(cond_video_raw, torch.Tensor)
+            else int(cond_video_raw[0] if isinstance(cond_video_raw, list) else cond_video_raw)
+        )
+        old_target_indices = video_indices[cond_video:]
+        target_start = int(old_target_indices[0].item())
+
+        old_h_raw = layout.get("latent_height")
+        old_w_raw = layout.get("latent_width")
+        # Preserve each target frame's exact rotary time coordinate (including prefix clock).
+        frame_times = torch.unique_consecutive(pos_ids[old_target_indices, 0])
+        old_f = int(frame_times.numel())
+        new_rows_per_frame = (dst_h_lat // int(patch_h)) * (dst_w_lat // int(patch_w))
+        new_video_rows = old_f * new_rows_per_frame
+
+        frame_grid, _ = frame_pos_fn(dst_h_lat, dst_w_lat, int(patch_h), int(patch_w))
+        frame_grid = frame_grid.to(device=pos_ids.device, dtype=pos_ids.dtype)
+        new_video_pos = torch.empty(
+            (old_f, new_rows_per_frame, 3), device=pos_ids.device, dtype=pos_ids.dtype
+        )
+        new_video_pos[:, :, 0] = frame_times[:, None]
+        new_video_pos[:, :, 1:] = frame_grid[None]
+
+        new_pos_ids = torch.cat([pos_ids[:target_start], new_video_pos.reshape(-1, 3)], dim=0)
+        video_tag = int(adapter.pipeline.video_tag)
+        new_token_tags = torch.cat(
+            [
+                token_tags[:target_start],
+                torch.full(
+                    (new_video_rows,),
+                    video_tag,
+                    device=token_tags.device,
+                    dtype=token_tags.dtype,
+                ),
+            ],
+            dim=0,
+        )
+        new_video_indices = torch.cat(
+            [
+                video_indices[:cond_video],
+                torch.arange(
+                    target_start,
+                    target_start + new_video_rows,
+                    device=video_indices.device,
+                    dtype=video_indices.dtype,
+                ),
+            ],
+            dim=0,
+        )
+        rebuilt = dict(layout)
+        rebuilt["position_ids"] = new_pos_ids
+        rebuilt["token_tags"] = new_token_tags
+        rebuilt["video_indices"] = new_video_indices
+        if old_h_raw is not None:
+            rebuilt["latent_height"] = dst_h_lat
+        if old_w_raw is not None:
+            rebuilt["latent_width"] = dst_w_lat
+        return rebuilt
+
+    def build_context(
+        adapter: Any,
+        batch: StackedSampleBatch,
+        target_geometry: ScaleGeometry,
+    ) -> StackedSampleBatch:
+        dst_h_lat, dst_w_lat = resolve_grid(adapter, target_geometry)
+        updates: dict[str, Any] = {
+            "height": target_geometry.height,
+            "width": target_geometry.width,
+        }
+        if target_geometry.num_frames is not None:
+            updates["num_frames"] = target_geometry.num_frames
+        raw_layout = batch.get("layout")
+        if isinstance(raw_layout, list) and raw_layout:
+            updates["layout"] = [
+                _rebuild_layout_dict(adapter, entry, dst_h_lat, dst_w_lat) for entry in raw_layout
+            ]
+        elif isinstance(raw_layout, Mapping):
+            updates["layout"] = _rebuild_layout_dict(adapter, raw_layout, dst_h_lat, dst_w_lat)
+        elif "position_ids" in batch and "video_indices" in batch:
+            rebuilt = _rebuild_layout_dict(adapter, batch, dst_h_lat, dst_w_lat)
+            for key in (
+                "position_ids",
+                "token_tags",
+                "video_indices",
+                "latent_height",
+                "latent_width",
+            ):
+                if key in rebuilt:
+                    updates[key] = rebuilt[key]
+            # Keep nested layout dict synchronized for both forward and backbone taps.
+            updates["layout"] = rebuilt
+        return clone_batch_with_updates(batch, updates)
+
+    return MultiScaleSurface(
+        spatial_components=("video",),
+        non_spatial_components=("audio",),
+        supports_independent_non_spatial_clock=True,
+        apply_spatial_transform=apply_transform,
+        build_scale_forward_context=build_context,
+        validate_scale_geometry=make_divisibility_validator(spatial_multiple=32, token_stride=32),
+        resolve_latent_grid=resolve_grid,
+    )
+
+
 class _MiniMaxH3WorkflowAdapter:
     """Workflow-invariant behavior shared by the MiniMax H3 adapters.
 
@@ -243,6 +429,7 @@ class _MiniMaxH3WorkflowAdapter:
     """
 
     backbone_feature_surface = _build_h3_backbone_surface()
+    multiscale_surface = _build_h3_multiscale_surface()
     sft_condition_dropout_policy = CAPTION_DROPOUT
     trajectory_component_order: ClassVar[Tuple[str, ...]] = ("video", "audio")
     differentiable_decode_fields = ("video", "audio")

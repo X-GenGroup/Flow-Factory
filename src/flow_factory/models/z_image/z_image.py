@@ -67,6 +67,7 @@ from ..configured_image_output import (
     EncodedImageTensor,
     encode_shift_scale_vae_image,
 )
+from ..multiscale import make_grid_multiscale_surface
 from ..parallelism.context import ContextParallelCapability, ContextParallelLayout
 from ..parallelism.sequence import (
     ColumnParallelRegion,
@@ -197,6 +198,11 @@ class ZImageAdapter(ConfiguredImageOutputAdapterMixin, BaseAdapter):
     """Adapt Z-Image for online generation and offline image targets."""
 
     backbone_feature_surface = _build_zimage_backbone_surface()
+    multiscale_surface = make_grid_multiscale_surface(
+        vae_scale_attr="vae_scale_factor",
+        spatial_multiple=16,
+        token_stride=16,
+    )
     sft_condition_dropout_policy = CAPTION_DROPOUT
     differentiable_decode_fields = ("image",)
 

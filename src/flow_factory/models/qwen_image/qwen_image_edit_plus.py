@@ -41,7 +41,7 @@ from ...contracts import (
     NegativePromptPolicy,
 )
 from ...hparams import *
-from ...samples import I2ISample, LatentState
+from ...samples import I2ISample, LatentState, StackedSampleBatch
 from ...scheduler import (
     FlowMatchEulerDiscreteSDEScheduler,
     FlowMatchEulerDiscreteSDESchedulerOutput,
@@ -204,6 +204,93 @@ def _qwen_edit_image_grid(ctx: TapRuntimeContext) -> Tuple[int, int]:
     return packed_image_grid_from_context(ctx)
 
 
+def _build_qwen_edit_multiscale_surface():
+    from ..multiscale import (
+        MultiScaleSurface,
+        ScaleGeometry,
+        SpatialTransformFn,
+        clone_batch_with_updates,
+        make_divisibility_validator,
+    )
+
+    def resolve_grid(adapter: Any, geometry: ScaleGeometry) -> Tuple[int, int]:
+        scale = int(adapter.pipeline.vae_scale_factor)
+        if geometry.height % (2 * scale) != 0 or geometry.width % (2 * scale) != 0:
+            raise ValueError(
+                f"QwenImageEditPlus geometry {(geometry.height, geometry.width)} must be divisible by {2 * scale}"
+            )
+        return geometry.height // scale, geometry.width // scale
+
+    def apply_transform(
+        adapter: Any,
+        state: LatentState,
+        source_geometry: ScaleGeometry,
+        target_geometry: ScaleGeometry,
+        transform_fn: SpatialTransformFn,
+    ) -> LatentState:
+        vae_scale = int(adapter.pipeline.vae_scale_factor)
+        grid = adapter.pipeline._unpack_latents(
+            state.components["latent"], source_geometry.height, source_geometry.width, vae_scale
+        )
+        resized = transform_fn(grid, resolve_grid(adapter, target_geometry))
+        b, c = int(resized.shape[0]), int(resized.shape[1])
+        h_lat, w_lat = int(resized.shape[-2]), int(resized.shape[-1])
+        repacked = adapter.pipeline._pack_latents(resized, b, c, h_lat, w_lat)
+        if (
+            state.active_masks is not None
+            and "latent" in state.active_masks
+            and state.active_masks["latent"].shape
+            != repacked.shape[: state.active_masks["latent"].ndim]
+        ):
+            raise ValueError(
+                "QwenImageEditPlusAdapter packed multi-scale transform does not support resizing "
+                f"spatial active_masks from {tuple(state.active_masks['latent'].shape)} to "
+                f"seq_len={repacked.shape[1]}"
+            )
+        return LatentState({"latent": repacked}, active_masks=state.active_masks)
+
+    def build_context(
+        adapter: Any,
+        batch: StackedSampleBatch,
+        target_geometry: ScaleGeometry,
+    ) -> StackedSampleBatch:
+        dst_h_lat, dst_w_lat = resolve_grid(adapter, target_geometry)
+        target_shape = (1, dst_h_lat // 2, dst_w_lat // 2)
+        existing = batch.get("img_shapes")
+        has_refs = (
+            batch.get("image_latents") is not None or batch.get("condition_latents") is not None
+        )
+        new_shapes = []
+        for idx in range(len(batch.samples)):
+            if isinstance(existing, list) and idx < len(existing) and existing[idx]:
+                # Keep all reference image shapes intact; update only target entry [0].
+                ref_tail = list(existing[idx][1:])
+                new_shapes.append([target_shape, *ref_tail])
+            elif has_refs:
+                raise ValueError(
+                    f"QwenImageEditPlusAdapter requires per-sample img_shapes when reference "
+                    f"latents are present (missing entry at index {idx})"
+                )
+            else:
+                new_shapes.append([target_shape])
+        return clone_batch_with_updates(
+            batch,
+            {
+                "img_shapes": new_shapes,
+                "height": target_geometry.height,
+                "width": target_geometry.width,
+            },
+        )
+
+    return MultiScaleSurface(
+        spatial_components=("latent",),
+        apply_spatial_transform=apply_transform,
+        build_scale_forward_context=build_context,
+        validate_scale_geometry=make_divisibility_validator(spatial_multiple=16, token_stride=16),
+        resolve_latent_grid=resolve_grid,
+    )
+
+
 class QwenImageEditPlusAdapter(BaseAdapter):
     """Adapter for Qwen-Image-Edit Plus image editing models."""
 
@@ -217,6 +304,7 @@ class QwenImageEditPlusAdapter(BaseAdapter):
         default_stack="blocks",
         max_forward_batch_size=1,
     )
+    multiscale_surface = _build_qwen_edit_multiscale_surface()
 
     sft_condition_dropout_policy = CAPTION_DROPOUT
     differentiable_decode_fields = ("image",)

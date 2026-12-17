@@ -36,7 +36,27 @@ from flow_factory.trainers.rl.velocity_replay import velocity_replay_terminal_st
 
 # Native multi-scale schedules for each model's tiny fixture resolution.
 # Each schedule exercises a real non-trivial coarse -> fine spatial jump.
-PR3A_MODELS = ("sd3-5", "flux1", "qwen-image", "wan2_t2v", "wan2_i2v", "ltx2_t2av")
+ALL_MODELS = (
+    "sd3-5",
+    "flux1",
+    "flux1-kontext",
+    "flux2",
+    "flux2-klein",
+    "flux3",
+    "qwen-image",
+    "qwen-image-edit-plus",
+    "qwen-image-2.1",
+    "z-image",
+    "wan2_t2v",
+    "wan2_i2v",
+    "bagel",
+    "sensenova",
+    "ltx2_t2av",
+    "ltx2_i2av",
+    "minimax-h3-t2va",
+    "minimax-h3-fl2va",
+    "minimax-h3-ref2va",
+)
 
 
 def _build_native_schedule(
@@ -133,10 +153,19 @@ def _build_native_config(fixture, output_dir, model: str, *, use_cuda: bool):
 
 
 def _run_multiscale_model_audit(tmp_path, model: str):
+    import importlib.util
+
     use_cuda = torch.cuda.is_available()
+    if model == "bagel" and (not use_cuda or importlib.util.find_spec("flash_attn") is None):
+        pytest.skip("bagel fixture requires CUDA + flash_attn")
     fixture = tmp_path / "fixture"
     build_model_fixture(fixture, model)
     config = _build_native_config(fixture, tmp_path / "run", model, use_cuda=use_cuda)
+    if model == "sensenova" and use_cuda:
+        config.model_args.finetune_type = "full"
+        config.model_args.component_load_dtypes = "bfloat16"
+        config.model_args.trainable_parameters_dtype = torch.bfloat16
+        config.model_args.frozen_parameters_dtype = torch.bfloat16
     env_patch = {} if use_cuda else {"CUDA_VISIBLE_DEVICES": ""}
     with patch.dict(os.environ, env_patch):
         trainer = load_trainer(config)
@@ -144,22 +173,41 @@ def _run_multiscale_model_audit(tmp_path, model: str):
             adapter = trainer.adapter
             samples = trainer.sample()
             sample = samples[0]
-            # Exercise B=2 stacking to catch any batch-size-1 broadcast/squeeze bugs.
-            batch = BaseSample.stack([sample, sample])
+            # Exercise B=2 on every model that supports batched forwards; keep B=1 on adapters
+            # explicitly capped at max_forward_batch_size == 1 (packed/edit models).
+            bb_surface = getattr(adapter, "backbone_feature_surface", None)
+            max_b = getattr(bb_surface, "max_forward_batch_size", None)
+            batch_size = (
+                1
+                if (
+                    max_b == 1
+                    or model
+                    in (
+                        "bagel",
+                        "sensenova",
+                        "qwen-image-2.1",
+                        "minimax-h3-t2va",
+                        "minimax-h3-fl2va",
+                        "minimax-h3-ref2va",
+                    )
+                )
+                else 2
+            )
+            batch = BaseSample.stack([sample] * batch_size)
             for k in list(batch.keys()):
                 if isinstance(batch[k], torch.Tensor):
                     batch[k] = batch[k].to(trainer.accelerator.device)
             single_state = _sample_terminal_state(adapter, sample)
             init_state = LatentState(
                 {
-                    k: torch.cat([v, v], dim=0).to(trainer.accelerator.device)
+                    k: torch.cat([v] * batch_size, dim=0).to(trainer.accelerator.device)
                     for k, v in single_state.components.items()
                 },
                 active_masks=(
                     None
                     if single_state.active_masks is None
                     else {
-                        k: torch.cat([v, v], dim=0).to(trainer.accelerator.device)
+                        k: torch.cat([v] * batch_size, dim=0).to(trainer.accelerator.device)
                         for k, v in single_state.active_masks.items()
                     }
                 ),
@@ -189,7 +237,7 @@ def _run_multiscale_model_audit(tmp_path, model: str):
                 )
                 assert set(out.components) == set(init_state.components)
                 for comp, tensor in out.components.items():
-                    assert tensor.shape[0] == 2
+                    assert tensor.shape[0] == batch_size
                     assert torch.isfinite(
                         tensor
                     ).all(), f"{model}:{comp} non-finite under {transition}"
@@ -199,12 +247,15 @@ def _run_multiscale_model_audit(tmp_path, model: str):
                     f"MULTISCALE [{model}] dev={trainer.accelerator.device} "
                     f"{schedule.stages[0].geometry.height}x{schedule.stages[0].geometry.width}->"
                     f"{schedule.stages[-1].geometry.height}x{schedule.stages[-1].geometry.width} "
-                    f"mode={transition}/{upsample_mode} B=2 PASS"
+                    f"mode={transition}/{upsample_mode} B={batch_size} PASS"
                 )
         finally:
             trainer.cleanup(wait=True)
+            from accelerate.state import AcceleratorState
+
+            AcceleratorState._reset_state(True)
 
 
-@pytest.mark.parametrize("model", PR3A_MODELS)
+@pytest.mark.parametrize("model", ALL_MODELS)
 def test_multiscale_surface_native_models(tmp_path, model):
     _run_multiscale_model_audit(tmp_path, model)

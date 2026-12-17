@@ -77,6 +77,7 @@ from ._common import (
     build_ltx2_full_component_schedule,
     build_ltx2_joint_forward_kwargs,
     build_ltx2_legacy_callback_view,
+    build_ltx2_multiscale_surface,
     build_ltx2_rollout_log_probs,
     build_ltx2_structured_trajectories,
     build_ltx2_training_component_times,
@@ -163,6 +164,7 @@ class LTX2_I2AV_Adapter(BaseAdapter):
     """
 
     backbone_feature_surface = build_ltx2_backbone_surface()
+    multiscale_surface = build_ltx2_multiscale_surface(has_conditioning_mask=True)
     differentiable_decode_fields = ("video", "audio")
     differentiable_decode_modules = ("vae", "audio_vae", "vocoder")
 
