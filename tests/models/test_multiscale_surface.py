@@ -1,0 +1,758 @@
+# Copyright 2026 Jayce-Ping
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Mathematical, geometry, and progressive-sampling contracts for MultiScaleSurface."""
+
+import math
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from flow_factory.models.flux.flux1 import Flux1Adapter
+from flow_factory.models.flux.flux2 import Flux2Adapter
+from flow_factory.models.ltx2.ltx2_t2av import LTX2_T2AV_Adapter
+from flow_factory.models.multiscale import (
+    JumpOperatorSpec,
+    ScaleGeometry,
+    ScaleSchedule,
+    ScaleStage,
+    area_matrix_1d,
+    build_upsample_matrix_1d,
+    get_separable_jump,
+    partial_equalize_area_matrix_1d,
+    renoise_upscaled_clean,
+    resample_spatial_grid,
+    validate_multiscale_schedule_for_adapter_class,
+)
+from flow_factory.models.qwen_image.qwen_image import QwenImageAdapter
+from flow_factory.models.stable_diffusion.sd3_5 import SD3_5Adapter
+from flow_factory.models.wan.wan2_i2v import Wan2_I2V_Adapter
+from flow_factory.models.wan.wan2_t2v import Wan2_T2V_Adapter
+from flow_factory.samples import BaseSample, ComponentTimes, LatentState, StackedSampleBatch
+from flow_factory.trainers.common.progressive_sampling import progressive_sample_latents
+
+
+def test_jump_operator_spec_and_schedule_fail_fast_validation():
+    with pytest.raises(ValueError, match="beta is required"):
+        JumpOperatorSpec(upsample="area_beta")
+    with pytest.raises(ValueError, match="strictly in"):
+        JumpOperatorSpec(upsample="area_beta", beta=1.0)
+    with pytest.raises(ValueError, match="only valid when"):
+        JumpOperatorSpec(upsample="tight_frame", beta=0.5)
+
+    # Infeasible corrected_noise rollback (sigma_start < sigma_start*) must fail fast.
+    bad_schedule = ScaleSchedule(
+        (
+            ScaleStage(
+                geometry=ScaleGeometry(64, 64),
+                sigma_start=1.0,
+                sigma_end=0.5,
+                transition="corrected_noise",
+            ),
+            ScaleStage(
+                geometry=ScaleGeometry(128, 128),
+                sigma_start=0.55,  # optimal for 2x at exit=0.5 is 2*0.5 / (1 + 0.5) = 0.6667
+                sigma_end=0.0,
+                transition="corrected_noise",
+            ),
+        )
+    )
+    with pytest.raises(ValueError, match="infeasible corrected_noise jump"):
+        bad_schedule.resolve_for_latent_grids([(8, 8), (16, 16)])
+
+    # Non-decreasing geometry enforced.
+    with pytest.raises(ValueError, match="non-decreasing"):
+        ScaleSchedule(
+            (
+                ScaleStage(geometry=ScaleGeometry(128, 128), sigma_start=1.0, sigma_end=0.5),
+                ScaleStage(geometry=ScaleGeometry(64, 64), sigma_start=0.8, sigma_end=0.0),
+            )
+        )
+
+
+def test_separable_jump_integer_fast_path_exact_identity():
+    # For exact integer ratios (2x, 3x), area / tight_frame / area_beta / nearest collapse identically.
+    for factor in (2, 3):
+        mats = [
+            build_upsample_matrix_1d(4, 4 * factor, JumpOperatorSpec(upsample="nearest")),
+            build_upsample_matrix_1d(4, 4 * factor, JumpOperatorSpec(upsample="area")),
+            build_upsample_matrix_1d(4, 4 * factor, JumpOperatorSpec(upsample="tight_frame")),
+            build_upsample_matrix_1d(
+                4, 4 * factor, JumpOperatorSpec(upsample="area_beta", beta=0.5)
+            ),
+        ]
+        for mat in mats[1:]:
+            torch.testing.assert_close(mat, mats[0], atol=1e-12, rtol=0)
+
+    # Exact Pyramid-Flow 2x algebraic identity:
+    # lift(coarse_noisy) == (1 - sigma_fine) * up(down(x0)) + sigma_fine * z
+    jump = get_separable_jump((4, 4), (8, 8), JumpOperatorSpec(upsample="area"))
+    assert jump.is_exact_integer_block_copy is True
+    assert jump.rho == pytest.approx(2.0)
+
+    sigma_fine = 0.6
+    sigma_coarse = jump.coarse_exit_sigma(sigma_fine)
+    assert sigma_coarse == pytest.approx(sigma_fine / (2.0 - sigma_fine))
+    assert jump.optimal_start_sigma(sigma_coarse) == pytest.approx(sigma_fine)
+
+    torch.manual_seed(0)
+    x0 = torch.randn(2, 3, 8, 8)
+    z_fine = torch.randn_like(x0)
+    # Coarse noise = 2 * down(z_fine) ~ N(0, I), orthogonal to z_fine - up(down(z_fine)).
+    z_coarse = 2.0 * jump.down(z_fine)
+    x_coarse = (1.0 - sigma_coarse) * jump.down(x0) + sigma_coarse * z_coarse
+    kappa = (1.0 - sigma_fine) / (1.0 - sigma_coarse)
+    detail = z_fine - jump.up(jump.down(z_fine))
+    x_fine_lifted = kappa * jump.up(x_coarse) + sigma_fine * detail
+    x_fine_expected = (1.0 - sigma_fine) * jump.up(jump.down(x0)) + sigma_fine * z_fine
+    torch.testing.assert_close(x_fine_lifted, x_fine_expected, atol=1e-5, rtol=1e-5)
+
+
+def test_rational_area_tight_frame_beta_preservation_and_non_exact_grid():
+    # Closed-form 2 -> 3 tight frame tile from jump-renoise-general-ratio Example 5.2.
+    a = (2.0 + math.sqrt(6.0)) / 4.0
+    expected_tile = torch.tensor([[a, 1.0 - a], [0.5, 0.5], [1.0 - a, a]], dtype=torch.float64)
+    polar_tile = partial_equalize_area_matrix_1d(2, 3, beta=1.0)
+    torch.testing.assert_close(polar_tile, expected_tile, atol=1e-12, rtol=1e-12)
+
+    # Non-exact realistic grid 30x53 -> 45x80 (480p -> 720p under 16x VAE).
+    j_nearest = get_separable_jump((30, 53), (45, 80), JumpOperatorSpec(upsample="nearest"))
+    j_area = get_separable_jump((30, 53), (45, 80), JumpOperatorSpec(upsample="area"))
+    j_beta = get_separable_jump(
+        (30, 53), (45, 80), JumpOperatorSpec(upsample="area_beta", beta=0.5)
+    )
+    j_tight = get_separable_jump((30, 53), (45, 80), JumpOperatorSpec(upsample="tight_frame"))
+
+    expected_rho = math.sqrt((45.0 / 30.0) * (80.0 / 53.0))
+    assert j_nearest.rho == pytest.approx(2.0, abs=1e-6)
+    assert j_area.rho == pytest.approx(expected_rho, abs=1e-6)
+    assert j_beta.rho == pytest.approx(expected_rho, abs=1e-6)
+    assert j_tight.rho == pytest.approx(expected_rho, abs=1e-6)
+
+    # Constant, spatial mean, and spatial variance preservation on random 1D signals (60 -> 90).
+    torch.manual_seed(7)
+    signals = torch.randn(256, 60, dtype=torch.float64)
+    in_mean = signals.mean(dim=1)
+    in_var = signals.var(dim=1, unbiased=False)
+
+    u_area = area_matrix_1d(60, 90)
+    u_beta = partial_equalize_area_matrix_1d(60, 90, 0.5)
+    u_tight = partial_equalize_area_matrix_1d(60, 90, 1.0)
+    assert float(u_area.min().item()) >= 0.0
+    assert float(u_tight.min().item()) < 0.0
+
+    for u in (u_area, u_beta, u_tight):
+        torch.testing.assert_close(
+            u.sum(dim=1), torch.ones(90, dtype=torch.float64), atol=1e-12, rtol=0
+        )
+        torch.testing.assert_close(
+            u.sum(dim=0), torch.full((60,), 1.5, dtype=torch.float64), atol=1e-12, rtol=0
+        )
+        out = signals @ u.T
+        torch.testing.assert_close(out.mean(dim=1), in_mean, atol=1e-12, rtol=1e-12)
+
+    var_area = (signals @ u_area.T).var(dim=1, unbiased=False).mean().item() / in_var.mean().item()
+    var_beta = (signals @ u_beta.T).var(dim=1, unbiased=False).mean().item() / in_var.mean().item()
+    var_tight = (signals @ u_tight.T).var(
+        dim=1, unbiased=False
+    ).mean().item() / in_var.mean().item()
+    assert var_area < var_beta < var_tight
+    assert var_tight == pytest.approx(1.0, abs=1e-10)
+
+
+@pytest.mark.parametrize(
+    "spec,extra_rollback",
+    [
+        (JumpOperatorSpec(upsample="area"), 0.0),
+        (JumpOperatorSpec(upsample="tight_frame"), 0.0),
+        (JumpOperatorSpec(upsample="area_beta", beta=0.5), 0.0),
+        (JumpOperatorSpec(upsample="nearest"), 0.0),
+        (JumpOperatorSpec(upsample="area"), 0.08),  # feasible interior of Theorem 4.1(b)
+    ],
+)
+def test_separable_jump_monte_carlo_covariance_is_isotropic_identity(spec, extra_rollback):
+    jump = get_separable_jump((2, 2), (3, 3), spec)
+    exit_sigma = 0.5
+    start_sigma = min(0.95, jump.optimal_start_sigma(exit_sigma) + extra_rollback)
+    gen = torch.Generator(device="cpu").manual_seed(2026)
+    n = 60_000
+    signal = torch.randn((n, 2, 2), generator=gen)
+    coarse = (1.0 - exit_sigma) * signal + exit_sigma * torch.randn((n, 2, 2), generator=gen)
+    lifted, resolved_start = jump.jump(
+        coarse, exit_sigma=exit_sigma, start_sigma=start_sigma, generator=gen
+    )
+    assert resolved_start == pytest.approx(start_sigma)
+    residual = (lifted - (1.0 - start_sigma) * jump.up(signal)).reshape(n, 9)
+    residual = residual - residual.mean(dim=0, keepdim=True)
+    cov = (residual.T @ residual) / (n - 1) / (start_sigma**2)
+    torch.testing.assert_close(cov, torch.eye(9), atol=0.025, rtol=0.0)
+
+
+def test_preload_validation_for_supported_and_unsupported_adapters():
+    schedule_2d = ScaleSchedule(
+        (
+            ScaleStage(geometry=ScaleGeometry(64, 64), sigma_start=1.0, sigma_end=0.5),
+            ScaleStage(geometry=ScaleGeometry(96, 96), sigma_start=0.8, sigma_end=0.0),
+        )
+    )
+    for cls in (SD3_5Adapter, Flux1Adapter, QwenImageAdapter):
+        validate_multiscale_schedule_for_adapter_class(cls, schedule_2d, tp_size=2, cp_size=2)
+
+    # Bad spatial multiple rejected pre-load.
+    bad_mult = ScaleSchedule(
+        (ScaleStage(geometry=ScaleGeometry(60, 64), sigma_start=1.0, sigma_end=0.0),)
+    )
+    with pytest.raises(ValueError, match="spatial_multiple=16"):
+        validate_multiscale_schedule_for_adapter_class(Flux1Adapter, bad_mult)
+
+    # Bad TP*CP token divisibility rejected pre-load (48/16=3 => 9 tokens not divisible by 4).
+    bad_tp_cp = ScaleSchedule(
+        (ScaleStage(geometry=ScaleGeometry(48, 48), sigma_start=1.0, sigma_end=0.0),)
+    )
+    with pytest.raises(ValueError, match="not divisible by tp_size \\* cp_size"):
+        validate_multiscale_schedule_for_adapter_class(
+            SD3_5Adapter, bad_tp_cp, tp_size=2, cp_size=2
+        )
+
+    # Video & AV models validate temporal + spatial multiples.
+    schedule_wan = ScaleSchedule(
+        (
+            ScaleStage(
+                geometry=ScaleGeometry(64, 64, num_frames=5), sigma_start=1.0, sigma_end=0.5
+            ),
+            ScaleStage(
+                geometry=ScaleGeometry(96, 96, num_frames=5), sigma_start=0.8, sigma_end=0.0
+            ),
+        )
+    )
+    validate_multiscale_schedule_for_adapter_class(Wan2_T2V_Adapter, schedule_wan)
+    validate_multiscale_schedule_for_adapter_class(Wan2_I2V_Adapter, schedule_wan)
+
+    schedule_ltx = ScaleSchedule(
+        (
+            ScaleStage(
+                geometry=ScaleGeometry(64, 64, num_frames=9), sigma_start=1.0, sigma_end=0.5
+            ),
+            ScaleStage(
+                geometry=ScaleGeometry(128, 128, num_frames=9), sigma_start=0.8, sigma_end=0.0
+            ),
+        )
+    )
+    validate_multiscale_schedule_for_adapter_class(LTX2_T2AV_Adapter, schedule_ltx)
+
+    # Adapter without multiscale_surface fails fast pre-load in PR 3a.
+    with pytest.raises(ValueError, match="does not declare a multiscale_surface"):
+        validate_multiscale_schedule_for_adapter_class(Flux2Adapter, schedule_2d)
+
+
+def test_six_representative_surfaces_transform_context_and_progressive_sampling():
+    # --- 1. Flux1 (packed 2D + dynamic img_ids) ---
+    def _flux_pack(x, b, c, h, w):
+        x = x.view(b, c, h // 2, 2, w // 2, 2).permute(0, 2, 4, 1, 3, 5)
+        return x.reshape(b, (h // 2) * (w // 2), c * 4)
+
+    def _flux_unpack(x, height, width, vae_scale):
+        b, _, c4 = x.shape
+        h, w = height // vae_scale, width // vae_scale
+        return (
+            x.view(b, h // 2, w // 2, c4 // 4, 2, 2)
+            .permute(0, 3, 1, 4, 2, 5)
+            .reshape(b, c4 // 4, h, w)
+        )
+
+    def _flux_ids(b, h_tok, w_tok, device, dtype):
+        ids = torch.zeros(h_tok, w_tok, 3, device=device, dtype=dtype)
+        ids[..., 1] = torch.arange(h_tok, device=device, dtype=dtype)[:, None]
+        ids[..., 2] = torch.arange(w_tok, device=device, dtype=dtype)[None, :]
+        return ids.reshape(h_tok * w_tok, 3)
+
+    flux_stub = SimpleNamespace(
+        device=torch.device("cpu"),
+        flow_velocity_direction="noise",
+        offline_training_forward_overrides={},
+        multiscale_surface=Flux1Adapter.multiscale_surface,
+        pipeline=SimpleNamespace(
+            vae_scale_factor=8,
+            _pack_latents=_flux_pack,
+            _unpack_latents=_flux_unpack,
+            _prepare_latent_image_ids=_flux_ids,
+        ),
+        build_training_component_times=lambda t, batch=None: ComponentTimes(
+            timestep={"latent": t},
+            next_timestep={"latent": torch.zeros_like(t)},
+            sigma={"latent": t / 1000.0},
+            next_sigma={"latent": torch.zeros_like(t)},
+        ),
+        forward_state=lambda *, batch, state, times, **kw: SimpleNamespace(
+            velocity=LatentState({"latent": torch.zeros_like(state.components["latent"])})
+        ),
+    )
+    g0, g1 = ScaleGeometry(64, 64), ScaleGeometry(96, 96)
+    flux_batch = StackedSampleBatch([BaseSample(height=64, width=64)])
+    flux_batch["img_ids"] = _flux_ids(1, 4, 4, torch.device("cpu"), torch.float32)
+    flux_ctx = flux_stub.multiscale_surface.build_scale_forward_context(flux_stub, flux_batch, g1)
+    assert flux_ctx["img_ids"].shape == (36, 3)  # (96/16)^2 = 36
+    assert flux_ctx["height"] == 96 and flux_ctx["width"] == 96
+
+    # SwD-style non-2x progressive sampling (64 -> 80 -> 96) on packed Flux1.
+    swd_sched = ScaleSchedule(
+        (
+            ScaleStage(
+                geometry=ScaleGeometry(64, 64),
+                sigma_start=1.0,
+                sigma_end=0.75,
+                num_steps=1,
+                transition="re_noise_x0",
+            ),
+            ScaleStage(
+                geometry=ScaleGeometry(80, 80),
+                sigma_start=0.75,
+                sigma_end=0.5,
+                num_steps=1,
+                transition="re_noise_x0",
+            ),
+            ScaleStage(
+                geometry=ScaleGeometry(96, 96),
+                sigma_start=0.5,
+                sigma_end=0.0,
+                num_steps=1,
+                transition="re_noise_x0",
+            ),
+        )
+    )
+    init_flux = LatentState({"latent": torch.randn(1, 16, 16)})  # 4x4 tokens, C*4=16
+    out_flux = progressive_sample_latents(
+        flux_stub,
+        flux_batch,
+        swd_sched,
+        initial_state=init_flux,
+        generator=torch.Generator().manual_seed(1),
+    )
+    assert out_flux.components["latent"].shape == (1, 36, 16)
+
+    # --- 2. Qwen-Image (packed 5D->3D + img_shapes) ---
+    qwen_stub = SimpleNamespace(
+        multiscale_surface=QwenImageAdapter.multiscale_surface,
+        pipeline=SimpleNamespace(
+            vae_scale_factor=8,
+            _pack_latents=lambda x, b, c, h, w: _flux_pack(x.squeeze(2), b, c, h, w),
+            _unpack_latents=lambda x, height, width, s: _flux_unpack(x, height, width, s).unsqueeze(
+                2
+            ),
+        ),
+    )
+    qwen_batch = StackedSampleBatch(
+        [BaseSample(height=64, width=64), BaseSample(height=64, width=64)]
+    )
+    qwen_ctx = qwen_stub.multiscale_surface.build_scale_forward_context(qwen_stub, qwen_batch, g1)
+    assert qwen_ctx["img_shapes"] == [[(1, 6, 6)], [(1, 6, 6)]]
+    qwen_out = qwen_stub.multiscale_surface.apply_spatial_transform(
+        qwen_stub,
+        LatentState({"latent": torch.ones(2, 16, 16)}),
+        g0,
+        g1,
+        lambda grid, hw: resample_spatial_grid(grid, hw, mode="area"),
+    )
+    assert qwen_out.components["latent"].shape == (2, 36, 16)
+    torch.testing.assert_close(qwen_out.components["latent"], torch.ones(2, 36, 16))
+
+    # --- 3. Wan2 I2V (5D + binary first_frame_mask + latent_condition resampling) ---
+    wan_stub = SimpleNamespace(
+        multiscale_surface=Wan2_I2V_Adapter.multiscale_surface,
+        pipeline=SimpleNamespace(vae_scale_factor_spatial=8),
+    )
+    wan_batch = StackedSampleBatch([BaseSample(height=64, width=64)])
+    wan_batch["latent_condition"] = torch.full((1, 4, 2, 8, 8), 3.0)
+    mask = torch.ones((1, 1, 2, 8, 8))
+    mask[:, :, 0] = 0.0
+    wan_batch["first_frame_mask"] = mask
+    wan_g1 = ScaleGeometry(96, 96, num_frames=5)
+    wan_ctx = wan_stub.multiscale_surface.build_scale_forward_context(wan_stub, wan_batch, wan_g1)
+    assert wan_ctx["latent_condition"].shape == (1, 4, 2, 12, 12)
+    assert wan_ctx["first_frame_mask"].shape == (1, 1, 2, 12, 12)
+    assert torch.all(wan_ctx["first_frame_mask"][:, :, 0] == 0.0)
+    assert torch.all(wan_ctx["first_frame_mask"][:, :, 1] == 1.0)
+
+    # --- 4. LTX-2 T2AV (packed 3D video + untouched audio + independent audio clock) ---
+    observed_audio_sigmas: list[float] = []
+    observed_video_sigmas: list[float] = []
+
+    def _ltx_unpack(x, f, h, w, ps, pt):
+        return x.view(x.shape[0], f, h, w, -1).permute(0, 4, 1, 2, 3)
+
+    def _ltx_pack(x, ps, pt):
+        b, c, f, h, w = x.shape
+        return x.permute(0, 2, 3, 4, 1).reshape(b, f * h * w, c)
+
+    def _ltx_forward(*, batch, state, times, **kw):
+        observed_video_sigmas.append(float(times.sigma["video"][0].item()))
+        observed_audio_sigmas.append(float(times.sigma["audio"][0].item()))
+        assert batch["video_seq_len"] == state.components["video"].shape[1]
+        assert batch["video_coords"].shape[1] == state.components["video"].shape[1]
+        return SimpleNamespace(
+            velocity=LatentState(
+                {
+                    "video": torch.zeros_like(state.components["video"]),
+                    "audio": torch.zeros_like(state.components["audio"]),
+                }
+            )
+        )
+
+    from dataclasses import replace as dc_replace
+
+    ltx_indep_surface = dc_replace(
+        LTX2_T2AV_Adapter.multiscale_surface,
+        supports_independent_non_spatial_clock=True,
+    )
+    ltx_stub = SimpleNamespace(
+        device=torch.device("cpu"),
+        flow_velocity_direction="noise",
+        offline_training_forward_overrides={},
+        multiscale_surface=ltx_indep_surface,
+        pipeline=SimpleNamespace(
+            vae_spatial_compression_ratio=32,
+            vae_temporal_compression_ratio=8,
+            transformer_spatial_patch_size=1,
+            transformer_temporal_patch_size=1,
+            _unpack_latents=_ltx_unpack,
+            _pack_latents=_ltx_pack,
+            transformer=SimpleNamespace(
+                rope=SimpleNamespace(
+                    prepare_video_coords=lambda b, f, h, w, dev, fps=24.0: torch.zeros(
+                        b, f * h * w, 3, device=dev
+                    )
+                )
+            ),
+        ),
+        build_training_component_times=lambda t, batch=None: ComponentTimes(
+            timestep={"video": t, "audio": t},
+            next_timestep={"video": torch.zeros_like(t), "audio": torch.zeros_like(t)},
+            sigma={"video": t / 1000.0, "audio": t / 1000.0},
+            next_sigma={"video": torch.zeros_like(t), "audio": torch.zeros_like(t)},
+        ),
+        forward_state=_ltx_forward,
+    )
+    ltx_sched = ScaleSchedule(
+        (
+            ScaleStage(
+                geometry=ScaleGeometry(64, 64, num_frames=9),
+                sigma_start=1.0,
+                sigma_end=0.5,
+                num_steps=2,
+                transition="corrected_noise",
+                jump_spec=JumpOperatorSpec(upsample="tight_frame"),
+            ),
+            ScaleStage(
+                geometry=ScaleGeometry(96, 96, num_frames=9),
+                sigma_start="auto",
+                sigma_end=0.0,
+                num_steps=2,
+                transition="corrected_noise",
+                jump_spec=JumpOperatorSpec(upsample="tight_frame"),
+            ),
+        )
+    )
+    ltx_batch = StackedSampleBatch([BaseSample(height=64, width=64)])
+    ltx_batch["num_frames"] = 9
+    ltx_batch["frame_rate"] = 24.0
+    audio_init = torch.randn(1, 5, 8)
+    ltx_init = LatentState({"video": torch.randn(1, 2 * 2 * 2, 4), "audio": audio_init.clone()})
+    ltx_out = progressive_sample_latents(
+        ltx_stub,
+        ltx_batch,
+        ltx_sched,
+        initial_state=ltx_init,
+        audio_clock="independent",
+        generator=torch.Generator().manual_seed(9),
+    )
+    # 2 latent frames * (96/32) * (96/32) = 18 video tokens; audio untouched in shape and value (zero vel).
+    assert ltx_out.components["video"].shape == (1, 18, 4)
+    assert ltx_out.components["audio"].shape == audio_init.shape
+    torch.testing.assert_close(ltx_out.components["audio"], audio_init)
+    # Video rolls back at stage 1 (optimal for 3/2x at exit=0.5 is 1.5*0.5 / 1.25 = 0.6),
+    # whereas independent audio clock stays strictly monotonic [1.0, 0.75, 0.5, 0.25].
+    assert observed_video_sigmas[2] == pytest.approx(0.6, abs=1e-6)
+    assert observed_audio_sigmas == pytest.approx([1.0, 0.75, 0.5, 0.25])
+    # Clean renoise helper sanity check.
+    up_clean = renoise_upscaled_clean(
+        torch.ones(1, 2, 4, 4), (6, 6), sigma_next=0.0, mode="bicubic"
+    )
+    torch.testing.assert_close(up_clean, torch.ones(1, 2, 6, 6), atol=1e-5, rtol=1e-5)
+
+
+def test_scale_stage_roundtrip_constant_frames_and_sigma_start_bounds():
+    stage = ScaleStage(
+        geometry=ScaleGeometry(64, 64, num_frames=9),
+        sigma_start=0.75,
+        sigma_end=0.25,
+        num_steps=2,
+        transition="corrected_noise",
+        jump_spec=JumpOperatorSpec(upsample="area_beta", beta=0.4),
+        clean_upsample_mode="bilinear",
+    )
+    restored = ScaleStage.from_dict(stage.to_identity_dict())
+    assert restored == stage
+
+    with pytest.raises(ValueError, match="cannot specify both"):
+        ScaleStage.from_dict(
+            {
+                "height": 64,
+                "width": 64,
+                "sigma_start": 0.8,
+                "sigma_end": 0.2,
+                "jump_spec": {"upsample": "area"},
+                "upsample_mode": "tight_frame",
+            }
+        )
+
+    # Constant num_frames across spatial-only pyramid stages.
+    with pytest.raises(ValueError, match="constant num_frames"):
+        ScaleSchedule(
+            (
+                ScaleStage(ScaleGeometry(64, 64, num_frames=9), sigma_start=1.0, sigma_end=0.5),
+                ScaleStage(ScaleGeometry(128, 128, num_frames=17), sigma_start=0.5, sigma_end=0.0),
+            )
+        )
+
+    # corrected_noise on non-stage-0 requires sigma_start strictly < 1.0.
+    with pytest.raises(ValueError, match="strictly in \\(0, 1\\)"):
+        ScaleSchedule(
+            (
+                ScaleStage(
+                    ScaleGeometry(64, 64),
+                    sigma_start=1.0,
+                    sigma_end=0.5,
+                    transition="corrected_noise",
+                ),
+                ScaleStage(
+                    ScaleGeometry(128, 128),
+                    sigma_start=1.0,
+                    sigma_end=0.0,
+                    transition="corrected_noise",
+                ),
+            )
+        )
+
+
+def test_sp_aware_divisibility_and_wan22_ti2v_patch_stride():
+    from flow_factory.models.stable_diffusion.sd3_5 import SD3_5Adapter
+    from flow_factory.models.wan.wan2_i2v import Wan2_I2V_Adapter
+    from flow_factory.models.wan.wan2_t2v import Wan2_T2V_Adapter
+
+    # 48x48 at stride 16 -> 3x3 = 9 tokens (odd).
+    odd_sched = ScaleSchedule((ScaleStage(ScaleGeometry(48, 48), sigma_start=1.0, sigma_end=0.0),))
+    # Without sequence parallelism, TP=2 does NOT shard tokens -> valid!
+    validate_multiscale_schedule_for_adapter_class(
+        SD3_5Adapter, odd_sched, tp_size=2, cp_size=1, sequence_parallel=False
+    )
+    # With sequence parallelism enabled, TP=2 DOES shard tokens -> must reject 9 % 2 != 0!
+    with pytest.raises(ValueError, match="not divisible"):
+        validate_multiscale_schedule_for_adapter_class(
+            SD3_5Adapter, odd_sched, tp_size=2, cp_size=1, sequence_parallel=True
+        )
+
+    # Wan2.2 TI2V-5B: vae_scale_factor_spatial=16, patch_size=(1, 2, 2) -> required stride 32.
+    wan5b_stub = SimpleNamespace(
+        pipeline=SimpleNamespace(
+            vae_scale_factor_spatial=16,
+            transformer=SimpleNamespace(config=SimpleNamespace(patch_size=(1, 2, 2))),
+        )
+    )
+    for cls in (Wan2_T2V_Adapter, Wan2_I2V_Adapter):
+        assert cls.multiscale_surface.resolve_latent_grid(
+            wan5b_stub, ScaleGeometry(64, 64, num_frames=5)
+        ) == (4, 4)
+        with pytest.raises(ValueError, match="patch_size"):
+            cls.multiscale_surface.resolve_latent_grid(
+                wan5b_stub, ScaleGeometry(48, 48, num_frames=5)
+            )
+
+
+def test_progressive_sampling_preserves_initial_noise_variance_broadcast_cond_and_independent_audio():
+    from dataclasses import replace as dc_replace
+
+    from flow_factory.models.ltx2.ltx2_t2av import LTX2_T2AV_Adapter
+    from flow_factory.models.wan.wan2_i2v import Wan2_I2V_Adapter
+
+    # 1. Verify initial_geometry != stage0_geometry draws unit-variance noise (NOT area-averaged)
+    # and restores Wan2.2 expanded single-frame broadcast latent_condition (B, C, 1, H, W).
+    observed_stage0_var: list[float] = []
+
+    def _wan_fwd(batch, state, times, **_kw):
+        if not observed_stage0_var:
+            # Measure active (unconditioned) frames variance at stage 0
+            active = state.components["latent"][:, :, 1:]
+            observed_stage0_var.append(float(active.var().item()))
+        return SimpleNamespace(
+            velocity=LatentState({"latent": torch.ones_like(state.components["latent"]) * 0.5})
+        )
+
+    wan_stub = SimpleNamespace(
+        device=torch.device("cpu"),
+        flow_velocity_direction="noise",
+        offline_training_forward_overrides={},
+        multiscale_surface=Wan2_I2V_Adapter.multiscale_surface,
+        pipeline=SimpleNamespace(
+            vae_scale_factor_spatial=8,
+            transformer=SimpleNamespace(config=SimpleNamespace(patch_size=(1, 2, 2))),
+        ),
+        build_training_component_times=lambda t, batch=None: ComponentTimes(
+            timestep={"latent": t},
+            next_timestep={"latent": torch.zeros_like(t)},
+            sigma={"latent": t / 1000.0},
+            next_sigma={"latent": torch.zeros_like(t)},
+        ),
+        forward_state=_wan_fwd,
+    )
+    # Target template is 256x256 (32x32 latent), stage 0 is 64x64 (8x8 latent) -> 4x spatial downscale!
+    # Old buggy area-downsampling would have shrunk variance by 1/16 = 0.0625; fresh noise stays ~1.0.
+    wan_sched = ScaleSchedule(
+        (
+            ScaleStage(
+                ScaleGeometry(64, 64, num_frames=5),
+                sigma_start=1.0,
+                sigma_end=0.5,
+                num_steps=1,
+                transition="re_noise_x0",
+            ),
+            ScaleStage(
+                ScaleGeometry(128, 128, num_frames=5),
+                sigma_start=0.5,
+                sigma_end=0.0,
+                num_steps=1,
+                transition="re_noise_x0",
+            ),
+        )
+    )
+    # Expanded single-frame condition (B=2, C=16, T=1, H=32, W=32) + first_frame_mask (frame 0 = False)
+    cond_1frame = torch.full((2, 16, 1, 32, 32), 3.25)
+    mask_full = torch.ones((2, 1, 2, 32, 32), dtype=torch.bool)
+    mask_full[:, :, 0] = False
+    wan_batch = StackedSampleBatch([BaseSample(height=256, width=256) for _ in range(2)])
+    wan_batch["latent_condition"] = cond_1frame
+    wan_batch["first_frame_mask"] = mask_full
+    wan_init = LatentState(
+        {"latent": torch.randn(2, 16, 2, 32, 32)},
+        active_masks={"latent": mask_full},
+    )
+    wan_out = progressive_sample_latents(
+        wan_stub,
+        wan_batch,
+        wan_sched,
+        initial_state=wan_init,
+        initial_geometry=ScaleGeometry(256, 256, num_frames=5),
+        generator=torch.Generator().manual_seed(123),
+    )
+    assert (
+        0.75 < observed_stage0_var[0] < 1.25
+    ), f"initial noise variance corrupted: {observed_stage0_var[0]}"
+    # Conditioned frame 0 MUST equal 3.25 exactly after jumps and Euler steps.
+    torch.testing.assert_close(
+        wan_out.components["latent"][:, :, :1],
+        torch.full((2, 16, 1, 16, 16), 3.25),
+        atol=1e-5,
+        rtol=1e-5,
+    )
+
+    # 2. Verify re_noise_x0 + audio_clock='independent' steps audio with Euler (ds = -0.5)
+    # rather than projecting audio prematurely to x0 (s = 1.0)!
+    audio_after_stage0: list[torch.Tensor] = []
+
+    def _ltx_unpack(t, f, h, w, ps, pt):
+        return t.reshape(t.shape[0], f, h, w, t.shape[-1]).permute(0, 4, 1, 2, 3).contiguous()
+
+    def _ltx_pack(g, ps, pt):
+        return g.permute(0, 2, 3, 4, 1).reshape(g.shape[0], -1, g.shape[1]).contiguous()
+
+    def _ltx_re_noise_fwd(batch, state, times, **_kw):
+        audio_after_stage0.append(state.components["audio"].clone())
+        # Constant velocity = 2.0 on both video and audio.
+        return SimpleNamespace(
+            velocity=LatentState(
+                {
+                    "video": torch.full_like(state.components["video"], 2.0),
+                    "audio": torch.full_like(state.components["audio"], 2.0),
+                }
+            )
+        )
+
+    ltx_indep = dc_replace(
+        LTX2_T2AV_Adapter.multiscale_surface,
+        supports_independent_non_spatial_clock=True,
+    )
+    ltx_stub = SimpleNamespace(
+        device=torch.device("cpu"),
+        flow_velocity_direction="noise",
+        offline_training_forward_overrides={},
+        multiscale_surface=ltx_indep,
+        pipeline=SimpleNamespace(
+            vae_spatial_compression_ratio=32,
+            vae_temporal_compression_ratio=8,
+            transformer_spatial_patch_size=1,
+            transformer_temporal_patch_size=1,
+            _unpack_latents=_ltx_unpack,
+            _pack_latents=_ltx_pack,
+            transformer=SimpleNamespace(
+                rope=SimpleNamespace(
+                    prepare_video_coords=lambda b, f, h, w, dev, fps=24.0: torch.zeros(
+                        b, f * h * w, 3, device=dev
+                    )
+                )
+            ),
+        ),
+        build_training_component_times=lambda t, batch=None: ComponentTimes(
+            timestep={"video": t, "audio": t},
+            next_timestep={"video": torch.zeros_like(t), "audio": torch.zeros_like(t)},
+            sigma={"video": t / 1000.0, "audio": t / 1000.0},
+            next_sigma={"video": torch.zeros_like(t), "audio": torch.zeros_like(t)},
+        ),
+        forward_state=_ltx_re_noise_fwd,
+    )
+    re_sched = ScaleSchedule(
+        (
+            ScaleStage(
+                ScaleGeometry(64, 64, num_frames=9),
+                sigma_start=1.0,
+                sigma_end=0.5,
+                num_steps=1,
+                transition="re_noise_x0",
+            ),
+            ScaleStage(
+                ScaleGeometry(96, 96, num_frames=9),
+                sigma_start=0.5,
+                sigma_end=0.0,
+                num_steps=1,
+                transition="re_noise_x0",
+            ),
+        )
+    )
+    ltx_batch = StackedSampleBatch([BaseSample(height=64, width=64)])
+    ltx_batch["num_frames"] = 9
+    ltx_batch["frame_rate"] = 24.0
+    # Start audio at 10.0; total_steps=2 -> step 0 audio sigma: 1.0 -> 0.5 (ds=-0.5, v=2.0 -> 10.0 - 1.0 = 9.0).
+    # Buggy x0 projection would have set audio to 10.0 - 1.0 * 2.0 = 8.0!
+    ltx_out = progressive_sample_latents(
+        ltx_stub,
+        ltx_batch,
+        re_sched,
+        initial_state=LatentState(
+            {"video": torch.zeros(1, 2 * 2 * 2, 4), "audio": torch.full((1, 5, 8), 10.0)}
+        ),
+        audio_clock="independent",
+        generator=torch.Generator().manual_seed(7),
+    )
+    torch.testing.assert_close(audio_after_stage0[1], torch.full((1, 5, 8), 9.0))
+    # Step 1 audio sigma: 0.5 -> 0.0 (ds=-0.5, v=2.0 -> 9.0 - 1.0 = 8.0).
+    torch.testing.assert_close(ltx_out.components["audio"], torch.full((1, 5, 8), 8.0))

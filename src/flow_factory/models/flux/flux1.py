@@ -32,7 +32,7 @@ from torch.distributed.tensor.parallel import ColwiseParallel, PrepareModuleOutp
 
 from ...contracts import NegativePromptPolicy
 from ...hparams import *
-from ...samples import T2ISample
+from ...samples import LatentState, StackedSampleBatch, T2ISample
 from ...scheduler import (
     FlowMatchEulerDiscreteSDEScheduler,
     FlowMatchEulerDiscreteSDESchedulerOutput,
@@ -58,6 +58,13 @@ from ..backbone_features import (
 from ..configured_image_output import (
     ConfiguredImageOutputAdapterMixin,
     EncodedImageTensor,
+)
+from ..multiscale import (
+    MultiScaleSurface,
+    ScaleGeometry,
+    SpatialTransformFn,
+    clone_batch_with_updates,
+    make_divisibility_validator,
 )
 from ..parallelism.context import (
     ContextParallelBoundary,
@@ -116,6 +123,73 @@ def _flux1_image_grid(ctx: TapRuntimeContext) -> Tuple[int, int]:
     raise ValueError("Flux1Adapter requires sample height/width or img_ids to resolve image grid")
 
 
+def _build_flux1_multiscale_surface() -> MultiScaleSurface:
+    def resolve_grid(adapter: Any, geometry: ScaleGeometry) -> Tuple[int, int]:
+        scale = int(adapter.pipeline.vae_scale_factor)
+        if geometry.height % (2 * scale) != 0 or geometry.width % (2 * scale) != 0:
+            raise ValueError(
+                f"Flux1 geometry {(geometry.height, geometry.width)} must be divisible by {2 * scale}"
+            )
+        return geometry.height // scale, geometry.width // scale
+
+    def apply_transform(
+        adapter: Any,
+        state: LatentState,
+        source_geometry: ScaleGeometry,
+        target_geometry: ScaleGeometry,
+        transform_fn: SpatialTransformFn,
+    ) -> LatentState:
+        vae_scale = int(adapter.pipeline.vae_scale_factor)
+        packed = state.components["latent"]
+        grid = adapter.pipeline._unpack_latents(
+            packed, source_geometry.height, source_geometry.width, vae_scale
+        )
+        target_hw = resolve_grid(adapter, target_geometry)
+        resized = transform_fn(grid, target_hw)
+        b, c, h_lat, w_lat = resized.shape
+        repacked = adapter.pipeline._pack_latents(resized, b, c, h_lat, w_lat)
+        return LatentState({"latent": repacked}, active_masks=state.active_masks)
+
+    def build_context(
+        adapter: Any,
+        batch: StackedSampleBatch,
+        target_geometry: ScaleGeometry,
+    ) -> StackedSampleBatch:
+        target_h_lat, target_w_lat = resolve_grid(adapter, target_geometry)
+        ref_tensor = batch.get("img_ids")
+        if not isinstance(ref_tensor, torch.Tensor):
+            ref_tensor = batch.get("prompt_embeds")
+        device = ref_tensor.device if isinstance(ref_tensor, torch.Tensor) else adapter.device
+        dtype = (
+            ref_tensor.dtype
+            if isinstance(ref_tensor, torch.Tensor) and ref_tensor.is_floating_point()
+            else torch.float32
+        )
+        img_ids = adapter.pipeline._prepare_latent_image_ids(
+            len(batch.samples),
+            target_h_lat // 2,
+            target_w_lat // 2,
+            device,
+            dtype,
+        )
+        return clone_batch_with_updates(
+            batch,
+            {
+                "img_ids": img_ids,
+                "height": target_geometry.height,
+                "width": target_geometry.width,
+            },
+        )
+
+    return MultiScaleSurface(
+        spatial_components=("latent",),
+        apply_spatial_transform=apply_transform,
+        build_scale_forward_context=build_context,
+        validate_scale_geometry=make_divisibility_validator(spatial_multiple=16, token_stride=16),
+        resolve_latent_grid=resolve_grid,
+    )
+
+
 class Flux1Adapter(ConfiguredImageOutputAdapterMixin, BaseAdapter):
     """Concrete implementation for Flow Matching models (FLUX.1)."""
 
@@ -128,6 +202,7 @@ class Flux1Adapter(ConfiguredImageOutputAdapterMixin, BaseAdapter):
         },
         default_stack="double",
     )
+    multiscale_surface = _build_flux1_multiscale_surface()
 
     sft_condition_dropout_policy = CAPTION_DROPOUT
     differentiable_decode_fields = ("image",)

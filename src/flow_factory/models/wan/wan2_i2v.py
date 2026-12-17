@@ -35,7 +35,7 @@ from ...contracts import (
     RateRequirement,
 )
 from ...hparams import *
-from ...samples import I2VSample
+from ...samples import I2VSample, LatentState, StackedSampleBatch
 from ...scheduler import UniPCMultistepSDEScheduler, UniPCMultistepSDESchedulerOutput
 from ...utils.dist import context_parallel_geometry, tensor_parallel_geometry
 from ...utils.image import (
@@ -62,6 +62,15 @@ from ..backbone_features import (
 )
 from ..compute_precision import ComputePrecisionPolicy, ComputePrecisionRule
 from ..condition_state import ConditionStatePreparer
+from ..multiscale import (
+    MultiScaleSurface,
+    ScaleGeometry,
+    SpatialTransformFn,
+    clone_batch_with_updates,
+    make_divisibility_validator,
+    resample_binary_mask,
+    resample_spatial_grid,
+)
 from ..output_state import DecodedMediaBatch, EncodedOutputState, OutputStateCodec
 from ..parallelism.context import (
     ContextParallelBoundary,
@@ -160,6 +169,112 @@ def _build_wan_i2v_video_stream(tokens: torch.Tensor, ctx: TapRuntimeContext) ->
     return CapturedTokens(tokens=tokens, valid_mask=valid_mask, spatial_shape=spatial_shape)
 
 
+def _build_wan_i2v_multiscale_surface() -> MultiScaleSurface:
+    def resolve_grid(adapter: Any, geometry: ScaleGeometry) -> Tuple[int, int]:
+        scale = int(adapter.pipeline.vae_scale_factor_spatial)
+        if geometry.height % scale != 0 or geometry.width % scale != 0:
+            raise ValueError(
+                f"Wan2 I2V geometry {(geometry.height, geometry.width)} not divisible by {scale}"
+            )
+        h_lat, w_lat = geometry.height // scale, geometry.width // scale
+        transformer = getattr(adapter.pipeline, "transformer", None)
+        patch_size = getattr(getattr(transformer, "config", None), "patch_size", None)
+        if isinstance(patch_size, (tuple, list)) and len(patch_size) >= 2:
+            ph, pw = int(patch_size[-2]), int(patch_size[-1])
+            if h_lat % ph != 0 or w_lat % pw != 0:
+                raise ValueError(
+                    f"Wan2 I2V latent grid {(h_lat, w_lat)} for geometry "
+                    f"{(geometry.height, geometry.width)} is not divisible by "
+                    f"transformer patch_size={(ph, pw)} (required pixel multiple "
+                    f"{(scale * ph, scale * pw)})"
+                )
+        return h_lat, w_lat
+
+    def apply_transform(
+        adapter: Any,
+        state: LatentState,
+        source_geometry: ScaleGeometry,
+        target_geometry: ScaleGeometry,
+        transform_fn: SpatialTransformFn,
+    ) -> LatentState:
+        del source_geometry
+        target_hw = resolve_grid(adapter, target_geometry)
+        new_components = {"latent": transform_fn(state.components["latent"], target_hw)}
+        new_masks = None
+        if state.active_masks is not None:
+            new_masks = {
+                k: (resample_binary_mask(v, target_hw) if k == "latent" else v)
+                for k, v in state.active_masks.items()
+            }
+        return LatentState(new_components, active_masks=new_masks)
+
+    def build_context(
+        adapter: Any,
+        batch: StackedSampleBatch,
+        target_geometry: ScaleGeometry,
+    ) -> StackedSampleBatch:
+        target_hw = resolve_grid(adapter, target_geometry)
+        updates: dict[str, Any] = {
+            "height": target_geometry.height,
+            "width": target_geometry.width,
+        }
+        if target_geometry.num_frames is not None:
+            updates["num_frames"] = target_geometry.num_frames
+        cond = batch.get("latent_condition")
+        if isinstance(cond, torch.Tensor) and cond.ndim == 5:
+            updates["latent_condition"] = resample_spatial_grid(cond, target_hw, mode="area")
+        mask = batch.get("first_frame_mask")
+        if isinstance(mask, torch.Tensor) and mask.ndim == 5:
+            updates["first_frame_mask"] = resample_binary_mask(mask, target_hw)
+        return clone_batch_with_updates(batch, updates)
+
+    def restore_condition(
+        _adapter: Any,
+        state: LatentState,
+        stage_batch: StackedSampleBatch,
+        _geometry: ScaleGeometry,
+    ) -> LatentState:
+        """Restore Wan2.2 TI2V/I2V conditioned frames (full or expanded 1-frame broadcast)."""
+        cond = stage_batch.get("latent_condition")
+        if not isinstance(cond, torch.Tensor) or cond.ndim != 5:
+            return state
+        latent = state.components["latent"]
+        mask = (
+            state.active_masks.get("latent")
+            if state.active_masks is not None
+            else stage_batch.get("first_frame_mask")
+        )
+        if not isinstance(mask, torch.Tensor):
+            return state
+        if tuple(cond.shape) == tuple(latent.shape):
+            cond_aligned = cond
+        elif (
+            cond.shape[0] == latent.shape[0]
+            and cond.shape[1] == latent.shape[1]
+            and cond.shape[2] == 1
+            and cond.shape[3:] == latent.shape[3:]
+        ):
+            cond_aligned = cond.expand_as(latent)
+        else:
+            return state
+        bool_mask = mask.to(device=latent.device, dtype=torch.bool)
+        restored = torch.where(
+            bool_mask, latent, cond_aligned.to(device=latent.device, dtype=latent.dtype)
+        )
+        return LatentState({"latent": restored}, active_masks=state.active_masks)
+
+    return MultiScaleSurface(
+        spatial_components=("latent",),
+        apply_spatial_transform=apply_transform,
+        build_scale_forward_context=build_context,
+        validate_scale_geometry=make_divisibility_validator(
+            spatial_multiple=16, token_stride=16, temporal_stride=4
+        ),
+        resolve_latent_grid=resolve_grid,
+        restore_conditioned_state=restore_condition,
+    )
+
+
 class Wan2_I2V_Adapter(BaseAdapter):
 
     backbone_feature_surface = BackboneFeatureSurface(
@@ -177,6 +292,7 @@ class Wan2_I2V_Adapter(BaseAdapter):
         },
         default_stack="blocks",
     )
+    multiscale_surface = _build_wan_i2v_multiscale_surface()
 
     differentiable_decode_fields = ("video",)
     supports_sharded_target_materialization = True

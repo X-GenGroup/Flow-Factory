@@ -34,7 +34,7 @@ import diffusers
 
 from ...contracts import NegativePromptPolicy
 from ...hparams import *
-from ...samples import T2ISample
+from ...samples import LatentState, StackedSampleBatch, T2ISample
 from ...scheduler import (
     FlowMatchEulerDiscreteSDEScheduler,
     FlowMatchEulerDiscreteSDESchedulerOutput,
@@ -62,6 +62,13 @@ from ..backbone_features import (
 from ..configured_image_output import (
     ConfiguredImageOutputAdapterMixin,
     EncodedImageTensor,
+)
+from ..multiscale import (
+    MultiScaleSurface,
+    ScaleGeometry,
+    SpatialTransformFn,
+    clone_batch_with_updates,
+    make_divisibility_validator,
 )
 from ..parallelism.context import (
     ContextParallelBoundary,
@@ -111,6 +118,60 @@ def _qwen_image_grid(ctx: TapRuntimeContext) -> Tuple[int, int]:
     return packed_image_grid_from_context(ctx)
 
 
+def _build_qwen_image_multiscale_surface() -> MultiScaleSurface:
+    def resolve_grid(adapter: Any, geometry: ScaleGeometry) -> Tuple[int, int]:
+        scale = int(adapter.pipeline.vae_scale_factor)
+        if geometry.height % (2 * scale) != 0 or geometry.width % (2 * scale) != 0:
+            raise ValueError(
+                f"QwenImage geometry {(geometry.height, geometry.width)} must be divisible by {2 * scale}"
+            )
+        return geometry.height // scale, geometry.width // scale
+
+    def apply_transform(
+        adapter: Any,
+        state: LatentState,
+        source_geometry: ScaleGeometry,
+        target_geometry: ScaleGeometry,
+        transform_fn: SpatialTransformFn,
+    ) -> LatentState:
+        vae_scale = int(adapter.pipeline.vae_scale_factor)
+        packed = state.components["latent"]
+        grid = adapter.pipeline._unpack_latents(
+            packed, source_geometry.height, source_geometry.width, vae_scale
+        )
+        target_hw = resolve_grid(adapter, target_geometry)
+        resized = transform_fn(grid, target_hw)
+        b, c = int(resized.shape[0]), int(resized.shape[1])
+        h_lat, w_lat = int(resized.shape[-2]), int(resized.shape[-1])
+        repacked = adapter.pipeline._pack_latents(resized, b, c, h_lat, w_lat)
+        return LatentState({"latent": repacked}, active_masks=state.active_masks)
+
+    def build_context(
+        adapter: Any,
+        batch: StackedSampleBatch,
+        target_geometry: ScaleGeometry,
+    ) -> StackedSampleBatch:
+        target_h_lat, target_w_lat = resolve_grid(adapter, target_geometry)
+        target_shape = (1, target_h_lat // 2, target_w_lat // 2)
+        img_shapes = [[target_shape] for _ in range(len(batch.samples))]
+        return clone_batch_with_updates(
+            batch,
+            {
+                "img_shapes": img_shapes,
+                "height": target_geometry.height,
+                "width": target_geometry.width,
+            },
+        )
+
+    return MultiScaleSurface(
+        spatial_components=("latent",),
+        apply_spatial_transform=apply_transform,
+        build_scale_forward_context=build_context,
+        validate_scale_geometry=make_divisibility_validator(spatial_multiple=16, token_stride=16),
+        resolve_latent_grid=resolve_grid,
+    )
+
+
 class QwenImageAdapter(ConfiguredImageOutputAdapterMixin, BaseAdapter):
     """Adapter for Qwen-Image text-to-image models."""
 
@@ -118,6 +179,7 @@ class QwenImageAdapter(ConfiguredImageOutputAdapterMixin, BaseAdapter):
         stacks={"blocks": mmdit_double_block_stack(image_grid=_qwen_image_grid)},
         default_stack="blocks",
     )
+    multiscale_surface = _build_qwen_image_multiscale_surface()
 
     sft_condition_dropout_policy = CAPTION_DROPOUT
     differentiable_decode_fields = ("image",)

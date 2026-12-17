@@ -55,6 +55,7 @@ from ..backbone_features import (
     unwrap_component_root,
 )
 from ..compute_precision import ComputePrecisionPolicy, ComputePrecisionRule
+from ..multiscale import make_grid_multiscale_surface
 from ..output_state import DecodedMediaBatch, EncodedOutputState, OutputStateCodec
 from ..parallelism.context import ContextParallelBoundary, ContextParallelCapability
 from ..parallelism.plan import ComposedParallelStyle, sequence_parallel_enabled
@@ -133,6 +134,13 @@ class Wan2_T2V_Adapter(BaseAdapter):
             )
         },
         default_stack="blocks",
+    )
+    multiscale_surface = make_grid_multiscale_surface(
+        vae_scale_attr="vae_scale_factor_spatial",
+        spatial_multiple=16,
+        token_stride=16,
+        temporal_stride=4,
+        check_transformer_patch_size=True,
     )
 
     differentiable_decode_fields = ("video",)

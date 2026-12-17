@@ -130,6 +130,7 @@ from .condition_state import (
 from .full_parameter_loading import ParameterScope, iter_scoped_component_parameters
 from .latent_geometry import LatentAxes, infer_latent_axes
 from .model_bundle import RoutedComponentProxy
+from .multiscale import MultiScaleSurface
 from .output_state import (
     DecodedMediaBatch,
     EncodedOutputState,
@@ -326,6 +327,7 @@ class BaseAdapter(ABC):
     output_state_codec_unavailable_reason: ClassVar[Optional[str]] = None
     flow_velocity_direction: ClassVar[Literal["noise", "data"]] = "noise"
     backbone_feature_surface: ClassVar[Optional[BackboneFeatureSurface]] = None
+    multiscale_surface: ClassVar[Optional[MultiScaleSurface]] = None
     # Model conditioning for finite-data velocity matching. These arguments are
     # deliberately independent of sampling configuration and take precedence over
     # both training arguments and dataset conditions. Conventional CFG adapters
