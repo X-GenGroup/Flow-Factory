@@ -16,7 +16,7 @@
 """Single-root module bundle for distributed training.
 
 `ModelBundle` wraps several trainable / frozen-shardable modules (e.g. one or
-more transformers) as ONE ``nn.Module`` so that
+more transformers and algorithm-owned auxiliary heads) as ONE ``nn.Module`` so that
 ``accelerator.prepare`` wraps a single root. This is required by DeepSpeed (one
 engine per ``prepare``) and FSDP2 (one root) — they cannot wrap multiple models.
 It also lets a frozen member (e.g. Wan2.2's inactive transformer) be FSDP-sharded
@@ -29,6 +29,10 @@ the DeepSpeed engine — while attribute access (``.config``, ``.dtype``,
 ``.parameters()``, ``cache_context``, ``disable_adapter`` ...) delegates to the
 inner module so existing adapter code is unchanged.
 
+`AuxiliaryModuleProxy` provides the same single-root routing for algorithm-owned
+auxiliary submodules (such as a GAN discriminator head) registered via
+``BaseTrainer._build_trainer_auxiliary_modules``.
+
 ``composed_forward`` groups a prediction's component calls under one prepared-root
 invocation. The callable uses registered components, whose proxies stay inside
 that root while guidance branches are evaluated.
@@ -36,15 +40,63 @@ that root while guidance branches are evaluated.
 
 from __future__ import annotations
 
+import re
 from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import Any, Callable, Dict, Mapping
 
-import torch
 import torch.nn as nn
 
 from .variants import ComponentVariantRegistry
 
+AUXILIARY_MEMBER_PREFIX = "__aux__"
+_AUXILIARY_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+
 _composed_bundle: ContextVar[nn.Module | None] = ContextVar("composed_bundle", default=None)
+
+
+def auxiliary_member_key(name: str) -> str:
+    """Return the canonical ``ModelBundle`` member key for an auxiliary module name."""
+    if not isinstance(name, str) or not _AUXILIARY_NAME_RE.match(name):
+        raise ValueError(
+            "expected auxiliary module name matching '[A-Za-z0-9][A-Za-z0-9_-]*' "
+            f"(no dots or slashes), received {name!r}"
+        )
+    return f"{AUXILIARY_MEMBER_PREFIX}{name}"
+
+
+@dataclass(frozen=True)
+class AuxiliaryModuleSpec:
+    """Declare one algorithm-owned trainable submodule bundled under the single root.
+
+    Args:
+        module: Trainable ``nn.Module`` (e.g. a feature discriminator head).
+        role_name: Optimization role whose optimizer group owns this module's
+            trainable parameters.
+        sync_from_rank0: Whether to broadcast rank 0's initial parameters and
+            buffers to all ranks before distributed wrapping.
+    """
+
+    module: nn.Module
+    role_name: str
+    sync_from_rank0: bool = True
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.module, nn.Module):
+            raise TypeError(
+                "expected AuxiliaryModuleSpec.module to be torch.nn.Module, received "
+                f"{type(self.module).__name__}: {self.module!r}"
+            )
+        if not isinstance(self.role_name, str) or not self.role_name.strip():
+            raise ValueError(
+                "expected AuxiliaryModuleSpec.role_name to be a non-empty string, "
+                f"received {self.role_name!r}"
+            )
+        if type(self.sync_from_rank0) is not bool:
+            raise TypeError(
+                "expected AuxiliaryModuleSpec.sync_from_rank0 to be bool, received "
+                f"{type(self.sync_from_rank0).__name__}: {self.sync_from_rank0!r}"
+            )
 
 
 def composed_forward(
@@ -68,11 +120,13 @@ class ModelBundle(nn.Module):
     The single ``nn.Module`` passed to ``accelerator.prepare`` so the whole
     distributed wrapper (DDP / FSDP / DeepSpeed) has exactly one root. Members
     may be trainable or frozen-but-sharded; only the ``requires_grad`` subset is
-    optimized (the trainer builds optimizer groups from the variant registry's parameters).
+    optimized (the trainer builds optimizer groups from the variant registry's
+    and auxiliary modules' parameters).
 
     Args:
         members: Mapping from component name (e.g. ``"transformer"``,
-            ``"transformer_2"``) to its ``nn.Module``. Must be non-empty.
+            ``"transformer_2"``, ``"__aux__discriminator"``) to its ``nn.Module``.
+            Must be non-empty.
     """
 
     def __init__(self, members: Dict[str, nn.Module]):
@@ -241,3 +295,39 @@ class RoutedComponentProxy:
             f"RoutedComponentProxy(canonical_name={canonical_name!r}, "
             f"route={self._active_route()!r}, inner={type(self.inner).__name__})"
         )
+
+
+class AuxiliaryModuleProxy:
+    """Callable proxy that routes an algorithm-owned auxiliary submodule through `ModelBundle`.
+
+    Not an ``nn.Module`` so trainers can store it on ``self`` without re-registering
+    parameters outside the single prepared bundle root.
+    """
+
+    def __init__(self, bundle: nn.Module, route_name: str, inner: nn.Module) -> None:
+        if not isinstance(inner, nn.Module):
+            raise TypeError(
+                f"expected torch.nn.Module for AuxiliaryModuleProxy({route_name!r}), "
+                f"received {type(inner).__name__}"
+            )
+        object.__setattr__(self, "_bundle", bundle)
+        object.__setattr__(self, "_route_name", route_name)
+        object.__setattr__(self, "_inner", inner)
+
+    @property
+    def inner(self) -> nn.Module:
+        """Return the prepared, unwrapped auxiliary submodule."""
+        return object.__getattribute__(self, "_inner")
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        bundle = object.__getattribute__(self, "_bundle")
+        if _composed_bundle.get() is bundle:
+            return self.inner(*args, **kwargs)
+        return bundle(object.__getattribute__(self, "_route_name"), *args, **kwargs)
+
+    def __getattr__(self, attr: str) -> Any:
+        return getattr(self.inner, attr)
+
+    def __repr__(self) -> str:
+        route_name = object.__getattribute__(self, "_route_name")
+        return f"AuxiliaryModuleProxy(route={route_name!r}, inner={type(self.inner).__name__})"

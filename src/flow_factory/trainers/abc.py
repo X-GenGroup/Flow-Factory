@@ -78,6 +78,7 @@ from ..hparams.optimizer_args import OptimizerArguments
 from ..loading import ComponentRole, ModelLoadCoordinator
 from ..logger import LogFormatter, load_logger
 from ..models.abc import BaseAdapter
+from ..models.model_bundle import AuxiliaryModuleProxy, AuxiliaryModuleSpec
 from ..models.variants import DEFAULT_BASE_VARIANT, ComponentVariantRegistry
 from ..optimizer import build_optimizer
 from ..rewards import (
@@ -1294,9 +1295,11 @@ class BaseTrainer(MultiRoleCheckpointingMixin, MultiRoleBackendValidationMixin, 
 
         All-AdamW runs get one ``torch.optim.AdamW``. A role that selects Muon
         contributes two groups instead of one, since Muon takes only matrices, and
-        the root becomes a ``CompositeOptimizer``.
+        the root becomes a ``CompositeOptimizer``. Algorithm-owned auxiliary heads
+        always enter their role's AdamW (or Muon AdamW-fallback) group.
         """
         registry = self.adapter.component_variant_registry
+        preparation = getattr(self, "model_preparation", None)
         trainable_role_names = registry.variant_names
         role_configs = self._role_optimizer_configs()
         configured_role_names = tuple(config.role_name for config in role_configs)
@@ -1311,16 +1314,29 @@ class BaseTrainer(MultiRoleCheckpointingMixin, MultiRoleBackendValidationMixin, 
         )
         self._validate_optimizer_backend(optimizer_args)
         parameters_by_name = {}
+        fallback_parameters_by_name = {}
+        combined_parameters_by_name = {}
         for config in role_configs:
-            parameters = registry.parameters(config.role_name)
-            if not parameters:
+            backbone_params = registry.parameters(config.role_name)
+            aux_params = (
+                preparation.auxiliary_parameters_for_role(config.role_name)
+                if preparation is not None
+                else ()
+            )
+            if not backbone_params and not aux_params:
                 raise ValueError(
                     f"expected trainable role {config.role_name!r} to own optimizer "
                     "parameters, received none"
                 )
-            parameters_by_name[config.role_name] = parameters
+            parameters_by_name[config.role_name] = backbone_params
+            fallback_parameters_by_name[config.role_name] = aux_params
+            combined_parameters_by_name[config.role_name] = (*backbone_params, *aux_params)
 
-        self.optimizer = build_optimizer(optimizer_args, parameters_by_name)
+        self.optimizer = build_optimizer(
+            optimizer_args,
+            parameters_by_name,
+            fallback_parameters_by_name=fallback_parameters_by_name,
+        )
 
         # Muon splits one role across two groups (its matrices and the AdamW
         # remainder), so ownership is recorded per role rather than per group.
@@ -1331,7 +1347,7 @@ class BaseTrainer(MultiRoleCheckpointingMixin, MultiRoleBackendValidationMixin, 
         for config in role_configs:
             self.optimization_roles[config.role_name] = OptimizationRole(
                 config=config,
-                parameters=parameters_by_name[config.role_name],
+                parameters=combined_parameters_by_name[config.role_name],
                 optimizer_group_ids=tuple(group_ids_by_role[config.role_name]),
             )
         return self.optimizer
@@ -1523,6 +1539,51 @@ class BaseTrainer(MultiRoleCheckpointingMixin, MultiRoleBackendValidationMixin, 
             )
         return repeats[0]
 
+    def _build_trainer_auxiliary_modules(self) -> Mapping[str, AuxiliaryModuleSpec]:
+        """Return algorithm-owned trainable submodules to bundle under the single root.
+
+        Subclasses (e.g. GAN-augmented distillation trainers) override this hook to
+        attach lightweight trainable heads such as ``FeatureDiscriminatorHead``.
+        """
+        return {}
+
+    def _init_auxiliary_modules(self) -> None:
+        """Validate and register algorithm-owned auxiliary modules before ``parallelize``."""
+        specs = self._build_trainer_auxiliary_modules()
+        if not specs:
+            return
+        required_roles = set(self._required_trainable_roles())
+        for name, spec in specs.items():
+            if not isinstance(spec, AuxiliaryModuleSpec):
+                raise TypeError(
+                    f"expected AuxiliaryModuleSpec for auxiliary module {name!r}, "
+                    f"received {type(spec).__name__}: {spec!r}"
+                )
+            if spec.role_name not in required_roles:
+                raise ValueError(
+                    f"auxiliary module {name!r} targets undeclared role {spec.role_name!r}; "
+                    f"declared trainable roles are {sorted(required_roles)}"
+                )
+        self.model_preparation.register_auxiliary_modules(specs)
+
+    def get_auxiliary_module(self, name: str) -> AuxiliaryModuleProxy:
+        """Return the prepared single-root proxy for one registered auxiliary module."""
+        proxies = self.model_preparation.auxiliary_proxies
+        if name not in proxies:
+            raise KeyError(
+                f"unknown auxiliary module {name!r}; available auxiliary modules are "
+                f"{sorted(proxies)}"
+            )
+        return proxies[name]
+
+    def _required_backbone_roles(self) -> Tuple[str, ...]:
+        """Return roles that materialize adapter backbone component variants."""
+        training_args = getattr(self, "training_args", None)
+        declared = getattr(training_args, "required_backbone_roles", None)
+        if declared:
+            return tuple(declared)
+        return self._required_trainable_roles()
+
     def _declare_model_variants(self) -> None:
         """Declare the component variants this algorithm trains, before ``prepare``.
 
@@ -1531,7 +1592,7 @@ class BaseTrainer(MultiRoleCheckpointingMixin, MultiRoleBackendValidationMixin, 
         keeps the meaning of those names to itself. A single-policy algorithm needs
         only the base variant, which is what this default declares.
         """
-        self.adapter.declare_component_variants(self._required_trainable_roles())
+        self.adapter.declare_component_variants(self._required_backbone_roles())
 
         # A weight-only resume already ran while the adapter was being built, when the
         # roles did not exist yet and only the primary artifact could be placed. Now
@@ -1652,10 +1713,11 @@ class BaseTrainer(MultiRoleCheckpointingMixin, MultiRoleBackendValidationMixin, 
 
         self.load_coordinator.bootstrap_targets()
 
-        # Init dataloader, then materialize every live component variant before
-        # optimizer and distributed bundle construction.
+        # Init dataloader, then materialize every live component variant and any
+        # trainer-owned auxiliary head before optimizer and bundle construction.
         self.dataloader, eval_dataloaders = self._init_dataloader()
         self._declare_model_variants()
+        self._init_auxiliary_modules()
         self._apply_backend_checkpointing_constraints()
         cp_enabled = self.config.parallelism_args.effective_context_parallel_size > 1
         if cp_enabled:

@@ -19388,3 +19388,165 @@ cases:
     packages: [pytest, torch, accelerate, diffusers, transformers, peft, numpy, tokenizers, Pillow]
     environment: {OMP_NUM_THREADS: '1', TOKENIZERS_PARALLELISM: 'false'}
     model_paths: []
+- id: auxiliary-head-contracts
+  covers: [algorithm.auxiliary_head.contracts]
+  facets: [objective, distributed, runtime_state]
+  owners:
+  - src/flow_factory/models/model_bundle.py
+  - src/flow_factory/trainers/distillation/gan_head.py
+  command: [python3, -m, pytest, -q, tests/trainers/test_auxiliary_bundle_head.py]
+  fixture: Synthetic multi-role bundle with FeatureDiscriminatorHead, Muon AdamW-fallback routing, CP grad scaling, ZeRO-2 freeze simulation, and runtime identity tracking.
+  fixture_kind: synthetic
+  qa: Q0
+  backend: cpu
+  topology: {nodes: 1, ranks_per_node: 1, dp_replicate: 1, dp_shard: 1, tp: 1, cp: 1, ep: 1}
+  oracle:
+    kind: numerical
+    reward: none
+    description: Verify single-root auxiliary bundling, role isolation, CP parameter gradient scaling, ZeRO-2 freezing, Muon AdamW fallback, and exact-resume runtime identity tracking.
+  artifacts:
+  - tests/trainers/test_auxiliary_bundle_head.py
+  cost_seconds: 20
+  resources:
+    gpus: 0
+    packages: [pytest, torch, accelerate, diffusers, transformers, peft, numpy]
+    environment: {OMP_NUM_THREADS: '1', TOKENIZERS_PARALLELISM: 'false'}
+    model_paths: []
+- id: auxiliary-head-ddp
+  covers: [algorithm.auxiliary_head.ddp]
+  facets: [objective, distributed, checkpoint, runtime_state]
+  owners:
+  - src/flow_factory/models/model_bundle.py
+  - src/flow_factory/trainers/distillation/gan_head.py
+  - src/flow_factory/loading/backend.py
+  command:
+  - python3
+  - -m
+  - pytest
+  - -q
+  - -s
+  - tests/distributed/test_auxiliary_head_backends.py::test_auxiliary_gan_head_backends_and_exact_resume[ddp-2-1-1-29611]
+  fixture: Native SD3.5 LoRA generator+fake roles with bundled FeatureDiscriminatorHead on 2-GPU DDP.
+  fixture_kind: model_structure
+  qa: Q2
+  backend: ddp
+  topology: {nodes: 1, ranks_per_node: 2, dp_replicate: 2, dp_shard: 1, tp: 1, cp: 1, ep: 1}
+  oracle:
+    kind: numerical
+    reward: none
+    description: Verify rank-0 auxiliary broadcast, composed GAN/generator updates, save_model_only purity, and exact state resume on DDP.
+  artifacts:
+  - tests/distributed/conftest.py
+  - tests/distributed/sd35_cp_fixture.py
+  - tests/distributed/test_auxiliary_head_backends.py
+  - tests/distributed/test_model_preparation.py
+  cost_seconds: 90
+  resources:
+    gpus: 2
+    packages: [pytest, torch, accelerate, diffusers, transformers, peft, numpy, tokenizers, Pillow, safetensors]
+    environment: {OMP_NUM_THREADS: '1', TOKENIZERS_PARALLELISM: 'false'}
+    model_paths: []
+- id: auxiliary-head-fsdp2-sharded
+  covers: [algorithm.auxiliary_head.fsdp2_sharded]
+  facets: [objective, distributed, checkpoint, runtime_state]
+  owners:
+  - src/flow_factory/models/model_bundle.py
+  - src/flow_factory/trainers/distillation/gan_head.py
+  - src/flow_factory/trainers/common/model_preparation.py
+  command:
+  - python3
+  - -m
+  - pytest
+  - -q
+  - -s
+  - tests/distributed/test_auxiliary_head_backends.py::test_auxiliary_gan_head_backends_and_exact_resume[fsdp2_sharded-2-1-1-29612]
+  fixture: Native SD3.5 LoRA generator+fake roles with bundled FeatureDiscriminatorHead on 2-GPU FSDP2 with target_materialization=sharded.
+  fixture_kind: model_structure
+  qa: Q2
+  backend: fsdp2
+  topology: {nodes: 1, ranks_per_node: 2, dp_replicate: 1, dp_shard: 2, tp: 1, cp: 1, ep: 1}
+  oracle:
+    kind: numerical
+    reward: none
+    description: Verify sharded target materialization of auxiliary heads, composed GAN/generator updates, save_model_only purity, and exact state resume on FSDP2.
+  artifacts:
+  - tests/distributed/conftest.py
+  - tests/distributed/sd35_cp_fixture.py
+  - tests/distributed/test_auxiliary_head_backends.py
+  - tests/distributed/test_model_preparation.py
+  cost_seconds: 90
+  resources:
+    gpus: 2
+    packages: [pytest, torch, accelerate, diffusers, transformers, peft, numpy, tokenizers, Pillow, safetensors]
+    environment: {OMP_NUM_THREADS: '1', TOKENIZERS_PARALLELISM: 'false'}
+    model_paths: []
+- id: auxiliary-head-zero2
+  covers: [algorithm.auxiliary_head.zero2]
+  facets: [objective, distributed, checkpoint, runtime_state]
+  owners:
+  - src/flow_factory/models/model_bundle.py
+  - src/flow_factory/trainers/distillation/gan_head.py
+  command:
+  - python3
+  - -m
+  - pytest
+  - -q
+  - -s
+  - tests/distributed/test_auxiliary_head_backends.py::test_auxiliary_gan_head_backends_and_exact_resume[zero2-2-1-1-29613]
+  fixture: Native SD3.5 LoRA generator+fake roles with bundled FeatureDiscriminatorHead on 2-GPU DeepSpeed ZeRO-2.
+  fixture_kind: model_structure
+  qa: Q2
+  backend: zero2
+  topology: {nodes: 1, ranks_per_node: 2, dp_replicate: 2, dp_shard: 1, tp: 1, cp: 1, ep: 1}
+  oracle:
+    kind: numerical
+    reward: none
+    description: Verify ZeRO-2 bit16 live parameter freezing, composed GAN/generator updates, save_model_only purity, and exact state resume on DeepSpeed ZeRO-2.
+  artifacts:
+  - tests/distributed/conftest.py
+  - tests/distributed/sd35_cp_fixture.py
+  - tests/distributed/test_auxiliary_head_backends.py
+  - tests/distributed/test_model_preparation.py
+  cost_seconds: 90
+  resources:
+    gpus: 2
+    packages: [pytest, torch, accelerate, diffusers, transformers, peft, deepspeed, numpy, tokenizers, Pillow, safetensors]
+    environment: {OMP_NUM_THREADS: '1', TOKENIZERS_PARALLELISM: 'false'}
+    model_paths: []
+- id: auxiliary-head-fsdp2-tp-cp
+  covers: [algorithm.auxiliary_head.tp_cp]
+  facets: [objective, parity, distributed, checkpoint, runtime_state]
+  owners:
+  - src/flow_factory/models/model_bundle.py
+  - src/flow_factory/trainers/distillation/gan_head.py
+  - src/flow_factory/trainers/common/model_preparation.py
+  command:
+  - python3
+  - -m
+  - pytest
+  - -q
+  - -s
+  - tests/distributed/test_auxiliary_head_backends.py::test_auxiliary_gan_head_backends_and_exact_resume[fsdp2_tp_cp-8-2-2-29614]
+  - tests/distributed/test_auxiliary_head_backends.py::test_auxiliary_gan_head_tp_cp_gradient_parity
+  fixture: Native SD3.5 LoRA generator+fake roles with bundled FeatureDiscriminatorHead on 8-GPU FSDP2 TP=2 x SP x CP=2 x DP=2 vs DP=2 control.
+  fixture_kind: model_structure
+  qa: Q2
+  backend: fsdp2
+  execution_scope: model_probe
+  execution_capability: sd35-tp-ulysses-fp32-probe-v1
+  topology: {nodes: 1, ranks_per_node: 8, dp_replicate: 1, dp_shard: 2, tp: 2, cp: 2, ep: 1}
+  oracle:
+    kind: numerical
+    reward: none
+    description: Verify exact state resume plus DP=2 vs TP=2xSPxCP=2xDP=2 unnormalized gradient parity for fake backbone, replicated FeatureDiscriminatorHead, and generator parameters.
+  artifacts:
+  - tests/distributed/conftest.py
+  - tests/distributed/sd35_cp_fixture.py
+  - tests/distributed/test_auxiliary_head_backends.py
+  - tests/distributed/test_model_preparation.py
+  cost_seconds: 180
+  resources:
+    gpus: 8
+    packages: [pytest, torch, accelerate, diffusers, transformers, peft, numpy, tokenizers, Pillow, safetensors]
+    environment: {OMP_NUM_THREADS: '1', TOKENIZERS_PARALLELISM: 'false'}
+    model_paths: []

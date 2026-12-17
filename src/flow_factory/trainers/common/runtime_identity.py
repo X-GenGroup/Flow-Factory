@@ -1008,42 +1008,54 @@ def _callable_backend_schema(value: Any, *, path: str) -> dict[str, Any]:
 def _parameter_schema(trainer: Any) -> tuple[list[dict[str, Any]], dict[int, str]]:
     """Return stable variant-owned parameter records and identity lookup."""
     registry = trainer.adapter.component_variant_registry
+    preparation = getattr(trainer, "model_preparation", None)
+    aux_specs = preparation.auxiliary_specs if preparation is not None else {}
+    aux_proxies = preparation.auxiliary_proxies if preparation is not None else {}
     schema: list[dict[str, Any]] = []
     parameter_keys: dict[int, str] = {}
     stable_keys: set[str] = set()
+
+    def _record_parameter(key: str, parameter: torch.nn.Parameter) -> None:
+        if id(parameter) in parameter_keys:
+            raise ValueError(
+                "trainer runtime parameter schema contains duplicate parameter identity: "
+                f"{parameter_keys[id(parameter)]!r} and {key!r}"
+            )
+        if key in stable_keys:
+            raise ValueError(f"trainer runtime parameter schema contains duplicate key {key!r}")
+        parameter_keys[id(parameter)] = key
+        stable_keys.add(key)
+        entry = {
+            "key": key,
+            "shape": list(parameter.shape),
+            "dtype": str(parameter.dtype),
+            "requires_grad": bool(parameter.requires_grad),
+        }
+        if isinstance(parameter, DTensor) and "tp" in (parameter.device_mesh.mesh_dim_names or ()):
+            # Global shape alone cannot distinguish replicated and sharded
+            # parameters after a model plan changes at the same TP degree.
+            # Avoid rank-local shape/coordinates: every peer must agree even
+            # for uneven data shards and distinct TP subgroups.
+            layout = dtensor_layout(parameter)
+            entry["tensor_parallel_layout"] = {
+                "mesh_dimensions": list(parameter.device_mesh.mesh_dim_names),
+                "mesh_shape": list(parameter.device_mesh.shape),
+                "placements": layout["placements"],
+            }
+        schema.append(entry)
+
     for role_name in trainer._required_trainable_roles():
         for record in registry.parameter_records(role_name):
-            parameter = record.parameter
             key = f"{role_name}/{record.component_name}/{record.parameter_name}"
-            if id(parameter) in parameter_keys:
-                raise ValueError(
-                    "trainer runtime parameter schema contains duplicate parameter identity: "
-                    f"{parameter_keys[id(parameter)]!r} and {key!r}"
-                )
-            if key in stable_keys:
-                raise ValueError(f"trainer runtime parameter schema contains duplicate key {key!r}")
-            parameter_keys[id(parameter)] = key
-            stable_keys.add(key)
-            entry = {
-                "key": key,
-                "shape": list(parameter.shape),
-                "dtype": str(parameter.dtype),
-                "requires_grad": bool(parameter.requires_grad),
-            }
-            if isinstance(parameter, DTensor) and "tp" in (
-                parameter.device_mesh.mesh_dim_names or ()
-            ):
-                # Global shape alone cannot distinguish replicated and sharded
-                # parameters after a model plan changes at the same TP degree.
-                # Avoid rank-local shape/coordinates: every peer must agree even
-                # for uneven data shards and distinct TP subgroups.
-                layout = dtensor_layout(parameter)
-                entry["tensor_parallel_layout"] = {
-                    "mesh_dimensions": list(parameter.device_mesh.mesh_dim_names),
-                    "mesh_shape": list(parameter.device_mesh.shape),
-                    "placements": layout["placements"],
-                }
-            schema.append(entry)
+            _record_parameter(key, record.parameter)
+        for aux_name in sorted(aux_specs):
+            spec = aux_specs[aux_name]
+            if spec.role_name != role_name:
+                continue
+            aux_module = aux_proxies[aux_name].inner if aux_name in aux_proxies else spec.module
+            for param_name, parameter in aux_module.named_parameters():
+                if parameter.requires_grad:
+                    _record_parameter(f"{role_name}/__aux__/{aux_name}/{param_name}", parameter)
     if not schema:
         raise RuntimeError("trainer runtime identity requires at least one parameter record")
     return schema, parameter_keys
