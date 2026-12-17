@@ -102,6 +102,15 @@ owners:
     requires: [algorithm.pyramid_flow.contracts, algorithm.pyramid_flow.fsdp2_tp_cp,
                optimization.full_output_backward, parallel.cp_contracts]
     reason: Offline multi-scale Pyramid-Flow training requires CPU mathematical/config controls, full-output CP backward/capability checks, and 8-GPU FSDP2 TP/SP/CP training, pixel_encode, and exact-resume proofs.
+  - paths: [src/flow_factory/hparams/training_args/swd.py,
+            src/flow_factory/trainers/distillation/offline_multirole.py,
+            src/flow_factory/trainers/distillation/swd.py,
+            examples/swd/**,
+            tests/trainers/test_swd.py,
+            tests/distributed/test_swd_native.py]
+    requires: [algorithm.swd.contracts, algorithm.swd.fsdp2_tp_cp, algorithm.swd.fullweight_ddp,
+               optimization.full_output_backward, parallel.cp_contracts]
+    reason: Offline multi-role SwD (L_MMD + L_DMD + L_GAN) requires CPU oracle/TTUR controls, full-output CP backward/capability checks, 8-GPU FSDP2 TP/SP/CP pixel_encode+EMA+resume proofs, and full-weight real-teacher input-VJP DDP proofs.
   - paths: [src/flow_factory/trainers/rl/velocity_replay.py]
     requires: [algorithm.art.contracts, algorithm.art.flux_lifecycle, algorithm.art.wan_composition, algorithm.art.av_stream]
     reason: The shared replay loop also owns the previous ART execution contract.
@@ -2683,3 +2692,15 @@ focused_owners:
     - model.multiscale.contracts
     - model.multiscale.core_models
     reason: Opt-in MultiScaleSurface declarations feed multi-scale geometry and progressive sampling without altering existing single-scale forward or parallel plans.
+  - paths:
+    - src/flow_factory/trainers/distillation/distillation_runtime.py
+    symbols:
+    - '<import:contextlib.ExitStack>'
+    - run_role_phase
+    requires:
+    - roles.isolation
+    - optimization.full_output_backward
+    - algorithm.swd.contracts
+    - algorithm.swd.fsdp2_tp_cp
+    - algorithm.swd.fullweight_ddp
+    reason: Adding optional frozen_roles and stepped return to run_role_phase preserves existing DMD2/TDM/TDM-R1 behavior while covering sibling-role freezing and TTUR step gating in SwD.

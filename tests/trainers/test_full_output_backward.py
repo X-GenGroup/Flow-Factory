@@ -510,12 +510,92 @@ def _case(name, monkeypatch):
     elif name == "itdm":
         trainer, parameters, samples = _itdm_trainer(metrics)
         return trainer, parameters, lambda: trainer.optimize(samples), metrics, 2
-    elif name in {"dmd2", "tdm", "tdm-r1"}:
+    elif name in {"dmd2", "tdm", "tdm-r1", "swd"}:
         if name == "dmd2":
             trainer, _, bundle = dmd._real_objective_trainer()
             trainer.accelerator.gradient_accumulation_steps = 2
             samples = [dmd._trajectory_unit(sampling_sample_id=i) for i in range(2)]
             run_phases = lambda: (trainer._fake_phase(samples), trainer._generator_phase(samples))
+            parameters = tuple(bundle.parameters())
+        elif name == "swd":
+            from flow_factory.hparams import SwDTrainingArguments
+            from flow_factory.models.multiscale import (
+                MultiScaleSurface,
+                ScaleGeometry,
+                ScaleStage,
+            )
+            from flow_factory.samples import BaseSample, ComponentTimes, LatentState
+            from flow_factory.trainers.distillation.distillation_runtime import run_role_phase
+            from flow_factory.trainers.distillation.swd import SwDTrainer, _SwDWorkItem
+
+            dmd_trainer, _, bundle = dmd._real_objective_trainer()
+            trainer = object.__new__(SwDTrainer)
+            trainer.__dict__.update(dmd_trainer.__dict__)
+            trainer.training_args = SwDTrainingArguments(
+                scale_schedule=(
+                    ScaleStage(
+                        geometry=ScaleGeometry(8, 8),
+                        sigma_start=1.0,
+                        sigma_end=0.0,
+                        num_steps=1,
+                        transition="re_noise_x0",
+                    ),
+                ),
+                dmd_loss_weight=1.0,
+                mmd_loss_weight=0.0,
+                gan_loss_weight=0.0,
+                teacher_guidance_scale=1.0,
+                fake_guidance_scale=1.0,
+            )
+            trainer.adapter.multiscale_surface = MultiScaleSurface(
+                spatial_components=("latent",),
+                apply_spatial_transform=lambda _a, s, _g0, _g1, _fn: s,
+                build_scale_forward_context=lambda _a, b, _g: b,
+                validate_scale_geometry=lambda *_args: None,
+                resolve_latent_grid=lambda _a, g: (g.height, g.width),
+            )
+            trainer._resolved_mmd_taps = ()
+            trainer._resolved_gan_taps = ()
+            trainer.accelerator.gradient_accumulation_steps = 2
+            sample_u = dmd._trajectory_unit(sampling_sample_id=0)
+            sbatch = BaseSample.stack(sample_u)
+            s_tensor = torch.tensor([[1.0]], dtype=torch.float32)
+            sigma_1 = torch.ones(1)
+            sigma_p = torch.full((1,), 0.5)
+            st_times = ComponentTimes(
+                timestep={"latent": sigma_1 * 1000.0},
+                next_timestep={"latent": torch.zeros_like(sigma_1)},
+                sigma={"latent": sigma_1},
+                next_sigma={"latent": torch.zeros_like(sigma_1)},
+            )
+            pr_times = ComponentTimes(
+                timestep={"latent": sigma_p * 1000.0},
+                next_timestep={"latent": torch.zeros_like(sigma_p)},
+                sigma={"latent": sigma_p},
+                next_sigma={"latent": torch.zeros_like(sigma_p)},
+            )
+            clean_st = LatentState({"latent": s_tensor})
+            noise_st = LatentState({"latent": torch.full_like(s_tensor, 0.25)})
+            work = _SwDWorkItem(
+                stage_index=0,
+                stage_batch=sbatch,
+                clean_real=clean_st,
+                student_input=noise_st,
+                student_times=st_times,
+                probe_times=pr_times,
+                probe_noise=noise_st,
+                noised_real=clean_st,
+            )
+            run_phases = lambda: (
+                run_role_phase(trainer, "fake", (work, work), trainer._fake_loss),
+                run_role_phase(
+                    trainer,
+                    "generator",
+                    (work, work),
+                    trainer._generator_loss,
+                    frozen_roles=("fake",),
+                ),
+            )
             parameters = tuple(bundle.parameters())
         elif name == "tdm":
             trainer, _, bundle = tdm._objective_trainer()

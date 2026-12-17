@@ -1,0 +1,107 @@
+# SwD 4-step progressive distillation on FLUX.1-dev (packed 2D tokens + dynamic img_ids).
+launcher: "accelerate"
+config_file: "config/deepspeed/deepspeed_zero2.yaml"
+num_processes: 8
+num_machines: 1
+mixed_precision: "bf16"
+
+data:
+  datasets:
+    - name: teacher_demonstrations
+      dataset_dir: "dataset/sft_sd3_5"
+      train:
+        weight: 1
+  enable_preprocess: true
+  preprocessing_batch_size: 2
+  dataloader_num_workers: 2
+  cache_dir: "~/.cache/flow_factory/datasets"
+  sampler_type: "auto"
+
+model:
+  finetune_type: "lora"
+  lora_rank: 16
+  lora_alpha: 16
+  target_modules: "default"
+  model_name_or_path: "black-forest-labs/FLUX.1-dev"
+  model_type: "flux1"
+  resume_path: null
+  resume_type: null
+
+log:
+  run_name: "flux1_swd_4step_lora"
+  project: "Flow-Factory"
+  logging_backend: "none"
+  save_dir: "saves/"
+  save_freq: 1
+  save_model_only: false
+
+train:
+  trainer_type: "swd"
+  max_epochs: 1
+  per_device_batch_size: 1
+  gradient_accumulation_steps: 2
+  upsample_mode: "bicubic"
+  stage_encoding_mode: "latent_resample"
+  dmd_loss_weight: 1.0
+  mmd_loss_weight: 1.0
+  gan_loss_weight: 0.1
+  gan_discriminator_weight: 1.0
+  mmd_feature_role: "real"
+  mmd_kernel: "linear"
+  mmd_huber_c: 1.0e-3
+  mmd_taps:
+    - stack: "double"
+      stream: "image"
+      depth: 0.5
+  gan_taps:
+    - stack: "double"
+      stream: "image"
+      depth: 0.5
+  guidance_scale: 3.5
+  teacher_guidance_scale: 3.5
+  fake_guidance_scale: 3.5
+  scale_schedule:
+    - height: 512
+      width: 512
+      sigma_start: 1.0
+      sigma_end: 0.75
+      num_steps: 1
+    - height: 640
+      width: 640
+      sigma_start: 0.75
+      sigma_end: 0.5
+      num_steps: 1
+    - height: 768
+      width: 768
+      sigma_start: 0.5
+      sigma_end: 0.25
+      num_steps: 1
+    - height: 1024
+      width: 1024
+      sigma_start: 0.25
+      sigma_end: 0.0
+      num_steps: 1
+  ema_decay: 0.0
+  seed: 42
+
+scheduler:
+  dynamics_type: "ODE"
+
+eval:
+  eval_freq: 0
+
+optimizers:
+  - name: generator
+    learning_rate: 1.0e-5
+    weight_decay: 1.0e-4
+    betas: [0.0, 0.999]
+    eps: 1.0e-8
+    max_grad_norm: 1.0
+    update_frequency: 1
+  - name: fake
+    learning_rate: 1.0e-5
+    weight_decay: 1.0e-4
+    betas: [0.0, 0.999]
+    eps: 1.0e-8
+    max_grad_norm: 1.0
+    update_frequency: 5

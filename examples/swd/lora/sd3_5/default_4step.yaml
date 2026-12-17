@@ -1,0 +1,104 @@
+# SwD 4-step progressive distillation (512 -> 640 -> 768 -> 1024) on SD3.5 Medium.
+launcher: "accelerate"
+config_file: null
+num_processes: 1
+main_process_port: 29500
+mixed_precision: "bf16"
+
+data:
+  datasets:
+    - name: teacher_demonstrations
+      dataset_dir: "dataset/sft_sd3_5"
+      train:
+        weight: 1
+  enable_preprocess: true
+  preprocessing_batch_size: 2
+  dataloader_num_workers: 0
+  cache_dir: "~/.cache/flow_factory/datasets"
+  sampler_type: "auto"
+
+model:
+  finetune_type: "lora"
+  lora_rank: 16
+  lora_alpha: 16
+  target_modules: "default"
+  model_name_or_path: "stabilityai/stable-diffusion-3.5-medium"
+  model_type: "sd3-5"
+  resume_path: null
+  resume_type: null
+
+log:
+  run_name: "sd3_5_swd_4step_lora"
+  project: "Flow-Factory"
+  logging_backend: "none"
+  save_dir: "saves/"
+  save_freq: 0
+  save_model_only: true
+
+train:
+  trainer_type: "swd"
+  max_epochs: 1
+  per_device_batch_size: 1
+  gradient_accumulation_steps: 1
+  upsample_mode: "bicubic"
+  stage_encoding_mode: "pixel_encode"
+  dmd_loss_weight: 1.0
+  mmd_loss_weight: 1.0
+  gan_loss_weight: 0.1
+  gan_discriminator_weight: 1.0
+  mmd_feature_role: "real"
+  mmd_kernel: "linear"
+  mmd_huber_c: 1.0e-3
+  mmd_taps:
+    - stream: "image"
+      depth: 0.5
+  gan_taps:
+    - stream: "image"
+      depth: 0.5
+  teacher_guidance_scale: 4.5
+  fake_guidance_scale: 1.0
+  scale_schedule:
+    - height: 512
+      width: 512
+      sigma_start: 1.0
+      sigma_end: 0.75
+      num_steps: 1
+    - height: 640
+      width: 640
+      sigma_start: 0.75
+      sigma_end: 0.5
+      num_steps: 1
+    - height: 768
+      width: 768
+      sigma_start: 0.5
+      sigma_end: 0.25
+      num_steps: 1
+    - height: 1024
+      width: 1024
+      sigma_start: 0.25
+      sigma_end: 0.0
+      num_steps: 1
+  ema_decay: 0.0
+  seed: 42
+
+scheduler:
+  dynamics_type: "ODE"
+
+eval:
+  eval_freq: 0
+
+optimizers:
+  - name: generator
+    learning_rate: 1.0e-5
+    weight_decay: 1.0e-4
+    betas: [0.0, 0.999]
+    eps: 1.0e-8
+    max_grad_norm: 1.0
+    update_frequency: 1
+  - name: fake
+    learning_rate: 1.0e-5
+    weight_decay: 1.0e-4
+    betas: [0.0, 0.999]
+    eps: 1.0e-8
+    max_grad_norm: 1.0
+    update_frequency: 5

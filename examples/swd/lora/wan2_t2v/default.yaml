@@ -1,0 +1,105 @@
+# SwD progressive video distillation on Wan2.1 T2V (pure L_MMD + L_DMD + L_GAN).
+launcher: "accelerate"
+config_file: "config/deepspeed/deepspeed_zero2.yaml"
+num_processes: 8
+num_machines: 1
+mixed_precision: "bf16"
+
+data:
+  datasets:
+    - name: wan_teacher_demonstrations
+      dataset_dir: "dataset/wan22_ti2v5b_sft"
+      train:
+        weight: 1
+  enable_preprocess: true
+  preprocessing_batch_size: 1
+  dataloader_num_workers: 2
+  cache_dir: "~/.cache/flow_factory/datasets"
+  sampler_type: "auto"
+
+model:
+  finetune_type: "lora"
+  lora_rank: 32
+  lora_alpha: 64
+  target_components: [transformer]
+  target_modules: "default"
+  model_name_or_path: "Wan-AI/Wan2.1-T2V-1.3B-Diffusers"
+  model_type: "wan2_t2v"
+  resume_path: null
+  resume_type: null
+
+log:
+  run_name: "wan2_t2v_swd_lora"
+  project: "Flow-Factory"
+  logging_backend: "none"
+  save_dir: "saves/"
+  save_freq: 1
+  save_model_only: false
+
+train:
+  trainer_type: "swd"
+  max_epochs: 1
+  per_device_batch_size: 1
+  gradient_accumulation_steps: 2
+  upsample_mode: "bicubic"
+  stage_encoding_mode: "latent_resample"
+  dmd_loss_weight: 1.0
+  mmd_loss_weight: 1.0
+  gan_loss_weight: 0.1
+  gan_discriminator_weight: 1.0
+  mmd_feature_role: "real"
+  mmd_kernel: "linear"
+  mmd_huber_c: 1.0e-3
+  mmd_taps:
+    - stream: "video"
+      depth: 0.5
+  gan_taps:
+    - stream: "video"
+      depth: 0.5
+  teacher_guidance_scale: 5.0
+  fake_guidance_scale: 1.0
+  frame_rate: 16.0
+  scale_schedule:
+    - height: 240
+      width: 416
+      num_frames: 33
+      sigma_start: 1.0
+      sigma_end: 0.6667
+      num_steps: 1
+    - height: 368
+      width: 624
+      num_frames: 33
+      sigma_start: 0.6667
+      sigma_end: 0.3333
+      num_steps: 1
+    - height: 480
+      width: 832
+      num_frames: 33
+      sigma_start: 0.3333
+      sigma_end: 0.0
+      num_steps: 1
+  ema_decay: 0.0
+  enable_gradient_checkpointing: true
+  seed: 42
+
+scheduler:
+  dynamics_type: "ODE"
+
+eval:
+  eval_freq: 0
+
+optimizers:
+  - name: generator
+    learning_rate: 1.0e-5
+    weight_decay: 1.0e-4
+    betas: [0.0, 0.999]
+    eps: 1.0e-8
+    max_grad_norm: 1.0
+    update_frequency: 1
+  - name: fake
+    learning_rate: 1.0e-5
+    weight_decay: 1.0e-4
+    betas: [0.0, 0.999]
+    eps: 1.0e-8
+    max_grad_norm: 1.0
+    update_frequency: 5
