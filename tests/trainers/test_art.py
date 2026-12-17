@@ -86,9 +86,9 @@ def test_registry_and_two_update_geometry(monkeypatch):
     "values",
     [
         {"group_size": 1},
-        {"art_guidance_scale": float("nan")},
-        {"art_kl_threshold": -1},
-        {"art_reference_noise_level": 0},
+        {"endpoint_guidance_scale": float("nan")},
+        {"kl_threshold": -1},
+        {"reference_noise_level": 0},
         {"kl_beta": -1},
         {"kl_beta": float("inf")},
         {"kl_type": "x-based"},
@@ -152,9 +152,9 @@ def test_custom_advantage_reducer_is_owned_by_shared_feedback():
 
 
 def test_zero_guidance_and_mask_threshold_are_valid_ablations():
-    args = config(art_guidance_scale=0, art_kl_threshold=0)
-    assert args.training_args.art_guidance_scale == 0
-    assert args.training_args.art_kl_threshold == 0
+    args = config(endpoint_guidance_scale=0, kl_threshold=0)
+    assert args.training_args.endpoint_guidance_scale == 0
+    assert args.training_args.kl_threshold == 0
 
 
 @pytest.mark.parametrize("accumulation,epochs", [(6, 2), (2, 3), (4, 2)])
@@ -175,7 +175,7 @@ def test_multiple_replay_epochs_match_explicit_sgd_reference(accumulation, epoch
     trainer.training_args.num_inner_epochs = epochs
     trainer.training_args.gradient_accumulation_steps = accumulation
     trainer.accelerator.gradient_accumulation_steps = accumulation
-    trainer.training_args.art_kl_threshold = 1e6
+    trainer.training_args.kl_threshold = 1e6
     optimizer = torch.optim.SGD([weight], lr=0.05)
     actual = []
     orders = []

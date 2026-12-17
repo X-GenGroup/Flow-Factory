@@ -52,9 +52,9 @@ train:
   latent_storage_dtype: float32
   global_std: false
   advantage_aggregation: gdpo
-  art_guidance_scale: 1.0
-  art_kl_threshold: 1.0e-05
-  art_reference_noise_level: 0.8
+  endpoint_guidance_scale: 1.0
+  kl_threshold: 1.0e-05
+  reference_noise_level: 0.8
   ema_decay: 0.0
   reward_optimization_overlap: false
   seed: 42

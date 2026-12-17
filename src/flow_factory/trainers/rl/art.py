@@ -115,7 +115,7 @@ class DiffusionARTTrainer(BaseTrainer):
                 ]
             )
             result[key] = endpoint_guidance(
-                endpoints, rewards, epsilon=self.training_args.art_epsilon, active_mask=mask
+                endpoints, rewards, epsilon=self.training_args.epsilon, active_mask=mask
             )
         return result
 
@@ -181,10 +181,10 @@ class DiffusionARTTrainer(BaseTrainer):
             ordered,
             directions_for_batch,
             VelocityReplayLoss(
-                args.art_guidance_scale,
-                args.art_kl_threshold,
-                args.art_reference_noise_level,
-                args.art_epsilon,
+                args.endpoint_guidance_scale,
+                args.kl_threshold,
+                args.reference_noise_level,
+                args.epsilon,
                 args.kl_beta,
             ),
             loss_info,

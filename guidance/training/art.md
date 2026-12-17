@@ -38,7 +38,7 @@ algorithm admission rule. Other update counts use the shared accumulation schedu
 multiple inner epochs replay the acquisition with the same saved anchors and group guidance.
 
 The model predicts `dx/dsigma`, with sigma decreasing during generation. Thus the regression target
-is `old_velocity - art_guidance_scale * direction`, and the loss is sigma-weighted mean squared
+is `old_velocity - endpoint_guidance_scale * direction`, and the loss is sigma-weighted mean squared
 error. A virtual Flow-SDE reference metric measures movement from the old velocity: it supplies
 the trust-region mask but adds no noise to the actual ODE rollout. Large movements are masked
 only when the current descent direction continues outward; corrective movements remain active.
@@ -61,9 +61,9 @@ The [recipe instructions below](#official-pickscore-recipe-8-gpus) describe the 
 |---|---|---|
 | `train.trainer_type` | `art` | Select the ART trainer |
 | `data.sampler_type` | `rank_local` | Keep complete prompt groups on each logical DP replica |
-| `train.art_guidance_scale` | `1.0` | Scale the endpoint/reward direction in the target |
-| `train.art_kl_threshold` | `1.0e-5` | Trust-region threshold for the virtual reference metric |
-| `train.art_reference_noise_level` | `0.8` | Noise scale of that metric; generation remains ODE |
+| `train.endpoint_guidance_scale` | `1.0` | Scale the endpoint/reward direction in the target |
+| `train.kl_threshold` | `1.0e-5` | Trust-region threshold for the virtual reference metric |
+| `train.reference_noise_level` | `0.8` | Noise scale of that metric; generation remains ODE |
 | `scheduler.replay_steps` | `all` | Replay every recorded ODE transition |
 | `train.kl_beta` | `0` | Frozen-reference velocity MSE coefficient; `0` skips the reference forward |
 
