@@ -110,6 +110,7 @@ from ..utils.image import MultiImageBatch
 from ..utils.logger_utils import setup_logger
 from ..utils.video import MultiVideoBatch
 from . import trajectory_bridge as bridge
+from .backbone_features import BackboneFeatureSurface
 from .checkpointing import (
     CheckpointUnit,
     discover_gradient_checkpointing_units,
@@ -324,6 +325,7 @@ class BaseAdapter(ABC):
     # while online algorithms may continue to construct and use the adapter.
     output_state_codec_unavailable_reason: ClassVar[Optional[str]] = None
     flow_velocity_direction: ClassVar[Literal["noise", "data"]] = "noise"
+    backbone_feature_surface: ClassVar[Optional[BackboneFeatureSurface]] = None
     # Model conditioning for finite-data velocity matching. These arguments are
     # deliberately independent of sampling configuration and take precedence over
     # both training arguments and dataset conditions. Conventional CFG adapters

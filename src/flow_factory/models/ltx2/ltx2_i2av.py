@@ -72,6 +72,7 @@ from ..sft_dropout import SEPARABLE_CAPTION_DROPOUT
 from ._common import (
     LTX2_COMPONENT_ORDER,
     attach_ltx2_state_masks,
+    build_ltx2_backbone_surface,
     build_ltx2_component_step_output,
     build_ltx2_full_component_schedule,
     build_ltx2_joint_forward_kwargs,
@@ -161,6 +162,7 @@ class LTX2_I2AV_Adapter(BaseAdapter):
     ``_output`` helpers or is duplicated.
     """
 
+    backbone_feature_surface = build_ltx2_backbone_surface()
     differentiable_decode_fields = ("video", "audio")
     differentiable_decode_modules = ("vae", "audio_vae", "vocoder")
 

@@ -47,6 +47,15 @@ from ...samples import (
 from ...scheduler import MiniMaxH3SDEScheduler, SchedulerGroup
 from ...utils.logger_utils import setup_logger
 from ..abc import BaseAdapter
+from ..backbone_features import (
+    BackboneFeatureSurface,
+    BlockStackSpec,
+    CapturedTokens,
+    StreamSpec,
+    TapRuntimeContext,
+    select_output_tensor,
+    unwrap_component_root,
+)
 from ..checkpointing import CheckpointUnit
 from ..output_state import DecodedMediaBatch, EncodedOutputState, OutputStateCodec
 from ..parallelism.context import ContextParallelBoundary, ContextParallelCapability
@@ -105,6 +114,125 @@ _H3_OPTIONAL_AUDIO_REFERENCE_FORMAT = MediaFormat(
 )
 
 
+def _build_h3_backbone_surface() -> BackboneFeatureSurface:
+    """Build the shared packed audio-video-text backbone surface for MiniMax H3."""
+
+    def resolve_blocks(adapter: Any, _sigma: float):
+        return unwrap_component_root(adapter, adapter.transformer_component_name).transformer_blocks
+
+    def _layout_entry(ctx: TapRuntimeContext, key: str) -> Any:
+        layout = ctx.batch.get("layout")
+        if isinstance(layout, list) and layout:
+            layout = layout[0]
+        if not isinstance(layout, Mapping) or key not in layout:
+            raise ValueError(f"MiniMax H3 batch missing layout[{key!r}]")
+        val = layout[key]
+        if isinstance(val, torch.Tensor) and val.ndim == 2 and val.shape[0] == 1:
+            val = val[0]
+        return val
+
+    def _cond_prefix_len(ctx: TapRuntimeContext, component: str) -> int:
+        prefixes = ctx.batch.get("condition_prefixes")
+        if isinstance(prefixes, list) and prefixes:
+            prefixes = prefixes[0]
+        if isinstance(prefixes, Mapping) and component in prefixes:
+            val = prefixes[component]
+            if isinstance(val, torch.Tensor):
+                return int(val.shape[-2])
+        return 0
+
+    def _select_rows(
+        tokens: torch.Tensor, indices: Optional[torch.Tensor], label: str
+    ) -> torch.Tensor:
+        if indices is None or indices.numel() == 0:
+            raise ValueError(f"MiniMax H3 {label} stream has no tokens in the current forward")
+        return tokens.index_select(1, indices.to(device=tokens.device, dtype=torch.long))
+
+    def build_video(tokens: torch.Tensor, ctx: TapRuntimeContext) -> CapturedTokens:
+        video_indices = _layout_entry(ctx, "video_indices")
+        cond_count = _cond_prefix_len(ctx, "video")
+        selected = _select_rows(tokens, video_indices[cond_count:], "video")
+        root = unwrap_component_root(ctx.adapter, ctx.adapter.transformer_component_name)
+        patch_size = getattr(getattr(root, "config", None), "patch_size", (1, 2, 2))
+        pt, ph, pw = (int(patch_size[0]), int(patch_size[1]), int(patch_size[2]))
+        layout = ctx.batch.get("layout")
+        if isinstance(layout, list) and layout:
+            layout = layout[0]
+        spatial = None
+        if isinstance(layout, Mapping) and all(
+            k in layout for k in ("num_latent_frames", "latent_height", "latent_width")
+        ):
+
+            def _as_int(v: Any) -> int:
+                if isinstance(v, list):
+                    v = v[0]
+                if isinstance(v, torch.Tensor):
+                    return int(v.reshape(-1)[0].item())
+                return int(v)
+
+            shape = (
+                _as_int(layout["num_latent_frames"]) // pt,
+                _as_int(layout["latent_height"]) // ph,
+                _as_int(layout["latent_width"]) // pw,
+            )
+            if shape[0] * shape[1] * shape[2] == selected.shape[1]:
+                spatial = shape
+        return CapturedTokens(tokens=selected, valid_mask=None, spatial_shape=spatial)
+
+    def build_audio(tokens: torch.Tensor, ctx: TapRuntimeContext) -> CapturedTokens:
+        audio_indices = _layout_entry(ctx, "audio_indices")
+        cond_count = _cond_prefix_len(ctx, "audio")
+        selected = _select_rows(tokens, audio_indices[cond_count:], "audio")
+        return CapturedTokens(tokens=selected, valid_mask=None, spatial_shape=None)
+
+    def build_text(tokens: torch.Tensor, ctx: TapRuntimeContext) -> CapturedTokens:
+        selected = _select_rows(tokens, _layout_entry(ctx, "text_indices"), "text")
+        return CapturedTokens(tokens=selected, valid_mask=None, spatial_shape=None)
+
+    def build_reference(tokens: torch.Tensor, ctx: TapRuntimeContext) -> CapturedTokens:
+        video_indices = _layout_entry(ctx, "video_indices")
+        cond_count = _cond_prefix_len(ctx, "video")
+        selected = _select_rows(tokens, video_indices[:cond_count], "reference")
+        return CapturedTokens(tokens=selected, valid_mask=None, spatial_shape=None)
+
+    return BackboneFeatureSurface(
+        stacks={
+            "blocks": BlockStackSpec(
+                resolve_blocks=resolve_blocks,
+                streams={
+                    "video": StreamSpec(
+                        spatial_rank=3,
+                        select_raw=select_output_tensor(None),
+                        build=build_video,
+                    ),
+                    "audio": StreamSpec(
+                        spatial_rank=0,
+                        select_raw=select_output_tensor(None),
+                        build=build_audio,
+                    ),
+                    "text": StreamSpec(
+                        spatial_rank=0,
+                        select_raw=select_output_tensor(None),
+                        build=build_text,
+                    ),
+                    "reference": StreamSpec(
+                        spatial_rank=0,
+                        select_raw=select_output_tensor(None),
+                        build=build_reference,
+                    ),
+                    "joint": StreamSpec(
+                        spatial_rank=0,
+                        select_raw=select_output_tensor(None),
+                        build=lambda tokens, _ctx: CapturedTokens(tokens=tokens),
+                    ),
+                },
+            )
+        },
+        default_stack="blocks",
+        max_forward_batch_size=1,
+    )
+
+
 class _MiniMaxH3WorkflowAdapter:
     """Workflow-invariant behavior shared by the MiniMax H3 adapters.
 
@@ -114,6 +242,7 @@ class _MiniMaxH3WorkflowAdapter:
     to chunk LoRA projections under FSDP2.
     """
 
+    backbone_feature_surface = _build_h3_backbone_surface()
     sft_condition_dropout_policy = CAPTION_DROPOUT
     trajectory_component_order: ClassVar[Tuple[str, ...]] = ("video", "audio")
     differentiable_decode_fields = ("video", "audio")

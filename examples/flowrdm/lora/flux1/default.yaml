@@ -1,0 +1,106 @@
+# FlowRDM FLUX.1-dev recipe matching the official pooled image-stream backbone taps.
+launcher: accelerate
+config_file: config/deepspeed/deepspeed_zero2.yaml
+num_processes: 8
+main_process_port: 29500
+mixed_precision: bf16
+
+data:
+  datasets:
+    - name: default
+      dataset_dir: dataset/t2is
+      train:
+        weight: 1
+        max_dataset_size: 1000
+      eval: {}
+  preprocessing_batch_size: 8
+  dataloader_num_workers: 8
+  cache_dir: "~/.cache/flow_factory/datasets"
+  sampler_type: rank_local
+
+model:
+  model_type: flux1
+  model_name_or_path: black-forest-labs/FLUX.1-dev
+  finetune_type: lora
+  lora_rank: 64
+  lora_alpha: 128
+  target_modules: default
+
+train:
+  trainer_type: flowrdm
+  resolution: 512
+  num_inference_steps: 10
+  guidance_scale: 3.5
+  per_device_batch_size: 4
+  group_size: 16
+  unique_sample_num_per_epoch: 48
+  gradient_step_per_epoch: 2
+  gradient_accumulation_steps: auto
+  num_inner_epochs: 1
+  enable_gradient_checkpointing: true
+  shuffle_samples: false
+  latent_storage_dtype: float32
+  global_std: false
+  advantage_aggregation: sum
+  # Official FLUX.1 representation: two adaptive-pooled double-block image taps, normalized per tap.
+  latent_weight: 0.0
+  feature_normalization: per_tap  # Options: joint, per_tap
+  backbone_taps:
+    - stack: double
+      stream: image
+      layer: 8
+      sigma: 0.50
+      pool: adaptive_grid
+      grid: 16
+    - stack: double
+      stream: image
+      layer: 12
+      sigma: 0.50
+      pool: adaptive_grid
+      grid: 16
+  feature_batch_size: 2
+  bandwidth_multiplier: 0.5
+  endpoint_guidance_scale: 1.0
+  kl_threshold: 1.0e-05
+  reference_noise_level: 0.8
+  ema_decay: 0.0
+  seed: 42
+
+scheduler:
+  dynamics_type: Flow-SDE
+  noise_level: 0.7
+  sde_steps: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+  num_sde_steps: null
+  replay_steps: all
+  seed: 42
+
+rewards:
+  - name: pickscore
+    reward_model: pickscore
+    batch_size: 16
+    device: cuda
+    dtype: bfloat16
+
+optimizers:
+  - name: default
+    learning_rate: 3.0e-4
+    weight_decay: 1.0e-4
+    betas: [0.9, 0.999]
+    eps: 1.0e-8
+    max_grad_norm: 1.0
+
+log:
+  run_name: flowrdm-flux1-default
+  project: Flow-Factory
+  logging_backend: tensorboard
+  save_dir: saves/flowrdm-flux1
+  save_freq: 20
+  save_model_only: true
+
+eval:
+  eval_freq: 20
+  resolution: 512
+  per_device_batch_size: 4
+  guidance_scale: 3.5
+  num_inference_steps: 28
+  seed: 42

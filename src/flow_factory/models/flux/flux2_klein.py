@@ -57,6 +57,7 @@ from ...utils.trajectory_collector import (
     create_trajectory_collector,
 )
 from ..abc import BaseAdapter
+from ..backbone_features import flux2_backbone_surface
 from ..configured_image_output import (
     ConfiguredImageOutputAdapterMixin,
     EncodedImageTensor,
@@ -89,6 +90,7 @@ CONDITION_IMAGE_SIZE = (1024, 1024)
 
 class Flux2KleinAdapter(Flux2ParallelAdapterMixin, ConfiguredImageOutputAdapterMixin, BaseAdapter):
 
+    backbone_feature_surface = flux2_backbone_surface()
     sft_condition_dropout_policy = SEPARABLE_CAPTION_DROPOUT
     differentiable_decode_fields = ("image",)
     _flux2_guidance_embeds = False

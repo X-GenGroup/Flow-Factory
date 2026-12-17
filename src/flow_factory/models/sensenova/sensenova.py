@@ -48,6 +48,17 @@ from ...utils.trajectory_collector import (
     create_trajectory_collector,
 )
 from ..abc import BaseAdapter
+from ..backbone_features import (
+    BackboneFeatureSurface,
+    BlockStackSpec,
+    CapturedTokens,
+    StreamSpec,
+    TapEntryPolicy,
+    TapRuntimeContext,
+    attr_blocks_resolver,
+    select_output_tensor,
+    unwrap_component_root,
+)
 from ..output_state import DecodedMediaBatch, EncodedOutputState, OutputStateCodec
 from ..parallelism.context import (
     ContextParallelBoundary,
@@ -201,6 +212,56 @@ class _GenerationBranchLayout(ParallelStyle):
         return module
 
 
+def _build_sensenova_backbone_surface() -> BackboneFeatureSurface:
+    def inspect_entry(_args: Tuple[Any, ...], kwargs: Mapping[str, Any]):
+        if kwargs.get("latents") is None:
+            return None
+        return {"image_size": kwargs.get("image_size")}
+
+    def build_image(tokens: torch.Tensor, ctx: TapRuntimeContext) -> CapturedTokens:
+        image_size = ctx.call_meta.get("image_size")
+        if image_size is not None and len(image_size) == 2:
+            denoiser_model = unwrap_component_root(ctx.adapter, "transformer").model
+            token_stride = int(denoiser_model.patch_size) * int(1 / denoiser_model.downsample_ratio)
+            token_h = int(image_size[1]) // token_stride
+            token_w = int(image_size[0]) // token_stride
+            num_tokens = token_h * token_w
+            return CapturedTokens(
+                tokens=tokens[:, -num_tokens:],
+                valid_mask=None,
+                spatial_shape=(token_h, token_w),
+            )
+        return CapturedTokens(tokens=tokens, valid_mask=None, spatial_shape=None)
+
+    return BackboneFeatureSurface(
+        stacks={
+            "layers": BlockStackSpec(
+                resolve_blocks=attr_blocks_resolver(
+                    "transformer", "model.language_model.model.layers"
+                ),
+                streams={
+                    "image": StreamSpec(
+                        spatial_rank=2,
+                        select_raw=select_output_tensor(None),
+                        build=build_image,
+                    ),
+                    "joint": StreamSpec(
+                        spatial_rank=0,
+                        select_raw=select_output_tensor(None),
+                        build=lambda tokens, _ctx: CapturedTokens(tokens=tokens),
+                    ),
+                },
+            )
+        },
+        default_stack="layers",
+        entry_policy=TapEntryPolicy(
+            resolve_entry_module=lambda adapter, _s: unwrap_component_root(adapter, "transformer"),
+            inspect_call=inspect_entry,
+            require_entry_scope=True,
+        ),
+    )
+
+
 class SenseNovaAdapter(BaseAdapter):
     """Adapter for SenseNova-U1 1.0/1.5 T2I and ordered multi-reference I2I.
 
@@ -222,6 +283,7 @@ class SenseNovaAdapter(BaseAdapter):
     standalone Flow-Factory VAE or text encoder.
     """
 
+    backbone_feature_surface = _build_sensenova_backbone_surface()
     differentiable_decode_fields = ("image",)
     differentiable_decode_modules = ()
 

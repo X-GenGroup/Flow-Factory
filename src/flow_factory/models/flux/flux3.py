@@ -78,6 +78,17 @@ from ...utils.trajectory_collector import (
     create_trajectory_collector,
 )
 from ..abc import BaseAdapter
+from ..backbone_features import (
+    BackboneFeatureSurface,
+    BlockStackSpec,
+    StreamSpec,
+    attr_blocks_resolver,
+    build_target_image_stream,
+    build_text_stream,
+    mmdit_double_block_stack,
+    packed_image_grid_from_context,
+    select_output_tensor,
+)
 from ..checkpointing import CheckpointUnit
 from ..configured_image_output import (
     ConfiguredImageOutputAdapterMixin,
@@ -139,6 +150,41 @@ class Flux3Adapter(Flux3ParallelAdapterMixin, ConfiguredImageOutputAdapterMixin,
     ``requires_preserved_replay_batch_composition`` and the optimize loop replays whole rollout
     packs.
     """
+
+    backbone_feature_surface = BackboneFeatureSurface(
+        stacks={
+            "single": mmdit_double_block_stack(
+                attr_path="single_transformer_blocks",
+                image_grid=packed_image_grid_from_context,
+                has_reference=True,
+            ),
+            "image_mode": BlockStackSpec(
+                resolve_blocks=attr_blocks_resolver("transformer", "mode_blocks.image"),
+                streams={
+                    "image": StreamSpec(
+                        spatial_rank=2,
+                        select_raw=select_output_tensor(None),
+                        build=lambda tokens, ctx: (
+                            lambda grid: build_target_image_stream(
+                                tokens, target_len=grid[0] * grid[1], spatial_shape=grid
+                            )
+                        )(packed_image_grid_from_context(ctx)),
+                    )
+                },
+            ),
+            "text_mode": BlockStackSpec(
+                resolve_blocks=attr_blocks_resolver("transformer", "txt_mode_blocks"),
+                streams={
+                    "text": StreamSpec(
+                        spatial_rank=0,
+                        select_raw=select_output_tensor(None),
+                        build=lambda tokens, ctx: build_text_stream(tokens, ctx),
+                    )
+                },
+            ),
+        },
+        default_stack="single",
+    )
 
     sft_condition_dropout_policy = SEPARABLE_CAPTION_DROPOUT
     differentiable_decode_fields = ("image",)

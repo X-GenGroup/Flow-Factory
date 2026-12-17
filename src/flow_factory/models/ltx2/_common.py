@@ -34,6 +34,15 @@ from ...samples import (
 from ...scheduler import SDESchedulerOutput
 from ...utils.base import filter_kwargs
 from ...utils.noise_schedule import flow_match_sigma, validate_flow_match_coordinates
+from ..backbone_features import (
+    BackboneFeatureSurface,
+    BlockStackSpec,
+    CapturedTokens,
+    StreamSpec,
+    TapRuntimeContext,
+    attr_blocks_resolver,
+    select_output_tensor,
+)
 from ..component_reduction import reduce_component_log_probs
 
 # Both LTX2 adapters expose one joint video+audio policy, so the authoritative
@@ -1205,3 +1214,63 @@ def _mask_broadcasts(mask: torch.Tensor, values: torch.Tensor) -> bool:
     if mask.ndim != values.ndim:
         return False
     return all(mask_dim in (1, value_dim) for mask_dim, value_dim in zip(mask.shape, values.shape))
+
+
+def build_ltx2_backbone_surface() -> BackboneFeatureSurface:
+    """Build the shared joint audio-video ``BackboneFeatureSurface`` for LTX-2 adapters."""
+
+    def build_video(tokens: torch.Tensor, ctx: TapRuntimeContext) -> CapturedTokens:
+        target_len = int(ctx.state.components["video"].shape[1])
+        if tokens.shape[1] > target_len:
+            tokens = tokens[:, :target_len]
+        valid_mask: Optional[torch.Tensor] = None
+        if ctx.state.active_masks is not None and "video" in ctx.state.active_masks:
+            mask = ctx.state.active_masks["video"]
+            if mask.ndim == 3 and mask.shape[-1] == 1:
+                mask = mask.squeeze(-1)
+            valid_mask = mask[:, : tokens.shape[1]].to(device=tokens.device, dtype=torch.bool)
+        elif isinstance(ctx.batch.get("conditioning_mask"), torch.Tensor):
+            cm = ctx.batch["conditioning_mask"]
+            if cm.ndim == 1:
+                cm = cm.unsqueeze(0).expand(tokens.shape[0], -1)
+            valid_mask = (~cm[:, : tokens.shape[1]].bool()).to(device=tokens.device)
+        spatial: Optional[Tuple[int, int, int]] = None
+        sample = ctx.samples[0]
+        height = getattr(sample, "height", None)
+        width = getattr(sample, "width", None)
+        num_frames = getattr(sample, "num_frames", None)
+        pipe = getattr(ctx.adapter, "pipeline", None)
+        if height is not None and width is not None and num_frames is not None and pipe is not None:
+            f = (int(num_frames) - 1) // int(pipe.vae_temporal_compression_ratio) + 1
+            h = int(height) // int(pipe.vae_spatial_compression_ratio)
+            w = int(width) // int(pipe.vae_spatial_compression_ratio)
+            if f * h * w == tokens.shape[1]:
+                spatial = (f, h, w)
+        return CapturedTokens(tokens=tokens, valid_mask=valid_mask, spatial_shape=spatial)
+
+    def build_audio(tokens: torch.Tensor, ctx: TapRuntimeContext) -> CapturedTokens:
+        target_len = int(ctx.state.components["audio"].shape[1])
+        if tokens.shape[1] > target_len:
+            tokens = tokens[:, :target_len]
+        return CapturedTokens(tokens=tokens, valid_mask=None, spatial_shape=None)
+
+    return BackboneFeatureSurface(
+        stacks={
+            "blocks": BlockStackSpec(
+                resolve_blocks=attr_blocks_resolver("transformer", "transformer_blocks"),
+                streams={
+                    "video": StreamSpec(
+                        spatial_rank=3,
+                        select_raw=select_output_tensor(0),
+                        build=build_video,
+                    ),
+                    "audio": StreamSpec(
+                        spatial_rank=0,
+                        select_raw=select_output_tensor(1),
+                        build=build_audio,
+                    ),
+                },
+            )
+        },
+        default_stack="blocks",
+    )

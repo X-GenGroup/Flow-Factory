@@ -23,6 +23,7 @@ The registry keys below are the values of `train.trainer_type`.
 | `draft` | Generated samples and differentiable rewards | Contiguous backpropagation through the final Euler steps across all models and TP/SP/CP |
 | `drtune` | Generated samples and differentiable rewards | Sparse backpropagation through selected Euler steps across all models and TP/SP/CP |
 | `art` | Generated ODE trajectories and runtime rewards | Complete rank-local endpoint groups, frozen rollout velocities and configurable replay updates; component-aware image/video and audio/video losses |
+| `flowrdm` | Generated trajectories and runtime rewards | Complete rank-local endpoint groups, reward-weighted kernel directions and cached-velocity replay |
 | `nft` | Generated samples and runtime rewards | Stored old-policy state, shared replay noise and sample-level matching |
 | `awm` | Generated samples and runtime rewards | Weighted matching, old/current queries and optional reference/EMA penalties |
 | `dgpo` | Generated samples and runtime rewards | Complete groups in each global optimizer microbatch |
@@ -69,15 +70,15 @@ admission table:
 |---|---|
 | `grpo`, `grpo-guard`, `dppo`, `nft`, `awm`, `crd` | `rank_local`, `global_batch`, `global_tile`, `subgroup_tile` |
 | `dgpo` | `global_batch` |
-| `dpo` | `rank_local` |
+| `dpo`, `art`, `flowrdm` | `rank_local` |
 | `tdm-r1` | `rank_local`, `global_batch` |
 
 These paths require asynchronous CPU rewards, tile-local statistics (`global_std: false`), one
 inner epoch, no sample shuffling, and the algorithm's complete group/accumulation windows.
 Both ordered and ready scheduling are available. Async groupwise rewards require `rank_local`;
 cross-rank layouts use pointwise rewards. SFT, offline DPO and reward-free distillation have no
-training reward stage to overlap. ART admits rank-local complete-group ordered/ready tiles, with accumulation spanning tiles
-and the configured accumulation schedule. The common single-inner-epoch overlap constraint applies.
+training reward stage to overlap. ART and FlowRDM consume complete-group ordered or ready
+tiles, with gradient accumulation spanning tiles. The common single-inner-epoch overlap constraint applies.
 
 ## Read recipe evidence at its stated scope
 
@@ -89,6 +90,7 @@ remain useful evidence for the unchanged model owner, with that narrower scope.
 | Recipe family | Detailed evidence and limits |
 |---|---|
 | ART | [ART algorithm and evidence](../training/art.md) |
+| FlowRDM | [FlowRDM configuration and representation presets](../training/flowrdm.md) |
 | SFT, GRPO, DMD2, NFT, DGPO, DiffusionOPD and TDM | [Shared CP reference](../../docs/reference/parallelism/context-parallel.md) and [training algorithms](../training/algorithms.md) |
 | Flux GRPO-Guard / DPPO | [Flux contract](../../docs/reference/parallelism/models/flux.md) |
 | AWM / CRD | [AWM](../../docs/reference/parallelism/algorithms/awm.md) · [CRD](../../docs/reference/parallelism/algorithms/crd.md) |

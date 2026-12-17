@@ -69,6 +69,12 @@ from ...utils.trajectory_collector import (
     create_trajectory_collector,
 )
 from ..abc import BaseAdapter
+from ..backbone_features import (
+    BackboneFeatureSurface,
+    TapRuntimeContext,
+    mmdit_double_block_stack,
+    packed_image_grid_from_context,
+)
 from ..configured_image_output import ConfiguredImageOutputCodec
 from ..output_state import (
     DecodedMediaBatch,
@@ -191,8 +197,26 @@ class _QwenImageEditOutputStateCodec:
         )
 
 
+def _qwen_edit_image_grid(ctx: TapRuntimeContext) -> Tuple[int, int]:
+    shapes = getattr(ctx.samples[0], "img_shapes", None)
+    if shapes and isinstance(shapes[0], (list, tuple)) and len(shapes[0]) == 3:
+        return int(shapes[0][1]), int(shapes[0][2])
+    return packed_image_grid_from_context(ctx)
+
+
 class QwenImageEditPlusAdapter(BaseAdapter):
     """Adapter for Qwen-Image-Edit Plus image editing models."""
+
+    backbone_feature_surface = BackboneFeatureSurface(
+        stacks={
+            "blocks": mmdit_double_block_stack(
+                image_grid=_qwen_edit_image_grid,
+                has_reference=True,
+            )
+        },
+        default_stack="blocks",
+        max_forward_batch_size=1,
+    )
 
     sft_condition_dropout_policy = CAPTION_DROPOUT
     differentiable_decode_fields = ("image",)

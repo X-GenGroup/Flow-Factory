@@ -48,6 +48,12 @@ from ...utils.trajectory_collector import (
     create_trajectory_collector,
 )
 from ..abc import BaseAdapter
+from ..backbone_features import (
+    BackboneFeatureSurface,
+    TapRuntimeContext,
+    mmdit_double_block_stack,
+    unwrap_component_root,
+)
 from ..configured_image_output import (
     ConfiguredImageOutputAdapterMixin,
     EncodedImageTensor,
@@ -87,10 +93,21 @@ class SD3_5Sample(BaseSample):
     negative_pooled_prompt_embeds: Optional[torch.Tensor] = None
 
 
+def _sd35_image_grid(ctx: TapRuntimeContext) -> Tuple[int, int]:
+    latent = ctx.state.components["latent"]
+    patch_size = int(unwrap_component_root(ctx.adapter, "transformer").config.patch_size)
+    return int(latent.shape[2]) // patch_size, int(latent.shape[3]) // patch_size
+
+
 class SD3_5Adapter(ConfiguredImageOutputAdapterMixin, BaseAdapter):
     """Concrete implementation for Stable Diffusion 3.5 medium."""
 
     sequence_parallel_by_default = True
+    backbone_feature_surface = BackboneFeatureSurface(
+        stacks={"blocks": mmdit_double_block_stack(image_grid=_sd35_image_grid)},
+        default_stack="blocks",
+    )
+
     sft_condition_dropout_policy = CAPTION_DROPOUT
     differentiable_decode_fields = ("image",)
     supports_sharded_target_materialization = True

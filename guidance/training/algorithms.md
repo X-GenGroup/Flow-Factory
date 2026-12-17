@@ -37,6 +37,7 @@
 - [DRaFT-K](#draft-k)
 - [DRTune](#drtune)
 - [DiffusionART](#diffusionart)
+- [FlowRDM](flowrdm.md)
 - [DiffusionNFT](#diffusionnft)
    - [Old Policy via EMA](#old-policy-via-ema)
 - [AWM: Advantage Weighted Matching](#awm-advantage-weighted-matching)

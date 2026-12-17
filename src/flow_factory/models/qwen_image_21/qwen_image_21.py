@@ -78,6 +78,17 @@ from ...utils.trajectory_collector import (
     create_trajectory_collector,
 )
 from ..abc import BaseAdapter
+from ..backbone_features import (
+    BackboneFeatureSurface,
+    BlockStackSpec,
+    CapturedTokens,
+    StreamSpec,
+    TapEntryPolicy,
+    TapRuntimeContext,
+    attr_blocks_resolver,
+    select_output_tensor,
+    unwrap_component_root,
+)
 from ..configured_image_output import ConfiguredImageOutputAdapterMixin, EncodedImageTensor
 from ..parallelism.context import ContextParallelCapability, ContextParallelLayout
 from ..parallelism.sequence import ColumnParallelRegion
@@ -207,8 +218,59 @@ class QwenImage21ContextParallelLayout(ContextParallelLayout):
     PREFIX_BLOCK_CAUSAL = "qwen21_prefix_block_causal"
 
 
+def _build_qwen21_image_stream(tokens: torch.Tensor, ctx: TapRuntimeContext) -> CapturedTokens:
+    target_tokens = int(ctx.call_meta.get("target_tokens", ctx.state.components["latent"].shape[1]))
+    if tokens.shape[1] < target_tokens:
+        raise ValueError(
+            f"Qwen-Image 2.1 stream has {tokens.shape[1]} tokens, fewer than target_tokens={target_tokens}"
+        )
+    target = tokens[:, -target_tokens:]
+    target_shape = ctx.call_meta.get("target_shape")
+    spatial_shape: Optional[Tuple[int, int]] = None
+    if target_shape is not None and len(target_shape) == 3:
+        h, w = int(target_shape[1]), int(target_shape[2])
+        if h * w == target_tokens:
+            spatial_shape = (h, w)
+        elif (h // 2) * (w // 2) == target_tokens:
+            spatial_shape = (h // 2, w // 2)
+    return CapturedTokens(tokens=target, valid_mask=None, spatial_shape=spatial_shape)
+
+
+def _inspect_qwen21_entry(_args: Tuple[Any, ...], kwargs: Mapping[str, Any]):
+    if kwargs.get("kv_cache_mode") == "extract":
+        return None
+    img_shapes = kwargs.get("img_shapes")
+    target_shape = img_shapes[0][-1] if img_shapes and img_shapes[0] else None
+    return {"target_shape": target_shape}
+
+
 class QwenImage21Adapter(ConfiguredImageOutputAdapterMixin, BaseAdapter):
     """Adapter for unified Qwen-Image 2.1 text-to-image and image editing."""
+
+    backbone_feature_surface = BackboneFeatureSurface(
+        stacks={
+            "blocks": BlockStackSpec(
+                resolve_blocks=attr_blocks_resolver("transformer", "transformer_blocks"),
+                streams={
+                    "image": StreamSpec(
+                        spatial_rank=2,
+                        select_raw=select_output_tensor(None),
+                        build=_build_qwen21_image_stream,
+                    ),
+                    "joint": StreamSpec(
+                        spatial_rank=0,
+                        select_raw=select_output_tensor(None),
+                        build=lambda tokens, _ctx: CapturedTokens(tokens=tokens),
+                    ),
+                },
+            )
+        },
+        default_stack="blocks",
+        entry_policy=TapEntryPolicy(
+            resolve_entry_module=lambda adapter, _s: unwrap_component_root(adapter, "transformer"),
+            inspect_call=_inspect_qwen21_entry,
+        ),
+    )
 
     sft_condition_dropout_policy = CAPTION_DROPOUT
     differentiable_decode_fields = ("image",)

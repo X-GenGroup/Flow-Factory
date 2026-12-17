@@ -96,6 +96,17 @@ from ...utils.trajectory_collector import (
     create_trajectory_collector,
 )
 from ..abc import BaseAdapter
+from ..backbone_features import (
+    BackboneFeatureSurface,
+    BlockStackSpec,
+    CapturedTokens,
+    StreamSpec,
+    TapEntryPolicy,
+    TapRuntimeContext,
+    attr_blocks_resolver,
+    select_output_tensor,
+    unwrap_component_root,
+)
 from ..output_state import DecodedMediaBatch, EncodedOutputState, OutputStateCodec
 from ..parallelism.context import ContextParallelCapability, ContextParallelLayout
 from ..parallelism.sequence import ColumnParallelRegion
@@ -189,6 +200,96 @@ class BagelContextParallelLayout(ContextParallelLayout):
     PACKED_PREFIX_MOT = "bagel_packed_prefix_mot"
 
 
+def _build_bagel_backbone_surface() -> BackboneFeatureSurface:
+    def inspect_entry(_args: Tuple[Any, ...], kwargs: Mapping[str, Any]):
+        if kwargs.get("update_past_key_values", False):
+            return None
+        query_lens = kwargs.get("query_lens")
+        return {
+            "batch_size": len(query_lens) if query_lens is not None else 1,
+            "vae_indexes": kwargs.get("packed_vae_token_indexes"),
+            "text_indexes": kwargs.get("packed_text_indexes"),
+            "packed_seqlens": query_lens,
+        }
+
+    def build_image(tokens: torch.Tensor, ctx: TapRuntimeContext) -> CapturedTokens:
+        vae_indexes = ctx.call_meta.get("vae_indexes")
+        batch_size = int(ctx.call_meta.get("batch_size", len(ctx.samples)))
+        if not isinstance(vae_indexes, torch.Tensor):
+            text_indexes = ctx.call_meta.get("text_indexes")
+            if isinstance(text_indexes, torch.Tensor):
+                keep = torch.ones(tokens.shape[0], dtype=torch.bool, device=tokens.device)
+                keep[text_indexes.to(device=tokens.device, dtype=torch.long)] = False
+                vae_indexes = torch.nonzero(keep, as_tuple=False).squeeze(-1)
+            else:
+                raise ValueError("Bagel image stream requires packed token indexes in tap context")
+        selected = tokens[vae_indexes.to(device=tokens.device, dtype=torch.long)]
+        per_sample = selected.shape[0] // batch_size
+        reshaped = selected.reshape(batch_size, per_sample, selected.shape[-1])
+        spatial: Optional[Tuple[int, int]] = None
+        image_shape = ctx.batch.get("image_shape")
+        if image_shape is None and ctx.samples:
+            image_shape = getattr(ctx.samples[0], "image_shape", None)
+        if image_shape is not None and len(image_shape) == 2:
+            bagel = ctx.adapter.pipeline.bagel
+            stride = int(bagel.latent_downsample)
+            h_tok, w_tok = int(image_shape[0]) // stride, int(image_shape[1]) // stride
+            if h_tok * w_tok == per_sample:
+                spatial = (h_tok, w_tok)
+        return CapturedTokens(tokens=reshaped, valid_mask=None, spatial_shape=spatial)
+
+    def build_joint(tokens: torch.Tensor, ctx: TapRuntimeContext) -> CapturedTokens:
+        batch_size = int(ctx.call_meta.get("batch_size", len(ctx.samples)))
+        seqlens = ctx.call_meta.get("packed_seqlens")
+        if isinstance(seqlens, torch.Tensor):
+            lengths = [int(v) for v in seqlens.tolist()]
+            if len(lengths) == batch_size and len(set(lengths)) == 1:
+                return CapturedTokens(
+                    tokens=tokens.reshape(batch_size, lengths[0], tokens.shape[-1])
+                )
+            parts = list(tokens.split(lengths, dim=0))
+            max_len = max(lengths)
+            padded = tokens.new_zeros((batch_size, max_len, tokens.shape[-1]))
+            mask = torch.zeros((batch_size, max_len), dtype=torch.bool, device=tokens.device)
+            for row, part in enumerate(parts):
+                padded[row, : part.shape[0]] = part
+                mask[row, : part.shape[0]] = True
+            return CapturedTokens(tokens=padded, valid_mask=mask, spatial_shape=None)
+        return CapturedTokens(
+            tokens=tokens.reshape(batch_size, -1, tokens.shape[-1]),
+            valid_mask=None,
+            spatial_shape=None,
+        )
+
+    return BackboneFeatureSurface(
+        stacks={
+            "layers": BlockStackSpec(
+                resolve_blocks=attr_blocks_resolver("transformer", "model.layers"),
+                streams={
+                    "image": StreamSpec(
+                        spatial_rank=2,
+                        select_raw=select_output_tensor(0),
+                        build=build_image,
+                        gather_dim=0,
+                    ),
+                    "joint": StreamSpec(
+                        spatial_rank=0,
+                        select_raw=select_output_tensor(0),
+                        build=build_joint,
+                        gather_dim=0,
+                    ),
+                },
+            )
+        },
+        default_stack="layers",
+        entry_policy=TapEntryPolicy(
+            resolve_entry_module=lambda adapter, _s: unwrap_component_root(adapter, "transformer"),
+            inspect_call=inspect_entry,
+        ),
+        vjp_requires_autocast=True,
+    )
+
+
 class BagelAdapter(BaseAdapter):
     """Flow-Factory adapter for Bagel multimodal models.
 
@@ -200,6 +301,7 @@ class BagelAdapter(BaseAdapter):
       4. CFG uses separate pre-computed KV caches for text-only and image-only conditions.
     """
 
+    backbone_feature_surface = _build_bagel_backbone_surface()
     differentiable_decode_fields = ("image",)
 
     supports_sharded_target_materialization = True

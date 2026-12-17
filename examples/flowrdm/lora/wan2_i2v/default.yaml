@@ -1,0 +1,104 @@
+# FlowRDM Wan2.2 I2V recipe with 3D spatiotemporal adaptive pooling and automatic
+# dual-denoiser (boundary_ratio) + first-frame active masking.
+launcher: accelerate
+config_file: config/accelerate_configs/fsdp2.yaml
+num_processes: 8
+main_process_port: 29500
+mixed_precision: bf16
+
+data:
+  datasets:
+    - name: default
+      dataset_dir: dataset/sharegpt4o_image_mini
+      train:
+        weight: 1
+        max_dataset_size: 256
+      eval: {}
+  preprocessing_batch_size: 8
+  dataloader_num_workers: 8
+  cache_dir: "~/.cache/flow_factory/datasets"
+  sampler_type: rank_local
+
+model:
+  model_type: wan2_i2v
+  model_name_or_path: Wan-AI/Wan2.2-I2V-A14B-Diffusers
+  finetune_type: lora
+  lora_rank: 64
+  lora_alpha: 128
+  target_components: [transformer, transformer_2]
+  target_modules: transformer.default
+
+train:
+  trainer_type: flowrdm
+  resolution: 480
+  num_frames: 5
+  num_inference_steps: 8
+  guidance_scale: 3.5
+  per_device_batch_size: 1
+  group_size: 8
+  unique_sample_num_per_epoch: 32
+  gradient_step_per_epoch: 2
+  gradient_accumulation_steps: auto
+  num_inner_epochs: 1
+  enable_gradient_checkpointing: true
+  offload_samples_to_cpu: true
+  shuffle_samples: false
+  latent_storage_dtype: float32
+  global_std: false
+  advantage_aggregation: sum
+  # 3D video grid taps automatically route to transformer / transformer_2 via boundary_ratio
+  # and mask the fixed reference frame when expand_timesteps is enabled.
+  latent_weight: 0.5
+  feature_normalization: per_tap  # Options: joint, per_tap
+  backbone_taps:
+    - stream: video
+      depth: 0.35
+      sigma: 0.50
+      pool: adaptive_grid
+      grid: [4, 8, 8]
+  bandwidth_multiplier: 0.5
+  endpoint_guidance_scale: 1.0
+  kl_threshold: 1.0e-05
+  reference_noise_level: 0.8
+  ema_decay: 0.0
+  seed: 42
+
+scheduler:
+  dynamics_type: Flow-SDE
+  noise_level: 0.8
+  sde_steps: [0, 1, 2, 3, 4, 5, 6, 7]
+  num_sde_steps: null
+  replay_steps: all
+  seed: 42
+
+rewards:
+  - name: pick_score
+    reward_model: PickScore
+    batch_size: 8
+    device: cuda
+    dtype: bfloat16
+
+optimizers:
+  - name: default
+    learning_rate: 1.0e-4
+    weight_decay: 1.0e-4
+    betas: [0.9, 0.999]
+    eps: 1.0e-8
+    max_grad_norm: 1.0
+
+log:
+  run_name: flowrdm-wan2-i2v
+  project: Flow-Factory-I2V
+  logging_backend: tensorboard
+  save_dir: saves/flowrdm-wan2-i2v
+  save_freq: 20
+  save_model_only: true
+
+eval:
+  eval_freq: 20
+  resolution: 480
+  num_frames: 5
+  per_device_batch_size: 1
+  guidance_scale: 3.5
+  num_inference_steps: 20
+  seed: 42

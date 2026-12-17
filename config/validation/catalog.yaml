@@ -16099,6 +16099,64 @@ cases:
     environment:
       OMP_NUM_THREADS: '1'
     model_paths: []
+- id: flowrdm-contracts
+  covers: [algorithm.flowrdm.contracts]
+  facets: [objective, distributed, runtime_state]
+  owners: [src/flow_factory/hparams/training_args/flowrdm.py, src/flow_factory/trainers/rl/flowrdm/objective.py]
+  command: [python3, -m, pytest, -q, tests/trainers/test_flowrdm.py, tests/distributed/test_flowrdm_input_vjp.py]
+  fixture: Analytic masked endpoint and MMD targets, config registry, and exact two-rank Gloo VJPs.
+  fixture_kind: synthetic
+  qa: Q0
+  backend: cpu
+  topology: {nodes: 1, ranks_per_node: 1, dp_replicate: 1, dp_shard: 1, tp: 1, cp: 1, ep: 1}
+  oracle:
+    kind: numerical
+    reward: varying
+    description: Check Gaussian gradients against autograd, the linear ART limit, calibration state and exact CP input gradients.
+  artifacts:
+  - examples/flowrdm/lora/sd3_5/geneval.yaml
+  - examples/flowrdm/lora/flux1/default.yaml
+  - examples/flowrdm/lora/qwen_image_edit_plus/default.yaml
+  - examples/flowrdm/lora/wan2_i2v/default.yaml
+  - examples/flowrdm/lora/ltx2_t2av/default.yaml
+  - tests/trainers/test_flowrdm.py
+  - tests/distributed/conftest.py
+  - tests/distributed/test_flowrdm_input_vjp.py
+  cost_seconds: 15
+  resources:
+    gpus: 0
+    packages: [pytest, torch, accelerate, diffusers, transformers, peft, numpy]
+    environment: {OMP_NUM_THREADS: '1', TOKENIZERS_PARALLELISM: 'false'}
+    model_paths: []
+- id: flowrdm-backbone-native
+  covers: [algorithm.flowrdm.native]
+  facets: [objective, parity, distributed, checkpoint, runtime_state]
+  owners: [src/flow_factory/trainers/rl/flowrdm/__init__.py, src/flow_factory/trainers/rl/flowrdm/backbone.py,
+           src/flow_factory/trainers/rl/velocity_replay.py, src/flow_factory/models/backbone_features.py]
+  command: [python3, -m, pytest, -q, -s, tests/distributed/test_flowrdm_native.py]
+  fixture: Native SD3.5 and rectangular FLUX.1, frozen backbone LoRA features and varying member rewards.
+  fixture_kind: model_structure
+  qa: Q2
+  backend: fsdp2
+  execution_capability: flowrdm-backbone-tp-cp-v1
+  topology: {nodes: 1, ranks_per_node: 8, dp_replicate: 1, dp_shard: 2, tp: 2, cp: 2, ep: 1}
+  oracle:
+    kind: numerical
+    reward: varying
+    description: Match per-rank backbone features and input VJPs against DP2, run native updates and resume SD3.5 exactly.
+  artifacts:
+  - tests/distributed/conftest.py
+  - tests/distributed/flux_sft_fixture.py
+  - tests/distributed/sd35_cp_fixture.py
+  - tests/distributed/test_flowrdm_native.py
+  - tests/distributed/test_model_preparation.py
+  - tests/distributed/wan_online_reward.py
+  cost_seconds: 240
+  resources:
+    gpus: 8
+    packages: [pytest, torch, accelerate, diffusers, transformers, peft, numpy, tokenizers, Pillow]
+    environment: {OMP_NUM_THREADS: '1', TOKENIZERS_PARALLELISM: 'false'}
+    model_paths: []
 - id: art-contracts
   covers:
   - algorithm.art.contracts
@@ -16286,6 +16344,7 @@ cases:
 - id: art-av-stream-native
   covers:
   - algorithm.art.av_stream
+  - algorithm.flowrdm.av_stream
   facets:
   - objective
   - trajectory
@@ -16301,8 +16360,8 @@ cases:
   - pytest
   - -q
   - tests/distributed/test_art_components.py
-  fixture: Native tiny LTX2/H3 joint AV, per-component directions, two cycles and ordered complete-group
-    stream versus drained FP32 updates.
+  fixture: Native tiny LTX2/H3 ART and LTX2 FlowRDM, per-component directions, two cycles and ordered
+    complete-group stream versus drained FP32 updates.
   fixture_kind: model_structure
   qa: Q2
   backend: ddp

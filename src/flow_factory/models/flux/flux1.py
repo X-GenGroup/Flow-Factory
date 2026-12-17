@@ -50,6 +50,11 @@ from ...utils.trajectory_collector import (
     create_trajectory_collector,
 )
 from ..abc import BaseAdapter
+from ..backbone_features import (
+    BackboneFeatureSurface,
+    TapRuntimeContext,
+    mmdit_double_block_stack,
+)
 from ..configured_image_output import (
     ConfiguredImageOutputAdapterMixin,
     EncodedImageTensor,
@@ -97,8 +102,32 @@ class Flux1Sample(T2ISample):
     img_ids: Optional[torch.Tensor] = None
 
 
+def _flux1_image_grid(ctx: TapRuntimeContext) -> Tuple[int, int]:
+    sample = ctx.samples[0]
+    height = getattr(sample, "height", None)
+    width = getattr(sample, "width", None)
+    if height is not None and width is not None:
+        token_stride = 2 * ctx.adapter.pipeline.vae_scale_factor
+        return int(height) // token_stride, int(width) // token_stride
+    img_ids = ctx.batch.get("img_ids")
+    if isinstance(img_ids, torch.Tensor) and img_ids.ndim >= 2:
+        coords = img_ids[0] if img_ids.ndim == 3 else img_ids
+        return int(coords[:, 1].max().item()) + 1, int(coords[:, 2].max().item()) + 1
+    raise ValueError("Flux1Adapter requires sample height/width or img_ids to resolve image grid")
+
+
 class Flux1Adapter(ConfiguredImageOutputAdapterMixin, BaseAdapter):
     """Concrete implementation for Flow Matching models (FLUX.1)."""
+
+    backbone_feature_surface = BackboneFeatureSurface(
+        stacks={
+            "double": mmdit_double_block_stack(image_grid=_flux1_image_grid),
+            "single": mmdit_double_block_stack(
+                attr_path="single_transformer_blocks", image_grid=_flux1_image_grid
+            ),
+        },
+        default_stack="double",
+    )
 
     sft_condition_dropout_policy = CAPTION_DROPOUT
     differentiable_decode_fields = ("image",)

@@ -1243,8 +1243,11 @@ def test_sensenova_evidence_requires_exact_capability_and_topology(plan, scope, 
         validator.validate_plan(plan)
 
 
-@pytest.mark.parametrize("capability", ["flux-refl-cp-v1", "ltx2-refl-cp-v1"])
-def test_refl_cp_evidence_requires_declared_eight_rank_numerical_case(plan, capability):
+@pytest.mark.parametrize(
+    "capability",
+    ["flux-refl-cp-v1", "ltx2-refl-cp-v1", "sd3-5-flowrdm-cp-v1", "flowrdm-backbone-tp-cp-v1"],
+)
+def test_reward_cp_evidence_requires_declared_eight_rank_numerical_case(plan, capability):
     case = plan["cases"][0]
     case.update(backend="fsdp2", qa="Q2", execution_capability=capability)
     case["topology"].update(ranks_per_node=8, dp_shard=2, tp=2, cp=2)

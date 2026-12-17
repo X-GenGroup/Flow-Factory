@@ -52,6 +52,16 @@ from ...utils.trajectory_collector import (
     create_trajectory_collector,
 )
 from ..abc import BaseAdapter
+from ..backbone_features import (
+    BackboneFeatureSurface,
+    BlockStackSpec,
+    CapturedTokens,
+    StreamSpec,
+    TapRuntimeContext,
+    attr_blocks_resolver,
+    select_output_tensor,
+    unwrap_component_root,
+)
 from ..configured_image_output import (
     ConfiguredImageOutputAdapterMixin,
     EncodedImageTensor,
@@ -82,9 +92,111 @@ class ZImageSample(T2ISample):
     # Obj var - no extra
 
 
+def _zimage_grid(ctx: TapRuntimeContext) -> Tuple[int, int]:
+    latent = ctx.state.components["latent"]
+    root = unwrap_component_root(ctx.adapter, "transformer")
+    patch_size = int(root.config.all_patch_size[0])
+    return int(latent.shape[-2]) // patch_size, int(latent.shape[-1]) // patch_size
+
+
+def _zimage_text_lengths(ctx: TapRuntimeContext, batch_size: int) -> List[int]:
+    prompts = ctx.batch.get("prompt_embeds")
+    if isinstance(prompts, list) and len(prompts) == batch_size:
+        return [int(p.shape[0]) for p in prompts]
+    if isinstance(prompts, torch.Tensor) and prompts.ndim == 3:
+        return [int(prompts.shape[1])] * batch_size
+    return []
+
+
+def _build_zimage_text_stream(
+    tokens: torch.Tensor,
+    ctx: TapRuntimeContext,
+    *,
+    offset: int,
+) -> CapturedTokens:
+    batch_size = tokens.shape[0]
+    lengths = _zimage_text_lengths(ctx, batch_size)
+    if not lengths:
+        return CapturedTokens(tokens=tokens[:, offset:], valid_mask=None, spatial_shape=None)
+    max_len = min(max(lengths), max(0, tokens.shape[1] - offset))
+    if max_len < 1:
+        raise ValueError(
+            f"Z-Image text stream slice empty: offset={offset}, total_tokens={tokens.shape[1]}"
+        )
+    sliced = tokens[:, offset : offset + max_len]
+    valid_mask = torch.zeros((batch_size, max_len), dtype=torch.bool, device=tokens.device)
+    for row, length in enumerate(lengths):
+        valid_mask[row, : min(length, max_len)] = True
+    return CapturedTokens(tokens=sliced, valid_mask=valid_mask, spatial_shape=None)
+
+
+def _build_zimage_backbone_surface() -> BackboneFeatureSurface:
+    seq_multi_of = 32
+
+    def build_image(tokens: torch.Tensor, ctx: TapRuntimeContext) -> CapturedTokens:
+        h, w = _zimage_grid(ctx)
+        ori_len = h * w
+        return CapturedTokens(tokens=tokens[:, :ori_len], valid_mask=None, spatial_shape=(h, w))
+
+    def build_unified_text(tokens: torch.Tensor, ctx: TapRuntimeContext) -> CapturedTokens:
+        h, w = _zimage_grid(ctx)
+        ori_len = h * w
+        padded_img_len = ori_len + ((-ori_len) % seq_multi_of)
+        return _build_zimage_text_stream(tokens, ctx, offset=padded_img_len)
+
+    return BackboneFeatureSurface(
+        stacks={
+            "layers": BlockStackSpec(
+                resolve_blocks=attr_blocks_resolver("transformer", "layers"),
+                streams={
+                    "image": StreamSpec(
+                        spatial_rank=2,
+                        select_raw=select_output_tensor(None),
+                        build=build_image,
+                    ),
+                    "text": StreamSpec(
+                        spatial_rank=0,
+                        select_raw=select_output_tensor(None),
+                        build=build_unified_text,
+                    ),
+                    "joint": StreamSpec(
+                        spatial_rank=0,
+                        select_raw=select_output_tensor(None),
+                        build=lambda tokens, _ctx: CapturedTokens(tokens=tokens),
+                    ),
+                },
+            ),
+            "noise_refiner": BlockStackSpec(
+                resolve_blocks=attr_blocks_resolver("transformer", "noise_refiner"),
+                streams={
+                    "image": StreamSpec(
+                        spatial_rank=2,
+                        select_raw=select_output_tensor(None),
+                        build=build_image,
+                        sharded_meshes=("tp",),
+                    )
+                },
+            ),
+            "context_refiner": BlockStackSpec(
+                resolve_blocks=attr_blocks_resolver("transformer", "context_refiner"),
+                streams={
+                    "text": StreamSpec(
+                        spatial_rank=0,
+                        select_raw=select_output_tensor(None),
+                        build=lambda tokens, ctx: _build_zimage_text_stream(tokens, ctx, offset=0),
+                        sharded_meshes=("tp",),
+                    )
+                },
+            ),
+        },
+        default_stack="layers",
+    )
+
+
 class ZImageAdapter(ConfiguredImageOutputAdapterMixin, BaseAdapter):
     """Adapt Z-Image for online generation and offline image targets."""
 
+    backbone_feature_surface = _build_zimage_backbone_surface()
     sft_condition_dropout_policy = CAPTION_DROPOUT
     differentiable_decode_fields = ("image",)
 
