@@ -42,6 +42,7 @@ from .itdm import ITDMTrainingArguments
 from .nft import NFTTrainingArguments
 from .offline_dpo import OfflineDPOTrainingArguments
 from .opd import DiffusionOPDTrainingArguments, TeacherConfig
+from .pyramid_flow import PyramidFlowTrainingArguments
 from .refl import ReFLTrainingArguments
 from .sft import SFTTrainingArguments
 from .tdm import TDMQuerySamplingPolicy, TDMTrainingArguments
@@ -72,6 +73,7 @@ __all__ = [
     "CRDTrainingArguments",
     "DiffusionOPDTrainingArguments",
     "SFTTrainingArguments",
+    "PyramidFlowTrainingArguments",
     "OfflineDPOTrainingArguments",
     "TeacherConfig",
     "get_training_args_class",

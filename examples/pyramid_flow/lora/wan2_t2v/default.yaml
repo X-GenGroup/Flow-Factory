@@ -1,0 +1,78 @@
+# Multi-scale Pyramid-Flow matching LoRA recipe on Wan2.1 T2V (rational 480p -> 720p jump).
+launcher: "accelerate"
+config_file: "config/deepspeed/deepspeed_zero2.yaml"
+num_processes: 8
+num_machines: 1
+mixed_precision: "bf16"
+
+data:
+  datasets:
+    - name: wan_t2v_demonstrations
+      dataset_dir: "dataset/wan22_ti2v5b_sft"
+      train:
+        weight: 1
+  enable_preprocess: true
+  preprocessing_batch_size: 1
+  dataloader_num_workers: 2
+  sampler_type: "auto"
+  cache_dir: "~/.cache/flow_factory/datasets"
+
+model:
+  model_name_or_path: "Wan-AI/Wan2.1-T2V-1.3B-Diffusers"
+  model_type: "wan2_t2v"
+  finetune_type: "lora"
+  lora_rank: 32
+  lora_alpha: 64
+  target_components: [transformer]
+  target_modules: "default"
+  resume_path: null
+  resume_type: null
+
+log:
+  run_name: "wan2_t2v_pyramid_flow_lora"
+  project: "Flow-Factory"
+  logging_backend: "none"
+  save_dir: "saves/"
+  save_freq: 1
+  save_model_only: false
+
+train:
+  trainer_type: "pyramid-flow"
+  max_epochs: 1
+  per_device_batch_size: 1
+  gradient_accumulation_steps: 2
+  transition_mode: "corrected_noise"
+  upsample_mode: "tight_frame"
+  stage_encoding_mode: "latent_resample"
+  condition_dropout: 0.1
+  frame_rate: 16.0
+  scale_schedule:
+    - height: 480
+      width: 832
+      num_frames: 49
+      sigma_start: 1.0
+      sigma_end: 0.5
+      num_steps: 15
+    - height: 720
+      width: 1248
+      num_frames: 49
+      sigma_start: "auto"
+      sigma_end: 0.0
+      num_steps: 20
+  ema_decay: 0.0
+  enable_gradient_checkpointing: true
+  seed: 42
+
+scheduler:
+  dynamics_type: "ODE"
+
+eval:
+  eval_freq: 0
+
+optimizers:
+  - name: default
+    learning_rate: 1.0e-5
+    weight_decay: 1.0e-4
+    betas: [0.9, 0.999]
+    eps: 1.0e-8
+    max_grad_norm: 1.0

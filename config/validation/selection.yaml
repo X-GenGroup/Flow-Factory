@@ -94,6 +94,14 @@ owners:
             tests/distributed/test_multiscale_models.py]
     requires: [model.multiscale.contracts, model.multiscale.core_models]
     reason: Multi-scale schedule types, generalized separable jump operators, and progressive sampling require CPU mathematical controls plus native CUDA execution across the 6 representative adapter families.
+  - paths: [src/flow_factory/hparams/training_args/pyramid_flow.py,
+            src/flow_factory/trainers/offline/pyramid_flow.py,
+            examples/pyramid_flow/**,
+            tests/trainers/test_pyramid_flow.py,
+            tests/distributed/test_pyramid_flow_native.py]
+    requires: [algorithm.pyramid_flow.contracts, algorithm.pyramid_flow.fsdp2_tp_cp,
+               optimization.full_output_backward, parallel.cp_contracts]
+    reason: Offline multi-scale Pyramid-Flow training requires CPU mathematical/config controls, full-output CP backward/capability checks, and 8-GPU FSDP2 TP/SP/CP training, pixel_encode, and exact-resume proofs.
   - paths: [src/flow_factory/trainers/rl/velocity_replay.py]
     requires: [algorithm.art.contracts, algorithm.art.flux_lifecycle, algorithm.art.wan_composition, algorithm.art.av_stream]
     reason: The shared replay loop also owns the previous ART execution contract.

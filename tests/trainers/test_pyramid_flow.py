@@ -1,0 +1,394 @@
+# Copyright 2026 Jayce-Ping
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Unit, mathematical, and config contracts for PyramidFlowTrainer."""
+
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+import yaml
+from PIL import Image
+
+from flow_factory.contracts import MediaType
+from flow_factory.data_utils.offline_dataset import DecodedMedia
+from flow_factory.hparams import Arguments, PyramidFlowTrainingArguments
+from flow_factory.models.ltx2.ltx2_t2av import LTX2_T2AV_Adapter
+from flow_factory.models.minimax_h3.adapters import MiniMaxH3T2VAAdapter
+from flow_factory.models.multiscale import (
+    JumpOperatorSpec,
+    ScaleGeometry,
+    ScaleSchedule,
+    ScaleStage,
+    get_separable_jump,
+    make_grid_multiscale_surface,
+)
+from flow_factory.samples import LatentState
+from flow_factory.trainers.common.flow_matching import flow_matching_per_sample_loss
+from flow_factory.trainers.offline.pyramid_flow import (
+    PyramidFlowTrainer,
+    build_pyramid_stage_training_batch,
+    resize_decoded_media_batch,
+)
+from flow_factory.trainers.registry import get_trainer_class
+
+
+def _grid_adapter(*, velocity_direction: str = "noise"):
+    from flow_factory.models.stable_diffusion.sd3_5 import SD3_5Adapter
+
+    adapter = object.__new__(SD3_5Adapter)
+    adapter.flow_velocity_direction = velocity_direction
+    adapter.trajectory_component_order = ("latent",)
+    adapter.multiscale_surface = make_grid_multiscale_surface(
+        vae_scale_attr="vae_scale_factor", spatial_multiple=16, token_stride=16
+    )
+    adapter.pipeline = SimpleNamespace(vae_scale_factor=8)
+    return adapter
+
+
+def test_pyramid_flow_registry_and_example_configs_parse_and_validate():
+    assert get_trainer_class("pyramid-flow") is PyramidFlowTrainer
+    examples_root = Path(__file__).resolve().parents[2] / "examples" / "pyramid_flow"
+    configs = sorted(examples_root.rglob("*.yaml"))
+    assert len(configs) == 3
+    for path in configs:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+        args = Arguments.from_dict(raw)
+        assert isinstance(args.training_args, PyramidFlowTrainingArguments)
+        assert args.training_args.requires_ref_model is False
+        PyramidFlowTrainer.validate_training_arguments_contract(args.training_args)
+
+
+def test_pyramid_flow_args_reject_illegal_operator_and_schedule_configs(tmp_path):
+    with pytest.raises(ValueError, match="beta is required"):
+        PyramidFlowTrainingArguments(upsample_mode="area_beta")
+    with pytest.raises(ValueError, match="only valid when"):
+        PyramidFlowTrainingArguments(upsample_mode="tight_frame", upsample_beta=0.5)
+    with pytest.raises(ValueError, match="stage_sampling_weights length"):
+        PyramidFlowTrainingArguments(stage_sampling_weights=(1.0,))
+    with pytest.raises(ValueError, match="transition_mode='corrected_noise'"):
+        PyramidFlowTrainingArguments(transition_mode="re_noise_x0")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="terminal stage sigma_end == 0.0"):
+        PyramidFlowTrainingArguments(
+            scale_schedule=[{"height": 64, "width": 64, "sigma_start": 1.0, "sigma_end": 0.1}]
+        )
+    with pytest.raises(ValueError, match="disagrees with scale_schedule"):
+        PyramidFlowTrainingArguments(
+            resolution=(128, 128),
+            scale_schedule=[{"height": 64, "width": 64, "sigma_start": 1.0, "sigma_end": 0.0}],
+        )
+    with pytest.raises(ValueError, match="spatial_multiple=16"):
+        Arguments.from_dict(
+            {
+                "model": {"model_type": "sd3-5", "model_name_or_path": "/tmp/stub"},
+                "train": {
+                    "trainer_type": "pyramid-flow",
+                    "scale_schedule": [
+                        {"height": 60, "width": 64, "sigma_start": 1.0, "sigma_end": 0.0}
+                    ],
+                },
+                "data": {
+                    "datasets": [
+                        {"name": "d", "dataset_dir": "dataset/sft_sd3_5", "train": {"weight": 1}}
+                    ]
+                },
+                "log": {"save_dir": str(tmp_path)},
+            }
+        )
+    with pytest.raises(ValueError, match="audio_clock='independent'"):
+        Arguments.from_dict(
+            {
+                "model": {"model_type": "ltx2_t2av", "model_name_or_path": "/tmp/stub"},
+                "train": {
+                    "trainer_type": "pyramid-flow",
+                    "audio_clock": "independent",
+                    "frame_rate": 24.0,
+                    "scale_schedule": [
+                        {
+                            "height": 64,
+                            "width": 64,
+                            "num_frames": 9,
+                            "sigma_start": 1.0,
+                            "sigma_end": 0.0,
+                        }
+                    ],
+                },
+                "data": {
+                    "datasets": [
+                        {"name": "d", "dataset_dir": "dataset/ltx2_av_sft", "train": {"weight": 1}}
+                    ]
+                },
+                "log": {"save_dir": str(tmp_path)},
+            }
+        )
+
+
+@pytest.mark.parametrize(
+    "upsample_mode,beta", [("area", None), ("tight_frame", None), ("area_beta", 0.5)]
+)
+@pytest.mark.parametrize("velocity_direction", ["noise", "data"])
+def test_pyramid_stage_endpoints_and_exact_ode_integration(upsample_mode, beta, velocity_direction):
+    # Rational 3/2x jump: 64 -> 96 (8x8 -> 12x12 latents).
+    adapter = _grid_adapter(velocity_direction=velocity_direction)
+    spec = JumpOperatorSpec(upsample=upsample_mode, beta=beta)
+    schedule = ScaleSchedule(
+        (
+            ScaleStage(
+                geometry=ScaleGeometry(64, 64),
+                sigma_start=1.0,
+                sigma_end=0.5,
+                transition="corrected_noise",
+                jump_spec=spec,
+            ),
+            ScaleStage(
+                geometry=ScaleGeometry(96, 96),
+                sigma_start="auto",
+                sigma_end=0.0,
+                transition="corrected_noise",
+                jump_spec=spec,
+            ),
+        )
+    )
+    torch.manual_seed(11)
+    x0_full = torch.randn(2, 4, 12, 12)
+    clean_state = LatentState({"latent": x0_full})
+
+    # Verify stage 1 straight-line ODE integrates from exact x_start (u=0) to exact x_end (u=1).
+    u_zero = torch.zeros(2)
+    u_one = torch.ones(2)
+    g1 = torch.Generator().manual_seed(99)
+    g2 = torch.Generator().manual_seed(99)
+    noised_start, times_start = build_pyramid_stage_training_batch(
+        adapter, clean_state, schedule, stage_index=1, local_u=u_zero, noise_generator=g1
+    )
+    noised_end, times_end = build_pyramid_stage_training_batch(
+        adapter, clean_state, schedule, stage_index=1, local_u=u_one, noise_generator=g2
+    )
+    x_start = noised_start.state
+    v_target = noised_start.target_velocity
+    v_target_2 = noised_end.target_velocity
+    # Velocity target is constant along the straight-line path for fixed noise.
+    torch.testing.assert_close(v_target.components["latent"], v_target_2.components["latent"])
+    # For 3/2x at exit=0.5, optimal sigma_start = 1.5*0.5 / (1 + 0.5*0.5) = 0.6.
+    torch.testing.assert_close(times_start.sigma["latent"], torch.full((2,), 0.6))
+    torch.testing.assert_close(times_end.sigma["latent"], torch.zeros(2))
+    # Euler step across the whole stage from sigma_start -> sigma_end recovers exact x_end == x0_full!
+    sign = 1.0 if velocity_direction == "noise" else -1.0
+    ds = 0.0 - 0.6
+    integrated = x_start.components["latent"] + sign * ds * v_target.components["latent"]
+    torch.testing.assert_close(integrated, x0_full, atol=1e-5, rtol=1e-5)
+
+    # Confirm blurred start anchor matches inference jump.up(down(x0)) identically (Lemma 4.1).
+    jump = get_separable_jump((8, 8), (12, 12), spec)
+    expected_blur = jump.up(jump.down(x0_full))
+    g3 = torch.Generator().manual_seed(99)
+    z = torch.randn(x0_full.shape, generator=g3)
+    torch.testing.assert_close(
+        x_start.components["latent"],
+        0.4 * expected_blur + 0.6 * z,
+        atol=1e-5,
+        rtol=1e-5,
+    )
+
+
+def test_pyramid_active_masks_isolate_conditioned_frames_and_use_adapter_reducer():
+    adapter = _grid_adapter()
+    schedule = ScaleSchedule(
+        (
+            ScaleStage(
+                geometry=ScaleGeometry(64, 64),
+                sigma_start=1.0,
+                sigma_end=0.5,
+                transition="corrected_noise",
+            ),
+            ScaleStage(
+                geometry=ScaleGeometry(128, 128),
+                sigma_start="auto",
+                sigma_end=0.0,
+                transition="corrected_noise",
+            ),
+        )
+    )
+    x0 = torch.randn(2, 4, 2, 16, 16)
+    mask = torch.ones(2, 1, 2, 16, 16, dtype=torch.bool)
+    mask[:, :, 0] = False  # frame 0 fixed clean condition
+    clean = LatentState({"latent": x0}, active_masks={"latent": mask})
+
+    noised, _ = build_pyramid_stage_training_batch(
+        adapter,
+        clean,
+        schedule,
+        stage_index=1,
+        local_u=torch.tensor([0.3, 0.7]),
+        noise_generator=torch.Generator().manual_seed(5),
+    )
+    # Fixed frame 0 stays clean x0 untouched.
+    torch.testing.assert_close(noised.state.components["latent"][:, :, 0], x0[:, :, 0])
+
+    # Canonical flow_matching_per_sample_loss masks frame 0 cleanly with zero gradient leak.
+    pred = torch.randn_like(x0, requires_grad=True)
+    loss = flow_matching_per_sample_loss(adapter, LatentState({"latent": pred}), noised).mean()
+    (grad,) = torch.autograd.grad(loss, pred)
+    assert torch.count_nonzero(grad[:, :, 0]) == 0
+    assert torch.count_nonzero(grad[:, :, 1]) > 0
+
+
+def test_resize_decoded_media_batch_handles_image_video_and_audio_cleanly():
+    img = Image.new("RGB", (96, 96), color=(100, 150, 200))
+    vid_arr = np.full((3, 96, 96, 3), 128, dtype=np.uint8)
+    audio_wav = torch.zeros(2, 1600)
+    batch = (
+        (DecodedMedia(type=MediaType.IMAGE, path="a.png", payload=img),),
+        (
+            DecodedMedia(type=MediaType.VIDEO, path="v.mp4", payload=vid_arr, fps=24.0),
+            DecodedMedia(type=MediaType.AUDIO, path="a.wav", payload=audio_wav, sample_rate=16000),
+        ),
+    )
+    resized = resize_decoded_media_batch(batch, ScaleGeometry(64, 48))
+    assert isinstance(resized, tuple) and len(resized) == 2
+    assert isinstance(resized[0][0], DecodedMedia)
+    assert isinstance(resized[0][0].payload, Image.Image)
+    assert resized[0][0].payload.size == (48, 64)
+    assert resized[1][0].payload.shape == (3, 64, 48, 3)
+    assert resized[1][0].fps == 24.0
+    assert resized[1][1].payload is audio_wav and resized[1][1].sample_rate == 16000
+
+    # Also verify pixel_encode clean_prev_state passes directly into stage-k jump anchor.
+    adapter = _grid_adapter()
+    schedule = ScaleSchedule(
+        (
+            ScaleStage(
+                geometry=ScaleGeometry(64, 64),
+                sigma_start=1.0,
+                sigma_end=0.5,
+                transition="corrected_noise",
+            ),
+            ScaleStage(
+                geometry=ScaleGeometry(128, 128),
+                sigma_start="auto",
+                sigma_end=0.0,
+                transition="corrected_noise",
+            ),
+        )
+    )
+    clean_k = LatentState({"latent": torch.ones(1, 4, 16, 16)})
+    clean_prev = LatentState({"latent": torch.full((1, 4, 8, 8), 5.0)})
+    noised_px, _ = build_pyramid_stage_training_batch(
+        adapter,
+        clean_k,
+        schedule,
+        stage_index=1,
+        local_u=torch.zeros(1),
+        noise_generator=torch.Generator().manual_seed(7),
+        clean_prev_state=clean_prev,
+    )
+    z = torch.randn((1, 4, 16, 16), generator=torch.Generator().manual_seed(7))
+    # For 2x at exit=0.5: optimal sigma_start = 2*0.5 / (1 + 1*0.5) = 2/3.
+    expected_start = (1.0 - 2.0 / 3.0) * torch.full((1, 4, 16, 16), 5.0) + (2.0 / 3.0) * z
+    torch.testing.assert_close(
+        noised_px.state.components["latent"], expected_start, atol=1e-5, rtol=1e-5
+    )
+
+
+def test_pyramid_audio_video_mixed_and_shared_clocks():
+    # LTX-2 defaults to shared clock (audio_clock='auto' -> shared); independent raises fail-fast.
+    ltx_stub = SimpleNamespace(
+        flow_velocity_direction="noise",
+        multiscale_surface=LTX2_T2AV_Adapter.multiscale_surface,
+        pipeline=SimpleNamespace(
+            vae_spatial_compression_ratio=32,
+            vae_temporal_compression_ratio=8,
+            transformer_spatial_patch_size=1,
+            transformer_temporal_patch_size=1,
+            _unpack_latents=lambda x, f, h, w, ps, pt: x.view(x.shape[0], f, h, w, -1).permute(
+                0, 4, 1, 2, 3
+            ),
+            _pack_latents=lambda x, ps, pt: x.permute(0, 2, 3, 4, 1).reshape(
+                x.shape[0], -1, x.shape[1]
+            ),
+        ),
+    )
+    ltx_sched = ScaleSchedule(
+        (
+            ScaleStage(
+                geometry=ScaleGeometry(64, 64, num_frames=9),
+                sigma_start=1.0,
+                sigma_end=0.5,
+                transition="corrected_noise",
+            ),
+            ScaleStage(
+                geometry=ScaleGeometry(128, 128, num_frames=9),
+                sigma_start="auto",
+                sigma_end=0.0,
+                transition="corrected_noise",
+            ),
+        )
+    )
+    ltx_clean = LatentState({"video": torch.randn(1, 2 * 4 * 4, 4), "audio": torch.randn(1, 6, 8)})
+    _, times_shared = build_pyramid_stage_training_batch(
+        ltx_stub,
+        ltx_clean,
+        ltx_sched,
+        stage_index=1,
+        local_u=torch.tensor([0.5]),
+        audio_u=torch.tensor([0.2]),
+        audio_clock="auto",
+    )
+    torch.testing.assert_close(times_shared.sigma["video"], times_shared.sigma["audio"])
+    with pytest.raises(ValueError, match="does not support independent non-spatial timesteps"):
+        build_pyramid_stage_training_batch(
+            ltx_stub,
+            ltx_clean,
+            ltx_sched,
+            stage_index=1,
+            local_u=torch.tensor([0.5]),
+            audio_clock="independent",
+        )
+
+    # MiniMax H3 supports independent audio clock natively.
+    h3_stub = SimpleNamespace(
+        flow_velocity_direction="data",
+        multiscale_surface=MiniMaxH3T2VAAdapter.multiscale_surface,
+        pipeline=SimpleNamespace(vae_spatial_compression_ratio=16),
+    )
+    h3_sched = ScaleSchedule(
+        (
+            ScaleStage(
+                geometry=ScaleGeometry(64, 64),
+                sigma_start=1.0,
+                sigma_end=0.5,
+                transition="corrected_noise",
+            ),
+            ScaleStage(
+                geometry=ScaleGeometry(128, 128),
+                sigma_start="auto",
+                sigma_end=0.0,
+                transition="corrected_noise",
+            ),
+        )
+    )
+    h3_clean = LatentState({"video": torch.randn(1, 2 * 4 * 4, 96), "audio": torch.randn(1, 5, 16)})
+    _, times_indep = build_pyramid_stage_training_batch(
+        h3_stub,
+        h3_clean,
+        h3_sched,
+        stage_index=1,
+        local_u=torch.tensor([0.5]),
+        audio_u=torch.tensor([0.2]),
+        audio_clock="auto",
+    )
+    assert times_indep.sigma["video"].item() == pytest.approx(1.0 / 3.0, abs=1e-5)
+    assert times_indep.sigma["audio"].item() == pytest.approx(0.8, abs=1e-5)

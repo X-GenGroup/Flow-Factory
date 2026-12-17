@@ -445,9 +445,36 @@ def test_itdm_replays_the_same_perturbations_across_roles_and_model_peers():
 def _case(name, monkeypatch):
     """Build real objective entry points; new registry entries must supply a case."""
     metrics = defaultdict(list)
-    if name in {"sft", "offline-dpo"}:
+    if name in {"sft", "offline-dpo", "pyramid-flow"}:
         trainer, adapter, windows = offline._trainer(get_trainer_class(name), [False, True])
-        batch = offline._batch("demonstration" if name == "sft" else "preference")
+        if name == "pyramid-flow":
+            from flow_factory.hparams import PyramidFlowTrainingArguments
+            from flow_factory.models.multiscale import (
+                MultiScaleSurface,
+                ScaleGeometry,
+                ScaleStage,
+            )
+
+            adapter.multiscale_surface = MultiScaleSurface(
+                spatial_components=("latent",),
+                apply_spatial_transform=lambda _a, s, _g0, _g1, _fn: s,
+                build_scale_forward_context=lambda _a, b, _g: b,
+                validate_scale_geometry=lambda *_args: None,
+                resolve_latent_grid=lambda _a, g: (g.height, g.width),
+            )
+            trainer.training_args = PyramidFlowTrainingArguments(
+                scale_schedule=(
+                    ScaleStage(
+                        geometry=ScaleGeometry(8, 8),
+                        sigma_start=1.0,
+                        sigma_end=0.0,
+                        transition="corrected_noise",
+                    ),
+                ),
+                condition_dropout=0.0,
+            )
+            trainer.sft_policy = SimpleNamespace(cached_empty_caption=True)
+        batch = offline._batch("preference" if name == "offline-dpo" else "demonstration")
 
         def run():
             trainer.optimize_batch(batch)
