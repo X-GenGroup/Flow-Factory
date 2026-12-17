@@ -179,7 +179,7 @@ class BackboneTapConfig:
         """Parse one tap specification from a YAML/JSON mapping."""
         if not isinstance(raw, Mapping):
             raise TypeError(
-                f"expected mapping for flowrdm_backbone_taps entry, received "
+                f"expected mapping for backbone_taps entry, received "
                 f"{type(raw).__name__}: {raw!r}"
             )
         unknown = sorted(set(raw) - _TAP_CONFIG_KEYS)
@@ -207,12 +207,12 @@ class BackboneTapConfig:
 
 
 def _coerce_backbone_taps(raw: Any) -> tuple[BackboneTapConfig, ...]:
-    """Parse ``flowrdm_backbone_taps`` from YAML lists, tuples, or configs."""
+    """Parse ``backbone_taps`` from YAML lists, tuples, or configs."""
     if raw is None:
         return ()
     if isinstance(raw, (str, bytes)) or not isinstance(raw, (list, tuple)):
         raise TypeError(
-            "expected list or tuple of tap mappings for flowrdm_backbone_taps, "
+            "expected list or tuple of tap mappings for backbone_taps, "
             f"received {type(raw).__name__}: {raw!r}"
         )
     parsed: list[BackboneTapConfig] = []
@@ -223,7 +223,7 @@ def _coerce_backbone_taps(raw: Any) -> tuple[BackboneTapConfig, ...]:
             parsed.append(BackboneTapConfig.from_dict(entry))
         else:
             raise TypeError(
-                f"expected BackboneTapConfig or mapping at flowrdm_backbone_taps[{index}], "
+                f"expected BackboneTapConfig or mapping at backbone_taps[{index}], "
                 f"received {type(entry).__name__}: {entry!r}"
             )
     return tuple(parsed)
@@ -241,53 +241,49 @@ class FlowRDMTrainingArguments(TrainingArguments):
     gradient_step_per_epoch: int = 2
     global_std: bool = False
     advantage_aggregation: Literal["sum", "gdpo"] = "sum"
-    flowrdm_kernel: Literal["gaussian", "linear"] = "gaussian"
-    flowrdm_latent_weight: float = 1.0
-    flowrdm_backbone_taps: tuple[BackboneTapConfig, ...] = field(default_factory=tuple)
-    flowrdm_feature_normalization: Literal["joint", "per_tap"] = "joint"
-    flowrdm_bandwidth_multiplier: float = 0.5
-    flowrdm_guidance_scale: float = 1.0
-    flowrdm_kl_threshold: float = 1e-5
-    flowrdm_reference_noise_level: float = 0.8
-    flowrdm_feature_batch_size: int = 2
-    flowrdm_restore_zero_signal: bool = False
+    kernel: Literal["gaussian", "linear"] = "gaussian"
+    latent_weight: float = 1.0
+    backbone_taps: tuple[BackboneTapConfig, ...] = field(default_factory=tuple)
+    feature_normalization: Literal["joint", "per_tap"] = "joint"
+    bandwidth_multiplier: float = 0.5
+    endpoint_guidance_scale: float = 1.0
+    kl_threshold: float = 1e-5
+    reference_noise_level: float = 0.8
+    feature_batch_size: int | None = None
 
     @property
     def requires_ref_model(self) -> bool:
         """Declare the frozen base weights whenever backbone taps are configured."""
-        return bool(self.flowrdm_backbone_taps)
+        return bool(self.backbone_taps)
 
     def __post_init__(self) -> None:
         if self.trainer_type != "flowrdm":
             raise ValueError("FlowRDMTrainingArguments requires trainer_type='flowrdm'")
         if type(self.group_size) is not int or self.group_size < 2:
             raise ValueError(f"FlowRDM requires group_size >= 2, received {self.group_size!r}")
-        if self.flowrdm_kernel not in {"gaussian", "linear"}:
-            raise ValueError(f"Invalid FlowRDM kernel {self.flowrdm_kernel!r}")
-        self.flowrdm_latent_weight = _require_real(
-            self.flowrdm_latent_weight, "flowrdm_latent_weight"
-        )
-        if self.flowrdm_latent_weight < 0.0:
+        if self.kernel not in {"gaussian", "linear"}:
+            raise ValueError(f"Invalid FlowRDM kernel {self.kernel!r}")
+        self.latent_weight = _require_real(self.latent_weight, "latent_weight")
+        if self.latent_weight < 0.0:
+            raise ValueError(f"latent_weight must be >= 0, received {self.latent_weight!r}")
+        self.backbone_taps = _coerce_backbone_taps(self.backbone_taps)
+        if self.latent_weight == 0.0 and not self.backbone_taps:
             raise ValueError(
-                f"flowrdm_latent_weight must be >= 0, received {self.flowrdm_latent_weight!r}"
+                "FlowRDM requires at least one representation: set latent_weight > 0 "
+                "or provide one or more entries in backbone_taps"
             )
-        self.flowrdm_backbone_taps = _coerce_backbone_taps(self.flowrdm_backbone_taps)
-        if self.flowrdm_latent_weight == 0.0 and not self.flowrdm_backbone_taps:
+        if self.feature_normalization not in {"joint", "per_tap"}:
             raise ValueError(
-                "FlowRDM requires at least one representation: set flowrdm_latent_weight > 0 "
-                "or provide one or more entries in flowrdm_backbone_taps"
-            )
-        if self.flowrdm_feature_normalization not in {"joint", "per_tap"}:
-            raise ValueError(
-                f"Invalid flowrdm_feature_normalization {self.flowrdm_feature_normalization!r}; "
+                f"Invalid feature_normalization {self.feature_normalization!r}; "
                 "expected 'joint' or 'per_tap'"
             )
-        _require_positive_int(self.flowrdm_feature_batch_size, "flowrdm_feature_batch_size")
+        if self.feature_batch_size is not None:
+            _require_positive_int(self.feature_batch_size, "feature_batch_size")
         for name in (
-            "flowrdm_bandwidth_multiplier",
-            "flowrdm_guidance_scale",
-            "flowrdm_kl_threshold",
-            "flowrdm_reference_noise_level",
+            "bandwidth_multiplier",
+            "endpoint_guidance_scale",
+            "kl_threshold",
+            "reference_noise_level",
         ):
             value = _require_real(getattr(self, name), name)
             if value <= 0.0:
@@ -302,13 +298,13 @@ class FlowRDMTrainingArguments(TrainingArguments):
         if args.acceleration_args.rollout:
             raise ValueError("FlowRDM requires identical rollout and replay model forwards")
         args.scheduler_args.validate_replay_selection(self.num_inference_steps)
-        if self.flowrdm_backbone_taps:
+        if self.backbone_taps:
             # Circular import guard: models.abc imports hparams at module load time.
             from ...models.backbone_features import validate_backbone_taps_for_adapter_class
             from ...models.registry import get_model_adapter_class
 
             adapter_cls = get_model_adapter_class(args.model_args.model_type)
-            validate_backbone_taps_for_adapter_class(adapter_cls, self.flowrdm_backbone_taps)
+            validate_backbone_taps_for_adapter_class(adapter_cls, self.backbone_taps)
 
     def get_num_train_timesteps(self, args: "Arguments") -> int:
         return args.scheduler_args.get_num_replay_steps(self.num_inference_steps)

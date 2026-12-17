@@ -35,9 +35,10 @@ MODELS = {
 
 TAPS_BY_FAMILY = {
     "sd35": {
-        "flowrdm_latent_weight": 1.0 / 3.0,
-        "flowrdm_feature_normalization": "joint",
-        "flowrdm_backbone_taps": [
+        "latent_weight": 1.0 / 3.0,
+        "feature_normalization": "joint",
+        "feature_batch_size": 2,
+        "backbone_taps": [
             {
                 "stream": "text",
                 "layer": 0,
@@ -48,9 +49,10 @@ TAPS_BY_FAMILY = {
         ],
     },
     "flux": {
-        "flowrdm_latent_weight": 0.0,
-        "flowrdm_feature_normalization": "per_tap",
-        "flowrdm_backbone_taps": [
+        "latent_weight": 0.0,
+        "feature_normalization": "per_tap",
+        "feature_batch_size": 2,
+        "backbone_taps": [
             {
                 "stack": "double",
                 "stream": "image",

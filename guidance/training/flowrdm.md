@@ -5,9 +5,9 @@ samples to a reward-weighted version of the same group. The kernel assigns a
 direction to each sample. The trainer then regresses against the cached rollout
 velocity shifted by that direction.
 
-Select `train.trainer_type: flowrdm`. By default (`flowrdm_latent_weight: 1.0`,
-`flowrdm_backbone_taps: []`), FlowRDM uses each adapter's terminal latent
-components with the Gaussian kernel. Setting `flowrdm_kernel: linear` recovers
+Select `train.trainer_type: flowrdm`. By default (`latent_weight: 1.0`,
+`backbone_taps: []`), FlowRDM uses each adapter's terminal latent
+components with the Gaussian kernel. Setting `kernel: linear` recovers
 the shared ART direction on latents.
 
 ## Composable Backbone Feature Taps
@@ -15,15 +15,22 @@ the shared ART direction on latents.
 Every registered model adapter declares a `BackboneFeatureSurface` describing
 its hookable block stacks, semantic streams, active/padding masks, spatial grid
 geometry, and TP/SP/CP sharding. Users compose any mix of latent and frozen
-backbone features directly in YAML via three fields:
+backbone features directly in YAML:
 
-- `train.flowrdm_latent_weight` (default `1.0`): relative weight of the terminal
+- `train.latent_weight` (default `1.0`): relative weight of the terminal
   latent direction (`0.0` disables latent matching).
-- `train.flowrdm_feature_normalization` (`joint` | `per_tap`, default `joint`):
+- `train.feature_normalization` (`joint` | `per_tap`, default `joint`):
   `joint` sums weighted tap VJPs before normalizing once (SD3.5 recipe);
   `per_tap` normalizes each tap's VJP independently before weighted summation
   (FLUX.1 recipe).
-- `train.flowrdm_backbone_taps`: list of tap objects, each specifying:
+- `train.feature_batch_size` (default `null`): optional micro-batch cap for
+  frozen feature/VJP passes; when omitted, follows `per_device_batch_size`
+  (automatically bounded by adapter and CP limits).
+- `train.endpoint_guidance_scale` (`1.0`), `train.kl_threshold` (`1e-5`),
+  `train.reference_noise_level` (`0.8`), `train.bandwidth_multiplier` (`0.5`):
+  velocity-replay guidance, virtual Flow-SDE trust-region controls, and
+  Gaussian kernel bandwidth multiplier.
+- `train.backbone_taps`: list of tap objects, each specifying:
   - `stream`: semantic stream (`image`, `text`, `video`, `audio`, `reference`, `joint`).
   - `layer` (exact integer index, negative allowed) **or** `depth` (relative
     fraction in `[0.0, 1.0]`, resolved to `round(depth * (num_layers - 1))`).
@@ -78,7 +85,7 @@ replica and stored in exact-state checkpoints along with the resolved tap plan.
 
 - [SD3.5 GenEval](../../examples/flowrdm/lora/sd3_5/geneval.yaml) — official
   Table 1 budget (48 groups × 24 images, 2 updates/epoch) with 3 text-stream
-  taps (`layer: 6/8/12`, `sigma: 0.65/0.50/0.80`) and `flowrdm_latent_weight: 1/3`.
+  taps (`layer: 6/8/12`, `sigma: 0.65/0.50/0.80`) and `latent_weight: 1/3`.
 - [FLUX.1](../../examples/flowrdm/lora/flux1/default.yaml) — official pooled
   image-stream recipe (`layer: 8/12`, `sigma: 0.50`, `adaptive_grid: 16`, `per_tap`).
 - [Qwen-Image-Edit-Plus](../../examples/flowrdm/lora/qwen_image_edit_plus/default.yaml)

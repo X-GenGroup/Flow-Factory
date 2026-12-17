@@ -100,7 +100,6 @@ def art_objective(
     reference_noise_level: float,
     epsilon: float,
     active_mask: torch.Tensor | None = None,
-    restore_zero_signal: bool = False,
 ) -> dict[str, torch.Tensor]:
     """Compute sigma-weighted MSE and a detached, direction-aware ODE trust mask.
 
@@ -136,8 +135,7 @@ def art_objective(
     coefficient = torch.where(initial, delta, delta * (1 + 0.5 * noise2))
     kl = coefficient.square() * energy / (2 * variance.clamp_min(epsilon**2))
     active = _mean(g.square(), active_mask) > 0
-    masked = (kl >= kl_threshold) & (alignment > 0)
-    keep = ((active & ~masked) | (~active & restore_zero_signal)).detach()
+    keep = (active & ~((kl >= kl_threshold) & (alignment > 0))).detach()
     mse = s * _mean(residual.square(), active_mask)
     return {
         "per_sample_loss": torch.where(keep, mse, 0.0),

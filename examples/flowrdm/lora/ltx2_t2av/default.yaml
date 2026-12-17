@@ -51,9 +51,9 @@ train:
   advantage_aggregation: sum
   # Joint video + audio taps share a single forward pass at sigma=0.50 and pull VJP
   # directions back to both video and audio latent endpoints simultaneously.
-  flowrdm_latent_weight: 0.5
-  flowrdm_feature_normalization: per_tap  # Options: joint, per_tap
-  flowrdm_backbone_taps:
+  latent_weight: 0.5
+  feature_normalization: per_tap  # Options: joint, per_tap
+  backbone_taps:
     - stream: video
       depth: 0.35
       sigma: 0.50
@@ -64,11 +64,10 @@ train:
       sigma: 0.50
       pool: mean
       layer_norm: true
-  flowrdm_bandwidth_multiplier: 0.5
-  flowrdm_guidance_scale: 1.0
-  flowrdm_kl_threshold: 1.0e-05
-  flowrdm_reference_noise_level: 0.8
-  flowrdm_feature_batch_size: 1
+  bandwidth_multiplier: 0.5
+  endpoint_guidance_scale: 1.0
+  kl_threshold: 1.0e-05
+  reference_noise_level: 0.8
   ema_decay: 0.0
   seed: 42
 

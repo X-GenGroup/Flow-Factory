@@ -276,19 +276,19 @@ def validate_backbone_taps_for_adapter_class(
     if not isinstance(surface, BackboneFeatureSurface):
         raise ValueError(
             f"{adapter_cls.__name__} does not declare a backbone_feature_surface; "
-            "leave train.flowrdm_backbone_taps empty to use latent representation"
+            "leave train.backbone_taps empty to use latent representation"
         )
     for index, tap in enumerate(taps):
         stack_name = tap.stack or surface.default_stack
         if stack_name not in surface.stacks:
             raise ValueError(
-                f"flowrdm_backbone_taps[{index}] requested unknown stack {stack_name!r} for "
+                f"backbone_taps[{index}] requested unknown stack {stack_name!r} for "
                 f"{adapter_cls.__name__}; available stacks are {sorted(surface.stacks)}"
             )
         stack_spec = surface.stacks[stack_name]
         if tap.stream not in stack_spec.streams:
             raise ValueError(
-                f"flowrdm_backbone_taps[{index}] requested unknown stream {tap.stream!r} on "
+                f"backbone_taps[{index}] requested unknown stream {tap.stream!r} on "
                 f"{adapter_cls.__name__} stack {stack_name!r}; available streams are "
                 f"{sorted(stack_spec.streams)}"
             )
@@ -296,13 +296,13 @@ def validate_backbone_taps_for_adapter_class(
         if tap.pool == "adaptive_grid":
             if stream_spec.spatial_rank == 0:
                 raise ValueError(
-                    f"flowrdm_backbone_taps[{index}] requested pool='adaptive_grid' on "
+                    f"backbone_taps[{index}] requested pool='adaptive_grid' on "
                     f"non-spatial stream {tap.stream!r} (spatial_rank=0) of "
                     f"{adapter_cls.__name__}.{stack_name}; use pool='none' or pool='mean'"
                 )
             if isinstance(tap.grid, tuple) and len(tap.grid) != stream_spec.spatial_rank:
                 raise ValueError(
-                    f"flowrdm_backbone_taps[{index}] grid {tap.grid!r} has length "
+                    f"backbone_taps[{index}] grid {tap.grid!r} has length "
                     f"{len(tap.grid)}, expected {stream_spec.spatial_rank} for stream "
                     f"{tap.stream!r} of {adapter_cls.__name__}.{stack_name}"
                 )
@@ -344,7 +344,7 @@ def resolve_backbone_taps(
             block_index = tap.layer if tap.layer >= 0 else num_layers + tap.layer
             if not (0 <= block_index < num_layers):
                 raise ValueError(
-                    f"flowrdm_backbone_taps[{index}] layer {tap.layer} is out of range for "
+                    f"backbone_taps[{index}] layer {tap.layer} is out of range for "
                     f"{type(adapter).__name__} stack {stack_name!r} with {num_layers} blocks "
                     f"(valid indices: [{-num_layers}, {num_layers - 1}])"
                 )

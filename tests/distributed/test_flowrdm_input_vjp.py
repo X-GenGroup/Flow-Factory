@@ -85,9 +85,10 @@ def _worker(rank, store_path, result_dir, _options):
             no_sync=nullcontext,
         )
         training_args = SimpleNamespace(
-            flowrdm_feature_batch_size=2,
-            flowrdm_feature_normalization="joint",
-            flowrdm_backbone_taps=tuple(t.config for t in resolved_taps),
+            per_device_batch_size=2,
+            feature_batch_size=None,
+            feature_normalization="joint",
+            backbone_taps=tuple(t.config for t in resolved_taps),
         )
         trainer = SimpleNamespace(
             adapter=adapter,
@@ -116,7 +117,7 @@ def _worker(rank, store_path, result_dir, _options):
         }
         with patch.object(backbone, "_feature_pass", feature_pass):
             for mode in ("joint", "per_tap"):
-                training_args.flowrdm_feature_normalization = mode
+                training_args.feature_normalization = mode
                 actual = backbone.pull_back_backbone(
                     trainer, [None, None], state, directions, resolved_taps
                 )

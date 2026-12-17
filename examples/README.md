@@ -131,7 +131,7 @@ T2VA default scores with the `clap` and `imagebind` rewards, and FL2VA and Ref2V
 
 ## FlowRDM examples
 
-- [`sd3-5` GenEval Table 1 recipe](flowrdm/lora/sd3_5/geneval.yaml) — 3 frozen text-stream taps + terminal latent (`flowrdm_latent_weight: 1/3`, `joint`).
+- [`sd3-5` GenEval Table 1 recipe](flowrdm/lora/sd3_5/geneval.yaml) — 3 frozen text-stream taps + terminal latent (`latent_weight: 1/3`, `joint`).
 - [`flux1` pooled image recipe](flowrdm/lora/flux1/default.yaml) — 2 double-block image taps with `adaptive_grid: 16` (`per_tap`).
 - [`qwen-image-edit-plus` multi-reference recipe](flowrdm/lora/qwen_image_edit_plus/default.yaml) — relative-depth target `image` + masked `text` + optional `reference` ablation.
 - [`wan2_i2v` video recipe](flowrdm/lora/wan2_i2v/default.yaml) — 3D spatiotemporal `adaptive_grid` with automatic `boundary_ratio` routing and first-frame masking.

@@ -121,7 +121,12 @@ def _slice_batch(
 
 def _chunks(trainer: Any, samples: Sequence[BaseSample], state: LatentState):
     """Yield bounded micro-chunks obeying user, adapter, and CP batch ceilings."""
-    size = trainer.training_args.flowrdm_feature_batch_size
+    configured = trainer.training_args.feature_batch_size
+    size = (
+        configured
+        if configured is not None
+        else getattr(trainer.training_args, "per_device_batch_size", 1)
+    )
     surface = getattr(trainer.adapter, "backbone_feature_surface", None)
     if surface is not None and surface.max_forward_batch_size is not None:
         size = min(size, surface.max_forward_batch_size)
@@ -468,7 +473,7 @@ def collect_backbone_features(
     taps = (
         tuple(resolved_taps)
         if resolved_taps is not None
-        else resolve_backbone_taps(trainer.adapter, trainer.training_args.flowrdm_backbone_taps)
+        else resolve_backbone_taps(trainer.adapter, trainer.training_args.backbone_taps)
     )
     if not taps:
         return {}
@@ -494,7 +499,7 @@ def pull_back_backbone(
     taps = (
         tuple(resolved_taps)
         if resolved_taps is not None
-        else resolve_backbone_taps(trainer.adapter, trainer.training_args.flowrdm_backbone_taps)
+        else resolve_backbone_taps(trainer.adapter, trainer.training_args.backbone_taps)
     )
     if not taps:
         return {}
@@ -519,7 +524,7 @@ def pull_back_backbone(
             dist.all_reduce(value, group=cp_group)
         return value.cpu()
 
-    separate = trainer.training_args.flowrdm_feature_normalization == "per_tap"
+    separate = trainer.training_args.feature_normalization == "per_tap"
     per_tap_chunks: dict[str, dict[str, list[torch.Tensor]]] = {
         tap.name: {comp: [] for comp in component_names} for tap in taps
     }

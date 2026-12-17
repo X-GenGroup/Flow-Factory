@@ -43,9 +43,9 @@ train:
   global_std: false
   advantage_aggregation: sum
   # Official FLUX.1 representation: two adaptive-pooled double-block image taps, normalized per tap.
-  flowrdm_latent_weight: 0.0
-  flowrdm_feature_normalization: per_tap  # Options: joint, per_tap
-  flowrdm_backbone_taps:
+  latent_weight: 0.0
+  feature_normalization: per_tap  # Options: joint, per_tap
+  backbone_taps:
     - stack: double
       stream: image
       layer: 8
@@ -58,10 +58,11 @@ train:
       sigma: 0.50
       pool: adaptive_grid
       grid: 16
-  flowrdm_bandwidth_multiplier: 0.5
-  flowrdm_guidance_scale: 1.0
-  flowrdm_kl_threshold: 1.0e-05
-  flowrdm_reference_noise_level: 0.8
+  feature_batch_size: 2
+  bandwidth_multiplier: 0.5
+  endpoint_guidance_scale: 1.0
+  kl_threshold: 1.0e-05
+  reference_noise_level: 0.8
   ema_decay: 0.0
   seed: 42
 

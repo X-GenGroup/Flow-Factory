@@ -111,7 +111,6 @@ def optimize_velocity_replay(
     *,
     metric_prefix: str,
     velocity_sign: float,
-    restore_zero_signal: bool = False,
 ) -> tuple[int, dict]:
     """Run the same cached-velocity replay and gradient windows for ART and FlowRDM."""
     adapter = trainer.adapter
@@ -164,7 +163,6 @@ def optimize_velocity_replay(
                         reference_noise_level=settings.reference_noise_level,
                         epsilon=settings.epsilon,
                         active_mask=mask,
-                        restore_zero_signal=restore_zero_signal,
                     )
                     component_losses.append(terms["per_sample_loss"])
                     loss_info[f"{metric_prefix}_keep_fraction/{name}"].append(

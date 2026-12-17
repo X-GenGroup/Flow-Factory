@@ -47,9 +47,9 @@ train:
   advantage_aggregation: sum
   # Target-only image tokens + masked text tokens (prompt_embeds_mask applied automatically) + latent.
   # Relative depths (0.0..1.0) map automatically to any transformer depth.
-  flowrdm_latent_weight: 0.3333333333333333
-  flowrdm_feature_normalization: per_tap  # Options: joint, per_tap
-  flowrdm_backbone_taps:
+  latent_weight: 0.3333333333333333
+  feature_normalization: per_tap  # Options: joint, per_tap
+  backbone_taps:
     - stream: image
       depth: 0.25
       sigma: 0.50
@@ -71,11 +71,10 @@ train:
     #   sigma: 0.50
     #   pool: mean
     #   weight: 0.5
-  flowrdm_bandwidth_multiplier: 0.5
-  flowrdm_guidance_scale: 1.0
-  flowrdm_kl_threshold: 1.0e-05
-  flowrdm_reference_noise_level: 0.8
-  flowrdm_feature_batch_size: 1
+  bandwidth_multiplier: 0.5
+  endpoint_guidance_scale: 1.0
+  kl_threshold: 1.0e-05
+  reference_noise_level: 0.8
   ema_decay: 0.0
   seed: 42
 

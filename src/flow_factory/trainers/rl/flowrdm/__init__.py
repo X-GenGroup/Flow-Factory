@@ -74,11 +74,7 @@ class FlowRDMTrainer(BaseTrainer):
     runtime_child_names = ("flowrdm_bandwidth",)
 
     def _algorithm_runtime_child_names(self):
-        return (
-            type(self).runtime_child_names
-            if self.training_args.flowrdm_kernel == "gaussian"
-            else ()
-        )
+        return type(self).runtime_child_names if self.training_args.kernel == "gaussian" else ()
 
     def _initialize_snapshots(self) -> None:
         self._flowrdm_bandwidth = BandwidthState()
@@ -88,7 +84,7 @@ class FlowRDMTrainer(BaseTrainer):
 
     def _get_resolved_backbone_taps(self) -> tuple[ResolvedBackboneTap, ...]:
         """Return resolved taps lazily so lightweight test harnesses stay valid."""
-        configured = self.training_args.flowrdm_backbone_taps
+        configured = self.training_args.backbone_taps
         if not configured:
             return ()
         resolved = getattr(self, "_resolved_backbone_taps", ())
@@ -98,21 +94,21 @@ class FlowRDMTrainer(BaseTrainer):
         return resolved
 
     def _validate_paradigm_dynamics(self):
-        if self.training_args.flowrdm_backbone_taps:
+        if self.training_args.backbone_taps:
             self._resolved_backbone_taps = resolve_backbone_taps(
-                self.adapter, self.training_args.flowrdm_backbone_taps
+                self.adapter, self.training_args.backbone_taps
             )
 
     def runtime_execution_identity_payload(self) -> dict:
         payload = {
             **super().runtime_execution_identity_payload(),
             **velocity_replay_identity(self.adapter),
-            "flowrdm_latent_weight": float(self.training_args.flowrdm_latent_weight),
-            "flowrdm_feature_normalization": self.training_args.flowrdm_feature_normalization,
+            "latent_weight": float(self.training_args.latent_weight),
+            "feature_normalization": self.training_args.feature_normalization,
         }
         taps = self._get_resolved_backbone_taps()
         if taps:
-            payload["flowrdm_backbone_taps"] = [tap.identity_dict() for tap in taps]
+            payload["backbone_taps"] = [tap.identity_dict() for tap in taps]
         return payload
 
     def sample(self) -> list[BaseSample]:
@@ -125,7 +121,7 @@ class FlowRDMTrainer(BaseTrainer):
         state = terminal_group(self.adapter, members)
         masks = state.active_masks or {}
         features: dict[str, torch.Tensor] = {}
-        if self.training_args.flowrdm_latent_weight > 0.0:
+        if self.training_args.latent_weight > 0.0:
             for name, latent in state.components.items():
                 features[name] = feature_matrix(latent, masks.get(name))
         taps = self._get_resolved_backbone_taps()
@@ -144,7 +140,7 @@ class FlowRDMTrainer(BaseTrainer):
                 distances[name].append(pair_distances(feature))
         replicas, replica = data_parallel_geometry(self.accelerator)
         keys = tuple(distances)
-        ratio = self.training_args.flowrdm_bandwidth_multiplier
+        ratio = self.training_args.bandwidth_multiplier
         widths = [max(float(torch.cat(distances[name]).median()) * ratio, 1e-6) for name in keys]
         local = torch.tensor(
             [[replica, *widths]], dtype=torch.float64, device=self.accelerator.device
@@ -187,7 +183,7 @@ class FlowRDMTrainer(BaseTrainer):
         backbone = (
             pull_back_backbone(self, members, state, feature_directions, taps) if taps else {}
         )
-        latent_weight = self.training_args.flowrdm_latent_weight
+        latent_weight = self.training_args.latent_weight
         directions = {}
         for name, latent in state.components.items():
             mask = masks.get(name)
@@ -229,14 +225,13 @@ class FlowRDMTrainer(BaseTrainer):
             samples,
             directions_for_batch,
             VelocityReplayLoss(
-                args.flowrdm_guidance_scale,
-                args.flowrdm_kl_threshold,
-                args.flowrdm_reference_noise_level,
+                args.endpoint_guidance_scale,
+                args.kl_threshold,
+                args.reference_noise_level,
             ),
             loss_info,
             metric_prefix="flowrdm",
             velocity_sign=-1.0 if self.adapter.flow_velocity_direction == "data" else 1.0,
-            restore_zero_signal=args.flowrdm_restore_zero_signal,
         )
 
     def optimize(self, samples: list[BaseSample]) -> None:

@@ -136,8 +136,8 @@ def test_backbone_tap_config_rejects_illegal_states(tmp_path):
                 "model": {"model_type": "sd3-5", "model_name_or_path": "/tmp/stub"},
                 "train": {
                     "trainer_type": "flowrdm",
-                    "flowrdm_latent_weight": 0.0,
-                    "flowrdm_backbone_taps": [],
+                    "latent_weight": 0.0,
+                    "backbone_taps": [],
                     "group_size": 2,
                     "unique_sample_num_per_epoch": 2,
                     "per_device_batch_size": 1,
@@ -428,9 +428,10 @@ def test_backbone_engine_handles_ragged_loops_prefill_suspension_and_seen_invari
             model_bundle=None,
             config=SimpleNamespace(parallelism_args=SimpleNamespace(sequence_parallel=False)),
             training_args=SimpleNamespace(
-                flowrdm_feature_batch_size=2,
-                flowrdm_feature_normalization="joint",
-                flowrdm_backbone_taps=taps,
+                per_device_batch_size=2,
+                feature_batch_size=None,
+                feature_normalization="joint",
+                backbone_taps=taps,
             ),
         )
 
@@ -547,6 +548,4 @@ def test_all_flowrdm_example_configs_parse_and_validate():
         raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
         args = Arguments.from_dict(raw)
         assert isinstance(args.training_args, FlowRDMTrainingArguments)
-        assert args.training_args.requires_ref_model == bool(
-            args.training_args.flowrdm_backbone_taps
-        )
+        assert args.training_args.requires_ref_model == bool(args.training_args.backbone_taps)

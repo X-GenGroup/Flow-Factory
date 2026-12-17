@@ -181,10 +181,10 @@ def _flowrdm_config(root, output, model, taps, *, use_cuda: bool = False):
         num_inner_epochs=1,
         ema_decay=0.0,
         shuffle_samples=False,
-        flowrdm_latent_weight=0.25,
-        flowrdm_backbone_taps=taps,
-        flowrdm_feature_normalization="per_tap",
-        flowrdm_feature_batch_size=2,
+        latent_weight=0.25,
+        backbone_taps=taps,
+        feature_normalization="per_tap",
+        feature_batch_size=None,
     )
     base.data_args.sampler_type = "rank_local"
     base.log_args.save_freq = 0
