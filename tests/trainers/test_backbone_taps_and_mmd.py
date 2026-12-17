@@ -1,0 +1,572 @@
+# Copyright 2026 Jayce-Ping
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Unit and autograd contracts for shared backbone tapping and patch MMD."""
+
+from contextlib import contextmanager, nullcontext
+from types import SimpleNamespace
+
+import pytest
+import torch
+import torch.nn as nn
+
+from flow_factory.hparams import BackboneTapConfig, FlowRDMTrainingArguments
+from flow_factory.models.backbone_features import (
+    BackboneFeatureSurface,
+    BlockStackSpec,
+    CapturedTokens,
+    StreamSpec,
+    resolve_backbone_taps,
+    select_output_tensor,
+)
+from flow_factory.samples import BaseSample, ComponentTimes, LatentState, StackedSampleBatch
+from flow_factory.trainers.common.backbone_taps import (
+    BackboneTapCapture,
+    capture_backbone_features,
+)
+from flow_factory.trainers.distillation.feature_matching import (
+    multi_tap_patch_mmd_loss,
+    patch_mmd_loss,
+)
+
+
+class _AffineBlock(nn.Module):
+    def __init__(self, dim: int, scale: float):
+        super().__init__()
+        self.proj = nn.Linear(dim, dim, bias=False)
+        with torch.no_grad():
+            self.proj.weight.copy_(torch.eye(dim) * scale)
+        self.gradient_checkpointing = False
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.gradient_checkpointing:
+            return torch.utils.checkpoint.checkpoint(self.proj, x, use_reentrant=False)
+        return self.proj(x)
+
+
+class _RoleAwareStubAdapter:
+    trajectory_component_order = ("latent",)
+    offline_training_forward_overrides = {"guidance_scale": 1.0}
+    target_components = ("transformer",)
+
+    backbone_feature_surface = BackboneFeatureSurface(
+        stacks={
+            "blocks": BlockStackSpec(
+                resolve_blocks=lambda adapter, sigma: (
+                    adapter.high_blocks if sigma >= 0.5 else adapter.low_blocks
+                ),
+                streams={
+                    "image": StreamSpec(
+                        spatial_rank=2,
+                        select_raw=select_output_tensor(None),
+                        build=lambda tokens, ctx: CapturedTokens(
+                            tokens=tokens,
+                            valid_mask=ctx.batch.get("token_mask"),
+                            spatial_shape=(2, tokens.shape[1] // 2),
+                        ),
+                    )
+                },
+            )
+        },
+        default_stack="blocks",
+    )
+
+    def __init__(self, dim: int = 4):
+        self.high_blocks = nn.ModuleList([_AffineBlock(dim, 2.0), _AffineBlock(dim, 3.0)])
+        self.low_blocks = nn.ModuleList([_AffineBlock(dim, 5.0), _AffineBlock(dim, 7.0)])
+        self.fake_high_blocks = nn.ModuleList([_AffineBlock(dim, 1.5), _AffineBlock(dim, 0.5)])
+        self.active_role = "student"
+
+    def has_component(self, name: str) -> bool:
+        return name == "transformer"
+
+    def get_component(self, name: str):
+        return self.high_blocks
+
+    def _unwrap(self, module):
+        return module
+
+    @contextmanager
+    def use_component_variant(self, role: str):
+        previous = self.active_role
+        saved = self.high_blocks
+        self.active_role = role
+        if role == "fake":
+            self.high_blocks = self.fake_high_blocks
+        try:
+            yield
+        finally:
+            self.active_role = previous
+            self.high_blocks = saved
+
+    def forward_state(self, *, batch, state, times, **kwargs):
+        assert kwargs["guidance_scale"] == 1.0
+        x = state.components["latent"]
+        sigmas = times.sigma["latent"]
+        if kwargs.get("raise_after_first"):
+            raise RuntimeError("boom inside forward_state")
+        outputs = []
+        for idx in range(x.shape[0]):
+            blocks = self.high_blocks if float(sigmas[idx]) >= 0.5 else self.low_blocks
+            h = x[idx : idx + 1]
+            for block in blocks:
+                h = block(h)
+            outputs.append(h)
+        velocity = torch.cat(outputs, dim=0)
+        return SimpleNamespace(velocity=LatentState({"latent": velocity}))
+
+
+def _make_stub_trainer(adapter: _RoleAwareStubAdapter):
+    accelerator = SimpleNamespace(
+        device=torch.device("cpu"),
+        num_processes=1,
+        torch_device_mesh=None,
+        parallelism_config=None,
+        mixed_precision="no",
+        state=SimpleNamespace(fsdp_plugin=None),
+        no_sync=lambda _m: nullcontext(),
+    )
+    return SimpleNamespace(
+        adapter=adapter,
+        accelerator=accelerator,
+        model_bundle=None,
+        config=SimpleNamespace(parallelism_args=SimpleNamespace(sequence_parallel=False)),
+    )
+
+
+def _make_batch(batch_size: int = 2, token_mask: torch.Tensor | None = None) -> StackedSampleBatch:
+    samples = [
+        BaseSample(sampling_sample_id=i, sampling_group_id=0, sampling_group_member_id=i)
+        for i in range(batch_size)
+    ]
+    batch = StackedSampleBatch(samples)
+    if token_mask is not None:
+        batch["token_mask"] = token_mask
+    return batch
+
+
+def test_capture_backbone_features_supports_roles_end_to_end_autograd_and_checkpoint_restore():
+    adapter = _RoleAwareStubAdapter(dim=4)
+    adapter.high_blocks[0].gradient_checkpointing = True
+    trainer = _make_stub_trainer(adapter)
+
+    taps = resolve_backbone_taps(
+        adapter,
+        (
+            BackboneTapConfig(stream="image", layer=0),
+            BackboneTapConfig(stream="image", layer=1),
+        ),
+    )
+    assert taps[0].config.sigma is None
+    assert "sigma_" not in taps[0].name
+
+    x = torch.randn(2, 4, 4, requires_grad=True)
+    state = LatentState({"latent": x})
+    sigmas = torch.tensor([0.75, 0.75])
+    times = ComponentTimes(
+        timestep={"latent": sigmas * 1000.0},
+        next_timestep={"latent": torch.zeros_like(sigmas)},
+        sigma={"latent": sigmas},
+        next_sigma={"latent": torch.zeros_like(sigmas)},
+    )
+    batch = _make_batch(2)
+
+    # 1. Student live weights: autograd flows to both input state AND active block parameters.
+    capture = capture_backbone_features(trainer, batch, state, times, taps)
+    assert isinstance(capture, BackboneTapCapture)
+    assert adapter.high_blocks[0].gradient_checkpointing is True
+    assert set(capture.captured) == {taps[0].name, taps[1].name}
+    torch.testing.assert_close(capture.captured[taps[0].name].tokens, x * 2.0)
+    torch.testing.assert_close(capture.captured[taps[1].name].tokens, x * 6.0)
+    torch.testing.assert_close(capture.forward_output.velocity.components["latent"], x * 6.0)
+
+    loss = capture.captured[taps[0].name].tokens.pow(2).mean()
+    loss.backward()
+    assert x.grad is not None and torch.count_nonzero(x.grad) == x.numel()
+    assert adapter.high_blocks[0].proj.weight.grad is not None
+    assert torch.count_nonzero(adapter.high_blocks[0].proj.weight.grad) > 0
+    assert adapter.high_blocks[1].proj.weight.grad is None
+
+    # 2. Switching to caller-controlled "fake" variant captures fake weights cleanly.
+    x_fake = x.detach().clone().requires_grad_(True)
+    with adapter.use_component_variant("fake"):
+        fake_capture = capture_backbone_features(
+            trainer, batch, LatentState({"latent": x_fake}), times, taps
+        )
+    torch.testing.assert_close(fake_capture.captured[taps[0].name].tokens, x_fake * 1.5)
+    torch.testing.assert_close(fake_capture.captured[taps[1].name].tokens, x_fake * 0.75)
+
+    # 3. Gradient checkpointing is restored even if forward_state raises.
+    with pytest.raises(RuntimeError, match="boom inside forward_state"):
+        capture_backbone_features(
+            trainer,
+            batch,
+            LatentState({"latent": x.detach()}),
+            times,
+            taps,
+            forward_kwargs={"raise_after_first": True},
+        )
+    assert adapter.high_blocks[0].gradient_checkpointing is True
+
+
+def test_capture_backbone_features_routes_mixed_sigmas_across_dual_stacks():
+    adapter = _RoleAwareStubAdapter(dim=4)
+    trainer = _make_stub_trainer(adapter)
+    taps = resolve_backbone_taps(adapter, (BackboneTapConfig(stream="image", layer=0),))
+
+    x = torch.randn(2, 4, 4, requires_grad=True)
+    sigmas = torch.tensor([0.8, 0.2])  # sample 0 -> high_blocks (2x), sample 1 -> low_blocks (5x)
+    times = ComponentTimes(
+        timestep={"latent": sigmas * 1000.0},
+        next_timestep={"latent": torch.zeros_like(sigmas)},
+        sigma={"latent": sigmas},
+        next_sigma={"latent": torch.zeros_like(sigmas)},
+    )
+    capture = capture_backbone_features(
+        trainer, _make_batch(2), LatentState({"latent": x}), times, taps
+    )
+    captured = capture.captured[taps[0].name].tokens
+    torch.testing.assert_close(captured[0], x[0] * 2.0)
+    torch.testing.assert_close(captured[1], x[1] * 5.0)
+
+
+def test_flowrdm_still_rejects_missing_tap_sigma():
+    with pytest.raises(ValueError, match="requires an explicit sigma"):
+        FlowRDMTrainingArguments(
+            backbone_taps=(BackboneTapConfig(stream="image", layer=0),),
+        )
+
+
+def test_patch_mmd_loss_linear_mse_huber_and_mask_isolation():
+    real_base = torch.tensor(
+        [
+            [[1.0, 2.0], [3.0, 4.0], [999.0, -999.0]],
+            [[2.0, 0.0], [4.0, 2.0], [-888.0, 777.0]],
+        ]
+    )
+    fake_base = torch.tensor(
+        [
+            [[1.5, 2.5], [2.5, 3.5], [500.0, -500.0]],
+            [[1.0, 1.0], [5.0, 3.0], [-300.0, 400.0]],
+        ]
+    )
+    mask = torch.tensor([[True, True, False], [True, True, False]])
+
+    # Perturbing masked tokens must not change value or gradient.
+    real_perturbed = real_base.clone()
+    fake_perturbed = fake_base.clone()
+    real_perturbed[:, 2] *= -100.0
+    fake_perturbed[:, 2] *= 100.0
+
+    for huber_c in (None, 0.1):
+        for batch_level in (False, True):
+            f1 = fake_base.clone().requires_grad_(True)
+            f2 = fake_perturbed.clone().requires_grad_(True)
+            l1 = patch_mmd_loss(
+                CapturedTokens(real_base, valid_mask=mask),
+                CapturedTokens(f1, valid_mask=mask),
+                kernel="linear",
+                huber_c=huber_c,
+                batch_level=batch_level,
+            )
+            l2 = patch_mmd_loss(
+                CapturedTokens(real_perturbed, valid_mask=mask),
+                CapturedTokens(f2, valid_mask=mask),
+                kernel="linear",
+                huber_c=huber_c,
+                batch_level=batch_level,
+            )
+            (g1,) = torch.autograd.grad(l1, f1)
+            (g2,) = torch.autograd.grad(l2, f2)
+            torch.testing.assert_close(l1, l2, atol=0, rtol=0)
+            torch.testing.assert_close(g1, g2, atol=0, rtol=0)
+            assert torch.count_nonzero(g1[:, 2]) == 0
+
+    # Exact closed-form verification on unmasked active subset.
+    mu_r = real_base[:, :2].mean(dim=1)
+    mu_f = fake_base[:, :2].mean(dim=1)
+    sq_err = (mu_f - mu_r).pow(2).mean(dim=-1)
+    expected_mse = sq_err.mean()
+    expected_huber = (torch.sqrt(sq_err + 0.01) - 0.1).mean()
+    torch.testing.assert_close(
+        patch_mmd_loss(
+            CapturedTokens(real_base, valid_mask=mask),
+            CapturedTokens(fake_base, valid_mask=mask),
+            kernel="linear",
+            huber_c=None,
+        ),
+        expected_mse,
+    )
+    torch.testing.assert_close(
+        patch_mmd_loss(
+            CapturedTokens(real_base, valid_mask=mask),
+            CapturedTokens(fake_base, valid_mask=mask),
+            kernel="linear",
+            huber_c=0.1,
+        ),
+        expected_huber,
+    )
+
+
+def _naive_rbf_mmd(x: torch.Tensor, y: torch.Tensor, sigma: float, unbiased: bool) -> torch.Tensor:
+    inv = 1.0 / (2.0 * sigma * sigma)
+    k_xx = torch.exp(-(x[:, None, :] - x[None, :, :]).pow(2).sum(-1) * inv)
+    k_yy = torch.exp(-(y[:, None, :] - y[None, :, :]).pow(2).sum(-1) * inv)
+    k_xy = torch.exp(-(x[:, None, :] - y[None, :, :]).pow(2).sum(-1) * inv)
+    n_x, n_y = x.shape[0], y.shape[0]
+    if unbiased:
+        t_xx = (k_xx.sum() - k_xx.diag().sum()) / (n_x * (n_x - 1))
+        t_yy = (k_yy.sum() - k_yy.diag().sum()) / (n_y * (n_y - 1))
+    else:
+        t_xx = k_xx.mean()
+        t_yy = k_yy.mean()
+    return t_xx + t_yy - 2.0 * k_xy.mean()
+
+
+@pytest.mark.parametrize("unbiased", [True, False])
+@pytest.mark.parametrize("batch_level", [False, True])
+def test_patch_mmd_loss_rbf_matches_naive_formula_and_masks_zero_grad(unbiased, batch_level):
+    torch.manual_seed(42)
+    real = torch.randn(2, 5, 3) + 50.0  # large offset tests numerical centering
+    fake = torch.randn(2, 6, 3) + 50.0
+    real_mask = torch.tensor([[True, True, True, False, False], [True, True, True, True, False]])
+    fake_mask = torch.tensor(
+        [[True, True, True, True, False, False], [True, True, True, False, False, False]]
+    )
+    # Inject extreme values into masked positions.
+    real_with_garbage = real.clone()
+    fake_with_garbage = fake.clone()
+    real_with_garbage[~real_mask] = 1e6
+    fake_with_garbage[~fake_mask] = -1e6
+
+    fake_var = fake_with_garbage.clone().requires_grad_(True)
+    actual = patch_mmd_loss(
+        CapturedTokens(real_with_garbage, valid_mask=real_mask),
+        CapturedTokens(fake_var, valid_mask=fake_mask),
+        kernel="rbf",
+        rbf_sigma=1.5,
+        batch_level=batch_level,
+        unbiased=unbiased,
+    )
+    (grad,) = torch.autograd.grad(actual, fake_var)
+    assert torch.isfinite(grad).all()
+    assert torch.count_nonzero(grad[~fake_mask]) == 0
+    assert torch.count_nonzero(grad[fake_mask]) > 0
+
+    if batch_level:
+        expected = _naive_rbf_mmd(real[real_mask], fake[fake_mask], sigma=1.5, unbiased=unbiased)
+    else:
+        per_sample = [
+            _naive_rbf_mmd(
+                real[b][real_mask[b]], fake[b][fake_mask[b]], sigma=1.5, unbiased=unbiased
+            )
+            for b in range(2)
+        ]
+        expected = torch.stack(per_sample).mean()
+    torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
+
+
+def test_multi_tap_patch_mmd_loss_weights_and_fail_fast():
+    adapter = _RoleAwareStubAdapter(dim=2)
+    taps = resolve_backbone_taps(
+        adapter,
+        (
+            BackboneTapConfig(stream="image", layer=0, weight=1.0),
+            BackboneTapConfig(stream="image", layer=1, weight=3.0),
+        ),
+    )
+    real_map = {
+        taps[0].name: CapturedTokens(torch.zeros(2, 2, 2)),
+        taps[1].name: CapturedTokens(torch.zeros(2, 2, 2)),
+    }
+    fake_map = {
+        taps[0].name: CapturedTokens(torch.ones(2, 2, 2)),
+        taps[1].name: CapturedTokens(torch.full((2, 2, 2), 2.0)),
+    }
+    loss = multi_tap_patch_mmd_loss(real_map, fake_map, taps, kernel="linear", huber_c=None)
+    # Tap 0 MSE = 1.0 (weight 1), Tap 1 MSE = 4.0 (weight 3) => (1 + 12) / 4 = 3.25
+    torch.testing.assert_close(loss, torch.tensor(3.25))
+
+    with pytest.raises(ValueError, match="kernel"):
+        patch_mmd_loss(real_map[taps[0].name], fake_map[taps[0].name], kernel="cosine")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="channel dimension mismatch"):
+        patch_mmd_loss(
+            CapturedTokens(torch.zeros(2, 2, 2)),
+            CapturedTokens(torch.zeros(2, 2, 3)),
+        )
+    with pytest.raises(ValueError, match="at least one valid token"):
+        patch_mmd_loss(
+            CapturedTokens(torch.zeros(1, 2, 2), valid_mask=torch.zeros(1, 2, dtype=torch.bool)),
+            CapturedTokens(torch.zeros(1, 2, 2)),
+        )
+    with pytest.raises(ValueError, match="requires >= 2 valid tokens"):
+        patch_mmd_loss(
+            CapturedTokens(torch.zeros(1, 1, 2)),
+            CapturedTokens(torch.zeros(1, 2, 2)),
+            kernel="rbf",
+            unbiased=True,
+        )
+
+
+@pytest.mark.parametrize("unbiased", [True, False])
+def test_patch_mmd_loss_rbf_tiled_matches_dense_value_and_gradient(unbiased):
+    torch.manual_seed(99)
+    real = torch.randn(2, 11, 5)
+    fake_base = torch.randn(2, 13, 5)
+    real_mask = torch.ones(2, 11, dtype=torch.bool)
+    real_mask[0, -2:] = False
+    fake_mask = torch.ones(2, 13, dtype=torch.bool)
+    fake_mask[1, -3:] = False
+
+    fake_dense = fake_base.clone().requires_grad_(True)
+    loss_dense = patch_mmd_loss(
+        CapturedTokens(real, valid_mask=real_mask),
+        CapturedTokens(fake_dense, valid_mask=fake_mask),
+        kernel="rbf",
+        rbf_sigma=1.2,
+        unbiased=unbiased,
+        chunk_size=None,
+    )
+    (grad_dense,) = torch.autograd.grad(loss_dense, fake_dense)
+
+    for chunk_size in (3, 4, 7):
+        fake_tiled = fake_base.clone().requires_grad_(True)
+        loss_tiled = patch_mmd_loss(
+            CapturedTokens(real, valid_mask=real_mask),
+            CapturedTokens(fake_tiled, valid_mask=fake_mask),
+            kernel="rbf",
+            rbf_sigma=1.2,
+            unbiased=unbiased,
+            chunk_size=chunk_size,
+        )
+        (grad_tiled,) = torch.autograd.grad(loss_tiled, fake_tiled)
+        torch.testing.assert_close(loss_tiled, loss_dense, atol=1e-6, rtol=1e-6)
+        torch.testing.assert_close(grad_tiled, grad_dense, atol=1e-6, rtol=1e-6)
+
+    with pytest.raises(ValueError, match="chunk_size"):
+        patch_mmd_loss(
+            CapturedTokens(real),
+            CapturedTokens(fake_base),
+            kernel="rbf",
+            chunk_size=0,
+        )
+
+
+def test_pause_activation_checkpointing_covers_all_three_mechanisms_and_restores_on_error():
+    from types import MethodType
+
+    from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
+        CheckpointImpl,
+        checkpoint_wrapper,
+    )
+
+    from flow_factory.trainers.common.backbone_taps import pause_activation_checkpointing
+
+    # 1. Native gradient_checkpointing attribute + 2. PyTorch FSDP2 CheckpointWrapper
+    class _TwoLayerBlock(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.sub = nn.Linear(4, 4, bias=False)
+            self.out = nn.Linear(4, 4, bias=False)
+            self.gradient_checkpointing = True
+
+        def forward(self, x):
+            return self.out(self.sub(x))
+
+    inner_re = _TwoLayerBlock()
+    wrapped_re = checkpoint_wrapper(inner_re, checkpoint_impl=CheckpointImpl.REENTRANT)
+    orig_re_fn = wrapped_re.checkpoint_fn
+
+    inner_nr = _TwoLayerBlock()
+    wrapped_nr = checkpoint_wrapper(inner_nr, checkpoint_impl=CheckpointImpl.NO_REENTRANT)
+    orig_nr_fn = wrapped_nr.checkpoint_fn
+    nr_calls = []
+
+    def _counting_nr(fn, *args, **kwargs):
+        nr_calls.append(True)
+        return orig_nr_fn(fn, *args, **kwargs)
+
+    wrapped_nr.checkpoint_fn = _counting_nr
+
+    # 3. H3-style instance-local flow_factory_uncheckpointed_forward override
+    class _H3Block(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.proj = nn.Linear(4, 4, bias=False)
+
+        def forward(self, x):
+            return self.proj(x)
+
+    h3_block = _H3Block()
+    checkpoint_called = []
+
+    def _fake_h3_ckpt_forward(self, x):
+        checkpoint_called.append(True)
+        return _H3Block.forward(self, x).detach()
+
+    h3_block.__dict__["flow_factory_uncheckpointed_forward"] = _H3Block.forward
+    h3_block.forward = MethodType(_fake_h3_ckpt_forward, h3_block)
+
+    captured_re = []
+    captured_nr = []
+    h_re = inner_re.sub.register_forward_hook(lambda _m, _i, out: captured_re.append(out))
+    h_nr = inner_nr.sub.register_forward_hook(lambda _m, _i, out: captured_nr.append(out))
+    try:
+        x = torch.randn(2, 4, requires_grad=True)
+        # Without pause, reentrant CheckpointWrapper runs submodule hooks under no_grad,
+        # and non-reentrant CheckpointWrapper routes through its checkpoint_fn.
+        wrapped_re(x)
+        assert not captured_re[-1].requires_grad
+        wrapped_nr(x)
+        assert len(nr_calls) == 1
+
+        # With pause, all three mechanisms bypass checkpointing and retain autograd.
+        with pause_activation_checkpointing([wrapped_re, wrapped_nr, h3_block]):
+            assert inner_re.gradient_checkpointing is False
+            assert wrapped_re.checkpoint_fn is not orig_re_fn
+            assert wrapped_nr.checkpoint_fn is not _counting_nr
+            y1 = wrapped_re(x)
+            y2 = wrapped_nr(y1)
+            assert len(nr_calls) == 1
+            assert captured_re[-1].requires_grad
+            assert captured_nr[-1].requires_grad
+            z = h3_block(y2)
+            assert z.requires_grad and len(checkpoint_called) == 0
+            (gx,) = torch.autograd.grad((captured_re[-1] + captured_nr[-1] + z).sum(), x)
+            assert torch.count_nonzero(gx) > 0
+
+        # Restored cleanly on normal exit
+        assert inner_re.gradient_checkpointing is True
+        assert wrapped_re.checkpoint_fn is orig_re_fn
+        assert wrapped_nr.checkpoint_fn is _counting_nr
+        wrapped_nr(x)
+        assert len(nr_calls) == 2
+        h3_block(x)
+        assert len(checkpoint_called) == 1
+
+        # Also restored cleanly when an exception unwinds the context
+        with pytest.raises(RuntimeError, match="boom"):
+            with pause_activation_checkpointing([wrapped_re, wrapped_nr, h3_block]):
+                assert inner_re.gradient_checkpointing is False
+                assert wrapped_re.checkpoint_fn is not orig_re_fn
+                assert wrapped_nr.checkpoint_fn is not _counting_nr
+                raise RuntimeError("boom")
+        assert inner_re.gradient_checkpointing is True
+        assert wrapped_re.checkpoint_fn is orig_re_fn
+        assert wrapped_nr.checkpoint_fn is _counting_nr
+        h3_block(x)
+        assert len(checkpoint_called) == 2
+    finally:
+        h_re.remove()
+        h_nr.remove()

@@ -26,7 +26,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from ..hparams.training_args.flowrdm import (
+from ..hparams.training_args._backbone_taps import (
     VALID_STREAM_KINDS,
     BackboneTapConfig,
 )
@@ -243,10 +243,13 @@ class ResolvedBackboneTap:
     @property
     def name(self) -> str:
         """Collision-free, human-readable feature key for logging and bandwidth state."""
-        return (
+        prefix = (
             f"backbone/{self.index}:{self.stack_name}/{self.config.stream}"
-            f"/layer_{self.block_index}/sigma_{self.config.sigma:g}"
+            f"/layer_{self.block_index}"
         )
+        if self.config.sigma is None:
+            return prefix
+        return f"{prefix}/sigma_{self.config.sigma:g}"
 
     def identity_dict(self) -> dict[str, Any]:
         """Return the canonical exact-resume identity record for this resolved tap."""
@@ -333,12 +336,13 @@ def resolve_backbone_taps(
         stack_name = tap.stack or surface.default_stack
         stack_spec = surface.stacks[stack_name]
         stream_spec = stack_spec.streams[tap.stream]
-        blocks = stack_spec.resolve_blocks(adapter, tap.sigma)
+        nominal_sigma = 1.0 if tap.sigma is None else tap.sigma
+        blocks = stack_spec.resolve_blocks(adapter, nominal_sigma)
         num_layers = len(blocks)
         if num_layers < 1:
             raise ValueError(
                 f"{type(adapter).__name__} stack {stack_name!r} resolved zero blocks at "
-                f"sigma={tap.sigma!r}"
+                f"sigma={nominal_sigma!r}"
             )
         if tap.layer is not None:
             block_index = tap.layer if tap.layer >= 0 else num_layers + tap.layer

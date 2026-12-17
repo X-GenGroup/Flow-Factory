@@ -76,6 +76,58 @@ class _GatherTokens(torch.autograd.Function):
         return _settled(partial.redistribute(ctx.mesh, [Shard(ctx.dim)]).to_local()), None, None
 
 
+class _GatherReplicatedTokens(torch.autograd.Function):
+    """All-gather a token-sharded activation for a replicated consumer; slice its gradient.
+
+    Unlike :class:`_GatherTokens` (whose reduce-scatter backward sums partial gradients
+    from tensor-parallel consumers), a replicated consumer (such as ``patch_mmd_loss``,
+    ``FeatureDiscriminatorHead``, or FlowRDM witness directions) computes the identical
+    full-sequence objective on every mesh rank. Its incoming gradient is already
+    complete (``Replicate``), so the exact local backward is this rank's token slice
+    (``Replicate -> Shard``), matching ``DTensor.full_tensor()`` and Diffusers CP
+    output gathers without multiplying gradients by ``tp_size * cp_size``.
+    """
+
+    @staticmethod
+    def forward(ctx, local: torch.Tensor, mesh: DeviceMesh, dim: int) -> torch.Tensor:  # type: ignore[override]
+        ctx.mesh, ctx.dim = mesh, dim
+        shard = DTensor.from_local(local, mesh, [Shard(dim)], run_check=False)
+        return _settled(shard.redistribute(mesh, [Replicate()]).to_local())
+
+    @staticmethod
+    def backward(ctx, gradient: torch.Tensor):  # type: ignore[override]
+        replicated = DTensor.from_local(gradient, ctx.mesh, [Replicate()], run_check=False)
+        return _settled(replicated.redistribute(ctx.mesh, [Shard(ctx.dim)]).to_local()), None, None
+
+
+class _ScaleBackwardGradient(torch.autograd.Function):
+    """Identity forward; scale incoming gradient by a constant factor during backward."""
+
+    @staticmethod
+    def forward(ctx, value: torch.Tensor, scale: float) -> torch.Tensor:  # type: ignore[override]
+        ctx.scale = scale
+        return value
+
+    @staticmethod
+    def backward(ctx, gradient: torch.Tensor):  # type: ignore[override]
+        return gradient * ctx.scale, None
+
+
+def all_reduce_input_gradient(value: torch.Tensor, mesh: DeviceMesh) -> torch.Tensor:
+    """Identity forward; sum upstream gradients across ``mesh`` during backward."""
+    return _AllReduceGradient.apply(value, mesh)
+
+
+def scale_backward_gradient(value: torch.Tensor, scale: float) -> torch.Tensor:
+    """Identity forward; multiply upstream gradients by ``scale`` during backward."""
+    return _ScaleBackwardGradient.apply(value, scale)
+
+
+def gather_replicated_tokens(local: torch.Tensor, mesh: DeviceMesh, dim: int = 1) -> torch.Tensor:
+    """Gather token-sharded activations for a replicated consumer with slice backward."""
+    return _GatherReplicatedTokens.apply(local, mesh, dim)
+
+
 #: Autograd node types a region entry leaves on the tensors it lifts.
 _REGION_ENTRY_NODES: Tuple[type, ...] = (
     _RegionAllReduceGradient._backward_cls,

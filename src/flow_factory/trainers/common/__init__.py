@@ -14,6 +14,11 @@
 
 """Shared, algorithm-independent trainer primitives."""
 
+from .backbone_taps import (
+    BackboneTapCapture,
+    capture_backbone_features,
+    capture_projected_backbone_features,
+)
 from .dpo_objective import dpo_objective
 from .forward_kwargs import (
     reference_forward_kwargs,
@@ -31,6 +36,9 @@ from .state_validation import (
 )
 
 __all__ = [
+    "BackboneTapCapture",
+    "capture_backbone_features",
+    "capture_projected_backbone_features",
     "dpo_objective",
     "iter_prefetched_batches",
     "move_and_stack_samples",
