@@ -1,7 +1,7 @@
-# SwD 6-step progressive distillation on SD3.5 Medium.
+# 4-GPU 1024x1024 SwD 6-step progressive distillation on SD3.5 Medium.
 launcher: "accelerate"
-config_file: null
-num_processes: 1
+config_file: "config/accelerate_configs/multi_gpu.yaml"
+num_processes: 4
 main_process_port: 29500
 mixed_precision: "bf16"
 
@@ -12,15 +12,16 @@ data:
       train:
         weight: 1
   enable_preprocess: true
-  preprocessing_batch_size: 2
+  preprocessing_batch_size: 32
   dataloader_num_workers: 0
+  force_reprocess: false
   cache_dir: "~/.cache/flow_factory/datasets"
   sampler_type: "auto"
 
 model:
   finetune_type: "lora"
-  lora_rank: 16
-  lora_alpha: 16
+  lora_rank: 64
+  lora_alpha: 64
   target_modules: "default"
   model_name_or_path: "stabilityai/stable-diffusion-3.5-medium"
   model_type: "sd3-5"
@@ -28,23 +29,23 @@ model:
   resume_type: null
 
 log:
-  run_name: "sd3_5_swd_6step_lora"
+  run_name: "sd3_5_swd_6step_1024_lora"
   project: "Flow-Factory"
   logging_backend: "none"
   save_dir: "saves/"
-  save_freq: 0
+  save_freq: 1
   save_model_only: true
 
 train:
   trainer_type: "swd"
-  max_epochs: 1
+  max_epochs: 8
   per_device_batch_size: 1
-  gradient_accumulation_steps: 1
+  gradient_accumulation_steps: 4
   upsample_mode: "bicubic"
   stage_encoding_mode: "pixel_encode"
   dmd_loss_weight: 1.0
   mmd_loss_weight: 1.0
-  gan_loss_weight: 0.1
+  gan_loss_weight: 0.05
   gan_discriminator_weight: 1.0
   mmd_feature_role: "real"
   mmd_kernel: "linear"
@@ -52,9 +53,17 @@ train:
   mmd_taps:
     - stream: "image"
       depth: 0.5
+    - stream: "image"
+      depth: 0.75
   gan_taps:
     - stream: "image"
       depth: 0.5
+    - stream: "image"
+      depth: 0.75
+  gan_head_hidden_dim: 1024
+  gan_head_num_layers: 3
+  gan_multi_tap_aggregation: "mean_logits"
+  perturbation_timestep_range: [0.02, 0.98]
   teacher_guidance_scale: 4.5
   fake_guidance_scale: 1.0
   scale_schedule:
@@ -88,25 +97,33 @@ train:
       sigma_start: 0.1667
       sigma_end: 0.0
       num_steps: 1
-  ema_decay: 0.0
+  ema_decay: 0.99
+  ema_update_interval: 1
+  ema_device: "cuda"
+  enable_gradient_checkpointing: true
   seed: 42
 
 scheduler:
   dynamics_type: "ODE"
 
 eval:
-  eval_freq: 0
+  resolution: 1024
+  per_device_batch_size: 4
+  guidance_scale: 1.0
+  num_inference_steps: 6
+  eval_freq: 1
+  seed: 42
 
 optimizers:
   - name: generator
-    learning_rate: 1.0e-5
+    learning_rate: 5.0e-5
     weight_decay: 1.0e-4
     betas: [0.0, 0.999]
     eps: 1.0e-8
     max_grad_norm: 1.0
     update_frequency: 1
   - name: fake
-    learning_rate: 1.0e-5
+    learning_rate: 5.0e-5
     weight_decay: 1.0e-4
     betas: [0.0, 0.999]
     eps: 1.0e-8
