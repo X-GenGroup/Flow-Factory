@@ -625,7 +625,9 @@ class SwDTrainer(BaseTrainer):
         LoRA and full-weight finetuning across DP, TP, SP, and CP.
         """
         args = self.training_args
-        teacher_kwargs = self._guidance_forward_kwargs(args.get_teacher_guidance_scale())
+        # Feature-tap MMD extracts single-pass conditional hidden representations (no CFG doubling);
+        # CFG applies exclusively to teacher output velocities inside L_DMD.
+        mmd_kwargs = self._guidance_forward_kwargs(1.0)
         no_sync_ctx = (
             self.accelerator.no_sync(self.model_bundle)
             if self.model_bundle is not None
@@ -640,7 +642,7 @@ class SwDTrainer(BaseTrainer):
                     item.noised_real,
                     item.probe_times,
                     self._resolved_mmd_taps,
-                    forward_kwargs=teacher_kwargs,
+                    forward_kwargs=mmd_kwargs,
                 )
             leaves = {
                 comp: noised_gen.components[comp].detach().float().requires_grad_(True)
@@ -654,7 +656,7 @@ class SwDTrainer(BaseTrainer):
                 leaf_state,
                 item.probe_times,
                 self._resolved_mmd_taps,
-                forward_kwargs=teacher_kwargs,
+                forward_kwargs=mmd_kwargs,
             )
             mmd_loss_leaf = multi_tap_patch_mmd_loss(
                 real_cap.captured,
@@ -792,11 +794,6 @@ class SwDTrainer(BaseTrainer):
             record_distillation_metric(self, "train/gan_gen_loss", gan_g_loss)
             losses.append(args.gan_loss_weight * gan_g_loss)
 
-        record_distillation_metric(
-            self,
-            "train/swd_stage",
-            torch.tensor(float(item.stage_index), device=self.accelerator.device),
-        )
         return torch.stack(losses).sum()
 
     def _step_generator_ema(self) -> None:
@@ -851,54 +848,69 @@ class SwDTrainer(BaseTrainer):
     def sample_batch(
         self,
         batch: Dict[str, Any],
-        is_eval: bool = False,
-        generator: Optional[torch.Generator] = None,
-        **kwargs: Any,
+        reward_buffer: Optional[Any] = None,
+        **extra_inference_kwargs: Any,
     ) -> List[BaseSample]:
-        """Route standard periodic ``evaluate()`` through train-consistent progressive sampling."""
-        if not is_eval:
-            return super().sample_batch(batch, is_eval=is_eval, generator=generator, **kwargs)
+        """Route periodic ``evaluate()`` through train-consistent progressive sampling."""
         schedule = self._resolved_schedule()
+        stage0 = schedule.stages[0].geometry
         finest = schedule.target_geometry
+        guidance_scale = extra_inference_kwargs.get("guidance_scale", self.eval_args.guidance_scale)
+        eval_gen = extra_inference_kwargs.get("generator")
+
+        init_kwargs = {
+            **extra_inference_kwargs,
+            "height": stage0.height,
+            "width": stage0.width,
+            "num_inference_steps": 1,
+            "trajectory_indices": (0,),
+            "initial_state_only": True,
+            "compute_log_prob": False,
+        }
+        if stage0.num_frames is not None:
+            init_kwargs["num_frames"] = stage0.num_frames
+
         with self.adapter.use_component_variant("generator"):
-            base_samples = super().sample_batch(
-                batch,
-                is_eval=True,
-                generator=generator,
-                num_inference_steps=1,
-                height=finest.height,
-                width=finest.width,
-                **kwargs,
-            )
+            base_samples = super().sample_batch(batch, reward_buffer=None, **init_kwargs)
         stacked = BaseSample.stack(base_samples)
+        device = self.accelerator.device
         for key in list(stacked.keys()):
             if isinstance(stacked[key], torch.Tensor):
-                stacked[key] = stacked[key].to(self.accelerator.device)
-        first = base_samples[0]
-        raw_latents = getattr(first, "latents", None)
-        if not isinstance(raw_latents, torch.Tensor):
-            return base_samples
+                stacked[key] = stacked[key].to(device)
         comp = self.adapter.multiscale_surface.spatial_components[0]
-        template = LatentState(
-            {
-                comp: torch.cat(
-                    [getattr(s, "latents").to(self.accelerator.device) for s in base_samples],
-                    dim=0,
-                )
-            }
+        if not all(getattr(s, "all_latents", None) is not None for s in base_samples):
+            raise RuntimeError(
+                f"{type(self).__name__}.sample_batch requires adapter.inference to return "
+                "initial all_latents when initial_state_only=True"
+            )
+        init_tensor = torch.stack([s.all_latents[0].to(device) for s in base_samples], dim=0)
+
+        jump_seed = int(
+            self.eval_args.seed if self.eval_args.seed is not None else self.training_args.seed
         )
+        if isinstance(eval_gen, list) and eval_gen:
+            jump_seed = int(eval_gen[0].initial_seed()) & 0x7FFFFFFF
+        elif isinstance(eval_gen, torch.Generator):
+            jump_seed = int(eval_gen.initial_seed()) & 0x7FFFFFFF
+        jump_gen = torch.Generator(device="cpu").manual_seed(jump_seed + 10007)
+
         final_state = self.sample_progressive(
             stacked,
-            template,
-            initial_geometry=finest,
-            generator=generator,
-            forward_kwargs={"guidance_scale": self.eval_args.guidance_scale},
+            LatentState({comp: init_tensor}),
+            initial_geometry=stage0,
+            generator=jump_gen,
+            forward_kwargs={"guidance_scale": float(guidance_scale)},
         )
-        decoded = self.adapter.decode_latents(final_state.components[comp], output_type="pil")
-        if isinstance(decoded, list) and len(decoded) == len(base_samples):
-            for sample, img in zip(base_samples, decoded):
-                if hasattr(sample, "image"):
-                    sample.image = img
+        decoded = self.adapter.decode_latents(final_state.components[comp], output_type="pt")
+        for idx, sample in enumerate(base_samples):
+            sample.height = finest.height
+            sample.width = finest.width
+            sample.image = (
+                decoded[idx].detach().cpu() if isinstance(decoded, torch.Tensor) else decoded[idx]
+            )
+            sample.all_latents = None
+        if reward_buffer is not None:
+            reward_buffer.add_samples(base_samples)
         return base_samples
 
     @staticmethod

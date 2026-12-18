@@ -403,12 +403,14 @@ def test_swd_first_principles_contracts_vjp_ema_optimizer_defaults_taps_and_vali
                 with torch.no_grad():
                     block.w.copy_(saved)
 
-        def forward_state(self, *, batch, state, times, **_kw):
+        def forward_state(self, *, batch, state, times, **kw):
             del batch, times
+            seen_guidance.append(kw.get("guidance_scale"))
             return SimpleNamespace(
                 velocity=LatentState({"latent": block(state.components["latent"])})
             )
 
+    seen_guidance = []
     fw_adapter = _FullWeightStubAdapter()
     fw_taps = resolve_backbone_taps(fw_adapter, (BackboneTapConfig(stream="image", layer=0),))
     swd_t = object.__new__(SwDTrainer)
@@ -431,7 +433,7 @@ def test_swd_first_principles_contracts_vjp_ema_optimizer_defaults_taps_and_vali
         mmd_kernel="linear",
         mmd_huber_c=None,
         mmd_taps=(BackboneTapConfig(stream="image", layer=0),),
-        teacher_guidance_scale=1.0,
+        teacher_guidance_scale=4.5,
     )
     swd_t._resolved_mmd_taps = fw_taps
 
@@ -469,3 +471,72 @@ def test_swd_first_principles_contracts_vjp_ema_optimizer_defaults_taps_and_vali
     torch.testing.assert_close(grad_actual, grad_oracle, atol=1e-6, rtol=1e-6)
     # Teacher weight never leaked into w_gen.grad during use_ref_parameters().
     assert w_gen.grad is None
+    # Feature-tap MMD must disable CFG (guidance_scale=1.0) even when teacher_guidance_scale=4.5.
+    assert seen_guidance == [1.0, 1.0]
+
+
+def test_swd_sample_batch_routes_standard_evaluate_under_generator_variant(monkeypatch):
+    """Standard evaluate() calls SwDTrainer.sample_batch() under the generator variant."""
+    from contextlib import contextmanager
+    from dataclasses import dataclass
+    from types import SimpleNamespace
+    from typing import Optional
+
+    from flow_factory.models.stable_diffusion.sd3_5 import SD3_5Adapter
+    from flow_factory.samples import BaseSample, LatentState
+    from flow_factory.trainers.abc import BaseTrainer
+
+    @dataclass
+    class _ImgSample(BaseSample):
+        image: Optional[torch.Tensor] = None
+
+    variants = []
+
+    @contextmanager
+    def _use_variant(name):
+        variants.append(name)
+        yield
+
+    trainer = object.__new__(SwDTrainer)
+    trainer.accelerator = SimpleNamespace(device=torch.device("cpu"))
+    trainer.training_args = SwDTrainingArguments(
+        scale_schedule=(
+            {"height": 64, "width": 64, "sigma_start": 1.0, "sigma_end": 0.5, "num_steps": 1},
+            {"height": 128, "width": 128, "sigma_start": 0.5, "sigma_end": 0.0, "num_steps": 1},
+        )
+    )
+    trainer.eval_args = SimpleNamespace(guidance_scale=1.0, seed=42)
+
+    init_calls = []
+
+    def _fake_base_sample_batch(self, batch, reward_buffer=None, **kwargs):
+        init_calls.append(dict(kwargs))
+        return [
+            _ImgSample(
+                prompt=p,
+                height=kwargs["height"],
+                width=kwargs["width"],
+                all_latents=torch.zeros(1, 4, 8, 8),
+            )
+            for p in batch["prompt"]
+        ]
+
+    monkeypatch.setattr(BaseTrainer, "sample_batch", _fake_base_sample_batch)
+    trainer.adapter = SimpleNamespace(
+        use_component_variant=_use_variant,
+        multiscale_surface=SD3_5Adapter.multiscale_surface,
+        pipeline=SimpleNamespace(vae_scale_factor=8),
+        decode_latents=lambda lat, output_type="pt": torch.full(
+            (lat.shape[0], 3, 128, 128), 0.25, dtype=torch.float32
+        ),
+    )
+    trainer.sample_progressive = lambda stacked, init_state, **_kw: LatentState(
+        {"latent": torch.ones(len(stacked["prompt"]), 4, 16, 16)}
+    )
+
+    out = trainer.sample_batch({"prompt": ["x"]}, compute_log_prob=False, trajectory_indices=None)
+    assert variants == ["generator"]
+    assert init_calls[0]["initial_state_only"] is True
+    assert init_calls[0]["height"] == 64
+    assert out[0].height == 128 and out[0].width == 128 and out[0].all_latents is None
+    assert tuple(out[0].image.shape) == (3, 128, 128)
