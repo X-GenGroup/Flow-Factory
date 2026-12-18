@@ -222,7 +222,6 @@ def _worker(rank, store_path, result_dir, options):
                             "step": int(step) if step is not None else len(curve),
                             "loss": float(values["train/loss"]),
                             "grad_norm": float(values.get("train/grad_norm", 0.0)),
-                            "stage": float(values.get("train/pyramid_stage", -1.0)),
                         }
                     )
                 return orig_log(values, step=step)
@@ -289,7 +288,6 @@ def _worker(rank, store_path, result_dir, options):
                             "step": int(step) if step is not None else len(curve),
                             "loss": float(values["train/loss"]),
                             "grad_norm": float(values.get("train/grad_norm", 0.0)),
-                            "stage": float(values.get("train/pyramid_stage", -1.0)),
                         }
                     )
                 return orig_log(values, step=step)
@@ -358,7 +356,7 @@ def test_cuda_pyramid_flow_fsdp2_tp_cp_training_resume_and_progressive_eval(tmp_
     for row in base_records[0]["curve"]:
         print(
             f"CURVE [pyramid-flow][latent_resample][step={row['step']}] "
-            f"stage={int(row['stage'])} loss={row['loss']:.6f} grad_norm={row['grad_norm']:.6f}"
+            f"loss={row['loss']:.6f} grad_norm={row['grad_norm']:.6f}"
         )
 
     res_records = run_gloo_ranks(
@@ -383,5 +381,5 @@ def test_cuda_pyramid_flow_fsdp2_tp_cp_training_resume_and_progressive_eval(tmp_
     for row in px_records[0]["curve"]:
         print(
             f"CURVE [pyramid-flow][pixel_encode][step={row['step']}] "
-            f"stage={int(row['stage'])} loss={row['loss']:.6f} grad_norm={row['grad_norm']:.6f}"
+            f"loss={row['loss']:.6f} grad_norm={row['grad_norm']:.6f}"
         )

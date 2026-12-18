@@ -41,7 +41,6 @@ from ...models.multiscale import (
 from ...models.output_state import DecodedMediaBatch
 from ...models.sft_dropout import resolve_sft_dropout
 from ...samples import BaseSample, ComponentTimes, LatentState, NoisedState, StackedSampleBatch
-from ...utils.dist import data_parallel_geometry
 from ...utils.noise_schedule import TIMESTEP_MAX
 from ..abc import BaseTrainer
 from ..common.context_parallel import ContextParallelTrainingCapability
@@ -468,25 +467,15 @@ class PyramidFlowTrainer(BaseTrainer):
     def _record_condition_metrics(self, metrics, batch, masks, loss) -> None:
         counts = getattr(self, "_sft_counts", None)
         if counts is None:
-            self._sft_counts = counts = defaultdict(int)
-        for model_input, mask in zip(batch.model_inputs, masks, strict=True):
-            task = "reference" if model_input.media else "prompt"
-            counts[task, "records"] += 1
-            counts[task, "eligible"] += bool(
-                model_input.prompt
-                or (model_input.media and not self.sft_policy.cached_empty_caption)
-            )
-            counts[task, "dropped"] += bool(mask)
-            for segment in mask:
-                counts[task, segment.partition(":")[0]] += 1
+            self._sft_counts = counts = [0, 0]
+        for mask in masks:
+            counts[0] += int(bool(mask))
+            counts[1] += 1
         if self.accelerator.sync_gradients:
-            replicas, _ = data_parallel_geometry(self.accelerator)
-            for task in ("prompt", "reference"):
-                for key in ("records", "eligible", "dropped", "text", "images", "vit", "vae"):
-                    metrics[f"condition_dropout/{task}/{key}"].append(
-                        loss.new_tensor(counts[task, key] * replicas)
-                    )
-            counts.clear()
+            rate = counts[0] / max(counts[1], 1)
+            metrics["condition_dropout_rate"].append(loss.new_tensor(rate))
+            counts[0] = 0
+            counts[1] = 0
 
     def optimize_batch(self, batch: Any) -> None:
         """Apply one multi-scale flow-matching microstep to a demonstration batch."""
@@ -602,10 +591,6 @@ class PyramidFlowTrainer(BaseTrainer):
             if masks is not None:
                 self._record_condition_metrics(loss_info, batch, masks, loss)
             loss_info["loss"].append(loss.detach())
-            loss_info["pyramid_flow_loss"].append(loss.detach())
-            loss_info["pyramid_stage"].append(
-                torch.tensor(float(stage_index), device=self.accelerator.device)
-            )
             if self.accelerator.sync_gradients:
                 self._loss_info = self._apply_optimizer_step(loss_info)
 
@@ -639,56 +624,68 @@ class PyramidFlowTrainer(BaseTrainer):
     def sample_batch(
         self,
         batch: Dict[str, Any],
-        is_eval: bool = False,
-        generator: Optional[torch.Generator] = None,
-        **kwargs: Any,
+        reward_buffer: Optional[Any] = None,
+        **extra_inference_kwargs: Any,
     ) -> List[BaseSample]:
-        """Route standard periodic ``evaluate()`` through train-consistent progressive sampling."""
-        if not is_eval:
-            return super().sample_batch(batch, is_eval=is_eval, generator=generator, **kwargs)
+        """Route periodic ``evaluate()`` through train-consistent progressive sampling."""
         schedule = self._resolved_schedule()
+        stage0 = schedule.stages[0].geometry
         finest = schedule.target_geometry
-        # Reuse adapter's initial-state builder at target geometry, then sample progressively.
-        base_samples = super().sample_batch(
-            batch,
-            is_eval=True,
-            generator=generator,
-            num_inference_steps=1,
-            height=finest.height,
-            width=finest.width,
-            **kwargs,
-        )
+        guidance_scale = extra_inference_kwargs.get("guidance_scale", self.eval_args.guidance_scale)
+        eval_gen = extra_inference_kwargs.get("generator")
+
+        init_kwargs = {
+            **extra_inference_kwargs,
+            "height": stage0.height,
+            "width": stage0.width,
+            "num_inference_steps": 1,
+            "trajectory_indices": (0,),
+            "initial_state_only": True,
+            "compute_log_prob": False,
+        }
+        if stage0.num_frames is not None:
+            init_kwargs["num_frames"] = stage0.num_frames
+
+        base_samples = super().sample_batch(batch, reward_buffer=None, **init_kwargs)
         stacked = BaseSample.stack(base_samples)
+        device = self.accelerator.device
         for key in list(stacked.keys()):
             if isinstance(stacked[key], torch.Tensor):
-                stacked[key] = stacked[key].to(self.accelerator.device)
-        first = base_samples[0]
-        raw_latents = getattr(first, "latents", None)
-        if not isinstance(raw_latents, torch.Tensor):
-            return base_samples
-        template = LatentState(
-            {
-                self.adapter.multiscale_surface.spatial_components[0]: torch.cat(
-                    [getattr(s, "latents").to(self.accelerator.device) for s in base_samples],
-                    dim=0,
-                )
-            }
+                stacked[key] = stacked[key].to(device)
+        comp = self.adapter.multiscale_surface.spatial_components[0]
+        if not all(getattr(s, "all_latents", None) is not None for s in base_samples):
+            raise RuntimeError(
+                f"{type(self).__name__}.sample_batch requires adapter.inference to return "
+                "initial all_latents when initial_state_only=True"
+            )
+        init_tensor = torch.stack([s.all_latents[0].to(device) for s in base_samples], dim=0)
+
+        jump_seed = int(
+            self.eval_args.seed if self.eval_args.seed is not None else self.training_args.seed
         )
+        if isinstance(eval_gen, list) and eval_gen:
+            jump_seed = int(eval_gen[0].initial_seed()) & 0x7FFFFFFF
+        elif isinstance(eval_gen, torch.Generator):
+            jump_seed = int(eval_gen.initial_seed()) & 0x7FFFFFFF
+        jump_gen = torch.Generator(device="cpu").manual_seed(jump_seed + 10007)
+
         final_state = self.sample_progressive(
             stacked,
-            template,
-            initial_geometry=finest,
-            generator=generator,
-            forward_kwargs={"guidance_scale": self.eval_args.guidance_scale},
+            LatentState({comp: init_tensor}),
+            initial_geometry=stage0,
+            generator=jump_gen,
+            forward_kwargs={"guidance_scale": float(guidance_scale)},
         )
-        decoded = self.adapter.decode_latents(
-            final_state.components[self.adapter.multiscale_surface.spatial_components[0]],
-            output_type="pil",
-        )
-        if isinstance(decoded, list) and len(decoded) == len(base_samples):
-            for sample, img in zip(base_samples, decoded):
-                if hasattr(sample, "image"):
-                    sample.image = img
+        decoded = self.adapter.decode_latents(final_state.components[comp], output_type="pt")
+        for idx, sample in enumerate(base_samples):
+            sample.height = finest.height
+            sample.width = finest.width
+            sample.image = (
+                decoded[idx].detach().cpu() if isinstance(decoded, torch.Tensor) else decoded[idx]
+            )
+            sample.all_latents = None
+        if reward_buffer is not None:
+            reward_buffer.add_samples(base_samples)
         return base_samples
 
     def _get_loss_info(self) -> Dict[str, List[torch.Tensor]]:

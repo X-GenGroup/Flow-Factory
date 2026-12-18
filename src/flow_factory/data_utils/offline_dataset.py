@@ -268,6 +268,41 @@ class OfflineDataset(Dataset):
         media_digest_cache: MutableMapping[str, str] = (
             {} if _media_digest_cache is None else _media_digest_cache
         )
+        # Pre-warm media SHA-256 digests concurrently to avoid serial network-FS latency.
+        uncached_paths: List[str] = []
+        seen_paths: set[str] = set()
+        for record in normalized_records:
+            for asset in record.model_input.media:
+                if asset.path not in media_digest_cache and asset.path not in seen_paths:
+                    seen_paths.add(asset.path)
+                    uncached_paths.append(asset.path)
+            for _label, candidate in supervision_candidates(record):
+                for asset in candidate.media:
+                    if asset.path not in media_digest_cache and asset.path not in seen_paths:
+                        seen_paths.add(asset.path)
+                        uncached_paths.append(asset.path)
+        if len(uncached_paths) > 1:
+            from concurrent.futures import ThreadPoolExecutor
+
+            with ThreadPoolExecutor(max_workers=min(32, len(uncached_paths))) as executor:
+                for path, digest in zip(
+                    uncached_paths,
+                    executor.map(_stream_media_content_sha256, uncached_paths),
+                ):
+                    media_digest_cache[path] = digest
+
+        # Validate Arrow-backed condition caches column-wise so startup reads only
+        # the reserved ID column instead of deserializing tens of GB of embeddings.
+        cached_condition_ids: Sequence[Any] | None = None
+        column_names = getattr(stable_condition_cache, "column_names", None)
+        if isinstance(column_names, (list, tuple)):
+            if OFFLINE_CONDITION_ID_COLUMN not in column_names:
+                raise ValueError(
+                    "condition cache is missing reserved identity column "
+                    f"{OFFLINE_CONDITION_ID_COLUMN!r}"
+                )
+            cached_condition_ids = list(stable_condition_cache[OFFLINE_CONDITION_ID_COLUMN])
+
         for index, record in enumerate(normalized_records):
             condition_id = compute_offline_condition_id(
                 record,
@@ -281,12 +316,20 @@ class OfflineDataset(Dataset):
                 source_name=source_name,
                 _media_digest_cache=media_digest_cache,
             )
-            _extract_condition(
-                stable_condition_cache[index],
-                expected_condition_id=condition_id,
-                index=index,
-                mismatch_error=ValueError,
-            )
+            if cached_condition_ids is not None:
+                actual_condition_id = cached_condition_ids[index]
+                if actual_condition_id != condition_id:
+                    raise ValueError(
+                        "condition cache identity mismatch at index "
+                        f"{index}: expected {condition_id!r}, got {actual_condition_id!r}"
+                    )
+            else:
+                _extract_condition(
+                    stable_condition_cache[index],
+                    expected_condition_id=condition_id,
+                    index=index,
+                    mismatch_error=ValueError,
+                )
             condition_ids.append(condition_id)
             record_ids.append(record_id)
 

@@ -392,3 +392,142 @@ def test_pyramid_audio_video_mixed_and_shared_clocks():
     )
     assert times_indep.sigma["video"].item() == pytest.approx(1.0 / 3.0, abs=1e-5)
     assert times_indep.sigma["audio"].item() == pytest.approx(0.8, abs=1e-5)
+
+
+def test_pyramid_flow_sample_batch_routes_standard_evaluate_and_records_clean_dropout_rate(
+    monkeypatch,
+):
+    """Standard evaluate() calls sample_batch() without is_eval and gets progressive 1024px output."""
+    from collections import defaultdict
+    from dataclasses import dataclass
+    from typing import Optional
+
+    from flow_factory.samples import BaseSample
+    from flow_factory.trainers.abc import BaseTrainer
+
+    @dataclass
+    class _ImgSample(BaseSample):
+        image: Optional[torch.Tensor] = None
+
+    trainer = object.__new__(PyramidFlowTrainer)
+    trainer.accelerator = SimpleNamespace(device=torch.device("cpu"), sync_gradients=True)
+    trainer.training_args = PyramidFlowTrainingArguments(
+        scale_schedule=(
+            {"height": 64, "width": 64, "sigma_start": 1.0, "sigma_end": 0.5, "num_steps": 2},
+            {"height": 128, "width": 128, "sigma_start": "auto", "sigma_end": 0.0, "num_steps": 2},
+        )
+    )
+    trainer.eval_args = SimpleNamespace(guidance_scale=4.5, seed=42)
+
+    init_calls = []
+    prog_calls = []
+
+    def _fake_base_sample_batch(self, batch, reward_buffer=None, **kwargs):
+        init_calls.append(dict(kwargs))
+        return [
+            _ImgSample(
+                prompt=p,
+                height=kwargs["height"],
+                width=kwargs["width"],
+                all_latents=torch.zeros(1, 4, 8, 8),
+            )
+            for p in batch["prompt"]
+        ]
+
+    monkeypatch.setattr(BaseTrainer, "sample_batch", _fake_base_sample_batch)
+    from flow_factory.models.stable_diffusion.sd3_5 import SD3_5Adapter
+
+    trainer.adapter = SimpleNamespace(
+        multiscale_surface=SD3_5Adapter.multiscale_surface,
+        pipeline=SimpleNamespace(vae_scale_factor=8),
+        decode_latents=lambda lat, output_type="pt": torch.full(
+            (lat.shape[0], 3, 128, 128), 0.5, dtype=torch.float32
+        ),
+    )
+
+    def _fake_sample_progressive(
+        stacked, init_state, *, initial_geometry, generator, forward_kwargs
+    ):
+        prog_calls.append(
+            (initial_geometry, tuple(init_state.components["latent"].shape), forward_kwargs)
+        )
+        return LatentState({"latent": torch.ones(len(stacked["prompt"]), 4, 16, 16)})
+
+    trainer.sample_progressive = _fake_sample_progressive
+
+    buffered = []
+    buf = SimpleNamespace(add_samples=lambda xs: buffered.extend(xs))
+    out = trainer.sample_batch(
+        {"prompt": ["a", "b"]},
+        reward_buffer=buf,
+        compute_log_prob=False,
+        generator=[torch.Generator().manual_seed(7), torch.Generator().manual_seed(8)],
+        trajectory_indices=None,
+    )
+    assert len(init_calls) == 1
+    assert init_calls[0]["initial_state_only"] is True
+    assert init_calls[0]["trajectory_indices"] == (0,)
+    assert init_calls[0]["height"] == 64 and init_calls[0]["width"] == 64
+    assert prog_calls == [(ScaleGeometry(64, 64), (2, 4, 8, 8), {"guidance_scale": 4.5})]
+    assert len(out) == 2 and len(buffered) == 2
+    assert all(s.height == 128 and s.width == 128 and s.all_latents is None for s in out)
+    assert all(
+        isinstance(s.image, torch.Tensor) and tuple(s.image.shape) == (3, 128, 128) for s in out
+    )
+
+    metrics = defaultdict(list)
+    trainer._record_condition_metrics(
+        metrics,
+        batch=None,
+        masks=[("text",), (), (), ("text",)],
+        loss=torch.tensor(1.0),
+    )
+    assert list(metrics.keys()) == ["condition_dropout_rate"]
+    assert metrics["condition_dropout_rate"][0].item() == pytest.approx(0.5)
+
+
+def test_offline_dataset_validates_arrow_condition_ids_columnwise(tmp_path):
+    """Arrow-backed condition caches must validate IDs via column access without row deserialization."""
+    from PIL import Image
+
+    from flow_factory.data_utils.offline_dataset import (
+        OFFLINE_CONDITION_ID_COLUMN,
+        OfflineDataset,
+        compute_offline_condition_id,
+    )
+    from flow_factory.data_utils.schema import normalize_v2_record
+
+    img_path = tmp_path / "img.png"
+    Image.new("RGB", (16, 16), color=(10, 20, 30)).save(img_path)
+    rec = normalize_v2_record(
+        {
+            "schema_version": 2,
+            "input": {"prompt": "a blue box"},
+            "supervision": {
+                "type": "demonstration",
+                "target": {"media": [{"type": "image", "path": str(img_path)}]},
+            },
+        },
+        dataset_dir=tmp_path,
+    )
+    cid = compute_offline_condition_id(rec, index=0, source_name="src")
+
+    class _ColumnCache:
+        column_names = [OFFLINE_CONDITION_ID_COLUMN, "prompt_embeds"]
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, key):
+            if key == OFFLINE_CONDITION_ID_COLUMN:
+                return [cid]
+            raise AssertionError(f"row-wise access {key!r} must not occur during __init__")
+
+    ds = OfflineDataset(
+        [rec],
+        _ColumnCache(),
+        source_name="src",
+        source_id=0,
+        supervision_type="demonstration",
+    )
+    assert len(ds) == 1
