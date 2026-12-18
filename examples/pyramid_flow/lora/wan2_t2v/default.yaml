@@ -44,6 +44,7 @@ train:
   transition_mode: "corrected_noise"
   upsample_mode: "tight_frame"
   stage_encoding_mode: "latent_resample"
+  time_shift: 3.0
   condition_dropout: 0.1
   frame_rate: 16.0
   scale_schedule:

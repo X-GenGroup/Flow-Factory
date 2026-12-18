@@ -39,7 +39,13 @@ convention:
     with `train.upsample_beta` strictly in `(0, 1)`.
   - `nearest`: replication baseline (useful for integer reproduction or ablations).
 - `train.stage_encoding_mode`: `latent_resample` (default, encodes target media
-  once at full resolution and applies exact area downsampling) or `pixel_encode`.
+  once at full resolution and applies exact area downsampling) or `pixel_encode`
+  (recommended for non-scale-equivariant VAEs such as SD3.5 so every stage trains
+  on crisp native VAE latents).
+- `train.time_shift`: positive noise-odds multiplier (default `1.0`, linear).
+  Warps both intra-stage training sampling and progressive Euler stepping within
+  each stage's `[sigma_end, sigma_start]` while preserving both stage boundaries
+  and exact straight-line ODE parity (e.g. `3.0` for SD3.5).
 - `train.audio_clock`: `auto` (default), `independent`, or `shared` for multimodal
   audio-video adapters (`ltx2_t2av`, `ltx2_i2av`, `minimax-h3-*`).
 - `train.condition_dropout`: reuses SFT condition dropout (`0.0..1.0` or `"native"`).

@@ -157,6 +157,16 @@ class PyramidFlowTrainingArguments(TrainingArguments):
         default=0.1,
         metadata={"help": "Condition dropout probability in [0, 1], or 'native'."},
     )
+    time_shift: float = field(
+        default=1.0,
+        metadata={
+            "help": (
+                "Noise-odds multiplier warping both intra-stage training sampling and "
+                "progressive Euler step placement within each stage's [sigma_end, sigma_start]. "
+                "1.0 is linear; larger values (e.g. 3.0 for SD3.5) concentrate steps at higher noise."
+            )
+        },
+    )
 
     def __post_init__(self) -> None:
         if self.trainer_type != "pyramid-flow":
@@ -211,6 +221,18 @@ class PyramidFlowTrainingArguments(TrainingArguments):
                     f"train.condition_dropout must be in [0, 1] or 'native', got {mode!r}"
                 )
             self.condition_dropout = float(mode)
+
+        if isinstance(self.time_shift, bool) or not isinstance(self.time_shift, Real):
+            raise TypeError(
+                "train.time_shift must be a finite positive real number, received "
+                f"{type(self.time_shift).__name__}: {self.time_shift!r}"
+            )
+        resolved_shift = float(self.time_shift)
+        if not math.isfinite(resolved_shift) or resolved_shift <= 0.0:
+            raise ValueError(
+                f"train.time_shift must be finite and > 0, received {self.time_shift!r}"
+            )
+        self.time_shift = resolved_shift
 
         schedule = ScaleSchedule.from_sequence(
             self.scale_schedule,

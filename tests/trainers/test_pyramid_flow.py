@@ -531,3 +531,115 @@ def test_offline_dataset_validates_arrow_condition_ids_columnwise(tmp_path):
         supervision_type="demonstration",
     )
     assert len(ds) == 1
+
+
+def test_pyramid_time_shift_warps_train_and_inference_with_exact_ode_parity():
+    from flow_factory.samples import BaseSample, StackedSampleBatch
+    from flow_factory.trainers.common.progressive_sampling import (
+        progressive_sample_latents,
+        shifted_stage_sigma_grid,
+        warp_stage_sigma,
+    )
+
+    with pytest.raises(TypeError, match="time_shift"):
+        PyramidFlowTrainingArguments(time_shift=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="time_shift"):
+        PyramidFlowTrainingArguments(time_shift=0.0)
+    with pytest.raises(ValueError, match="time_shift"):
+        PyramidFlowTrainingArguments(time_shift=-1.0)
+
+    # shift=3.0 on [1.0, 0.0] matches standard rectified-flow shift 3u/(1+2u).
+    grid = shifted_stage_sigma_grid(1.0, 0.0, 4, time_shift=3.0)
+    assert grid[0] == pytest.approx(1.0)
+    assert grid[-1] == pytest.approx(0.0)
+    assert grid[2] == pytest.approx(3.0 * 0.5 / (1.0 + 2.0 * 0.5))  # 0.75
+    assert grid[1] > 0.75 > grid[3] > 0.0
+
+    # Restricted to a sub-interval [0.857143, 0.5], endpoints stay exact and midpoint shifts higher.
+    sub_grid = shifted_stage_sigma_grid(0.857143, 0.5, 4, time_shift=3.0)
+    assert sub_grid[0] == pytest.approx(0.857143)
+    assert sub_grid[-1] == pytest.approx(0.5)
+    assert sub_grid[2] > 0.5 * (0.857143 + 0.5)
+
+    # Training batch with time_shift=3.0 stays on the exact straight-line ODE segment.
+    adapter = _grid_adapter(velocity_direction="noise")
+    spec = JumpOperatorSpec(upsample="tight_frame")
+    schedule = ScaleSchedule(
+        (
+            ScaleStage(
+                geometry=ScaleGeometry(64, 64),
+                sigma_start=1.0,
+                sigma_end=0.75,
+                num_steps=4,
+                transition="corrected_noise",
+                jump_spec=spec,
+            ),
+            ScaleStage(
+                geometry=ScaleGeometry(96, 96),
+                sigma_start="auto",
+                sigma_end=0.0,
+                num_steps=4,
+                transition="corrected_noise",
+                jump_spec=spec,
+            ),
+        )
+    )
+    torch.manual_seed(17)
+    x0 = torch.randn(2, 4, 12, 12)
+    clean = LatentState({"latent": x0})
+    u_mid = torch.tensor([0.5, 0.5])
+    noised_mid, times_mid = build_pyramid_stage_training_batch(
+        adapter,
+        clean,
+        schedule,
+        stage_index=1,
+        local_u=u_mid,
+        noise_generator=torch.Generator().manual_seed(41),
+        time_shift=3.0,
+    )
+    resolved = schedule.resolve_for_latent_grids([(8, 8), (12, 12)])
+    s_start = float(resolved.stages[1].sigma_start)
+    expected_sigma = warp_stage_sigma(s_start, 0.0, u_mid, time_shift=3.0)
+    torch.testing.assert_close(times_mid.sigma["latent"], expected_sigma)
+    # Single Euler step from sigma_mid to 0 along the exact target velocity recovers x0!
+    ds = -times_mid.sigma["latent"].reshape(2, 1, 1, 1)
+    recovered = (
+        noised_mid.state.components["latent"] + ds * noised_mid.target_velocity.components["latent"]
+    )
+    torch.testing.assert_close(recovered, x0, atol=1e-5, rtol=1e-5)
+
+    # progressive_sample_latents passes the exact shifted sigma schedule to adapter.forward_state.
+    seen_sigmas: list[float] = []
+
+    def _build_times(t, batch=None):
+        del batch
+        s = t / 1000.0
+        return SimpleNamespace(
+            timestep={"latent": t},
+            next_timestep={"latent": torch.zeros_like(t)},
+            sigma={"latent": s},
+            next_sigma={"latent": torch.zeros_like(s)},
+        )
+
+    def _forward_state(batch, state, times, **kwargs):
+        del batch, kwargs
+        seen_sigmas.append(float(times.sigma["latent"][0].item()))
+        return SimpleNamespace(
+            velocity=LatentState({"latent": torch.zeros_like(state.components["latent"])})
+        )
+
+    adapter.build_training_component_times = _build_times
+    adapter.forward_state = _forward_state
+    batch = StackedSampleBatch([BaseSample(height=64, width=64)])
+    progressive_sample_latents(
+        adapter,
+        batch,
+        schedule,
+        initial_state=LatentState({"latent": torch.zeros(1, 4, 8, 8)}),
+        initial_geometry=ScaleGeometry(64, 64),
+        generator=torch.Generator().manual_seed(3),
+        time_shift=3.0,
+    )
+    expected_stage0 = shifted_stage_sigma_grid(1.0, 0.75, 4, time_shift=3.0)[:-1]
+    expected_stage1 = shifted_stage_sigma_grid(s_start, 0.0, 4, time_shift=3.0)[:-1]
+    assert seen_sigmas == pytest.approx(expected_stage0 + expected_stage1)
