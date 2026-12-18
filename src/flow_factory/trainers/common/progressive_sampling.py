@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
+from numbers import Real
 from typing import Any, Literal, Optional
 
 import torch
@@ -42,6 +43,68 @@ from ...samples import ComponentTimes, LatentState, StackedSampleBatch
 from ...utils.noise_schedule import TIMESTEP_MAX
 
 AudioClockMode = Literal["auto", "independent", "shared"]
+
+
+def _validate_time_shift(time_shift: float) -> float:
+    if isinstance(time_shift, bool) or not isinstance(time_shift, Real):
+        raise TypeError(
+            f"expected finite positive real number for time_shift, received "
+            f"{type(time_shift).__name__}: {time_shift!r}"
+        )
+    shift = float(time_shift)
+    if not math.isfinite(shift) or shift <= 0.0:
+        raise ValueError(f"expected finite time_shift > 0, received {time_shift!r}")
+    return shift
+
+
+def warp_stage_sigma(
+    sigma_start: float,
+    sigma_end: float,
+    progress: torch.Tensor,
+    *,
+    time_shift: float = 1.0,
+) -> torch.Tensor:
+    """Map stage progress in ``[0, 1]`` to ``sigma`` in ``[sigma_end, sigma_start]``.
+
+    Applies the rectified-flow noise-odds shift ``sigma(u) = s*u / (1 + (s - 1)*u)``
+    restricted to ``[sigma_end, sigma_start]`` so both endpoints are preserved exactly
+    for any finite ``time_shift > 0``. When ``time_shift == 1.0``, reduces identically
+    to linear interpolation ``sigma_start - progress * (sigma_start - sigma_end)``.
+    """
+    shift = _validate_time_shift(time_shift)
+    s0 = float(sigma_start)
+    s1 = float(sigma_end)
+    if not (0.0 <= s1 < s0 <= 1.0):
+        raise ValueError(
+            f"warp_stage_sigma requires 0 <= sigma_end < sigma_start <= 1, "
+            f"received sigma_start={sigma_start!r}, sigma_end={sigma_end!r}"
+        )
+    p = progress.to(torch.float64).clamp(0.0, 1.0)
+    if shift == 1.0:
+        return (s0 - p * (s0 - s1)).to(torch.float32)
+
+    u_start = s0 / (shift - (shift - 1.0) * s0)
+    u_end = s1 / (shift - (shift - 1.0) * s1)
+    u = u_start - p * (u_start - u_end)
+    sigma = (shift * u) / (1.0 + (shift - 1.0) * u)
+    return sigma.clamp(min=s1, max=s0).to(torch.float32)
+
+
+def shifted_stage_sigma_grid(
+    sigma_start: float,
+    sigma_end: float,
+    num_steps: int,
+    *,
+    time_shift: float = 1.0,
+) -> list[float]:
+    """Return ``num_steps + 1`` monotone stage sigmas from ``sigma_start`` to ``sigma_end``."""
+    if type(num_steps) is not int or num_steps < 1:
+        raise ValueError(f"expected positive int for num_steps, received {num_steps!r}")
+    progress = torch.linspace(0.0, 1.0, num_steps + 1, dtype=torch.float64)
+    sigmas = warp_stage_sigma(sigma_start, sigma_end, progress, time_shift=time_shift).tolist()
+    sigmas[0] = float(sigma_start)
+    sigmas[-1] = float(sigma_end)
+    return sigmas
 
 
 def _project_clean_state(
@@ -236,6 +299,7 @@ def progressive_sample_latents(
     forward_kwargs: Optional[Mapping[str, Any]] = None,
     audio_clock: AudioClockMode = "auto",
     autocast_dtype: Optional[torch.dtype] = None,
+    time_shift: float = 1.0,
 ) -> LatentState:
     """Execute coarse-to-fine progressive sampling over ``schedule``.
 
@@ -355,7 +419,9 @@ def progressive_sample_latents(
             state = _restore_conditioned(adapter, surface, state, stage_batch, stage.geometry)
 
         assert isinstance(stage.sigma_start, float)
-        sigmas = torch.linspace(stage.sigma_start, stage.sigma_end, stage.num_steps + 1).tolist()
+        sigmas = shifted_stage_sigma_grid(
+            stage.sigma_start, stage.sigma_end, stage.num_steps, time_shift=time_shift
+        )
         is_last_stage = stage_idx == resolved.num_stages - 1
         next_stage = None if is_last_stage else resolved.stages[stage_idx + 1]
 

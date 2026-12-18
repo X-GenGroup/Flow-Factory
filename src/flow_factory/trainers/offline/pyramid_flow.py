@@ -53,7 +53,7 @@ from ..common.group_noise import (
     record_noise_ids,
 )
 from ..common.offline_batch import bind_prepared_condition_output, resolve_offline_condition
-from ..common.progressive_sampling import progressive_sample_latents
+from ..common.progressive_sampling import progressive_sample_latents, warp_stage_sigma
 from ..forward_process import forward_velocity_state
 
 
@@ -240,6 +240,7 @@ def build_pyramid_stage_training_batch(
     audio_u: Optional[torch.Tensor] = None,
     audio_clock: Literal["auto", "independent", "shared"] = "auto",
     clean_prev_state: Optional[LatentState] = None,
+    time_shift: float = 1.0,
 ) -> Tuple[NoisedState, ComponentTimes]:
     """Construct stage-``stage_index`` ``NoisedState`` and ``ComponentTimes``.
 
@@ -329,7 +330,10 @@ def build_pyramid_stage_training_batch(
         use_indep_audio = False
 
     u = local_u.float().clamp(0.0, 1.0)
-    sigma_spatial = sigma_start - u * delta_sigma  # in [sigma_end, sigma_start]
+    sigma_spatial = warp_stage_sigma(sigma_start, sigma_end, u, time_shift=time_shift)
+    # Parameterize the straight-line segment linearly in sigma so exact constant velocity
+    # (x_start - x_end) / delta_sigma holds for any time_shift > 0.
+    line_frac = ((sigma_start - sigma_spatial) / delta_sigma).clamp(0.0, 1.0)
     velocity_sign = 1.0 if getattr(adapter, "flow_velocity_direction", "noise") == "noise" else -1.0
 
     noised_components: dict[str, torch.Tensor] = {}
@@ -364,8 +368,8 @@ def build_pyramid_stage_training_batch(
             else:
                 x_start = (1.0 - sigma_start) * x_blur.float() + sigma_start * noise
             x_end = (1.0 - sigma_end) * x0.float() + sigma_end * noise
-            u_view = u.to(device=x0.device, dtype=torch.float32).reshape(view_shape)
-            x_t = ((1.0 - u_view) * x_start + u_view * x_end).to(x0.dtype)
+            frac_view = line_frac.to(device=x0.device, dtype=torch.float32).reshape(view_shape)
+            x_t = ((1.0 - frac_view) * x_start + frac_view * x_end).to(x0.dtype)
             v_target = (velocity_sign * (x_start - x_end) / delta_sigma).to(x0.dtype)
             comp_sigma = sigma_spatial.to(device=x0.device, dtype=torch.float32)
 
@@ -453,6 +457,7 @@ class PyramidFlowTrainer(BaseTrainer):
             "upsample_beta": self.training_args.upsample_beta,
             "stage_encoding_mode": self.training_args.stage_encoding_mode,
             "audio_clock": self.training_args.audio_clock,
+            "time_shift": self.training_args.time_shift,
         }
 
     def _sample_stage_index(self, generator: torch.Generator, num_stages: int) -> int:
@@ -562,6 +567,7 @@ class PyramidFlowTrainer(BaseTrainer):
             audio_u=audio_u,
             audio_clock=self.training_args.audio_clock,
             clean_prev_state=clean_prev_state,
+            time_shift=self.training_args.time_shift,
         )
         stage_batch = surface.build_scale_forward_context(
             self.adapter,
@@ -618,6 +624,7 @@ class PyramidFlowTrainer(BaseTrainer):
             forward_kwargs=forward_kwargs,
             audio_clock=self.training_args.audio_clock,
             autocast_dtype=self._autocast_dtype(),
+            time_shift=self.training_args.time_shift,
         )
 
     @torch.no_grad()
