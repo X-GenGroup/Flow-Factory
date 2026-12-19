@@ -653,6 +653,35 @@ class SwDTrainer(BaseTrainer):
         record_distillation_metric(self, "train/fake_fm_loss", fm_loss)
         return fm_loss
 
+    @staticmethod
+    def _attach_input_vjp_surrogate(
+        loss_leaf: torch.Tensor,
+        live_state: LatentState,
+        comp_names: Sequence[str],
+        vjps: Sequence[Optional[torch.Tensor]],
+    ) -> torch.Tensor:
+        """Attach exact input-level VJP back onto ``live_state`` without altering scalar value."""
+        surrogate = loss_leaf.detach()
+        for comp, grad in zip(comp_names, vjps):
+            if grad is None:
+                continue
+            live = live_state.components[comp].float()
+            vjp = grad.detach().to(device=live.device, dtype=torch.float32)
+            surrogate = surrogate + ((live - live.detach()) * vjp).sum()
+        return surrogate
+
+    @staticmethod
+    def _make_detached_leaf_state(
+        live_state: LatentState,
+    ) -> Tuple[Tuple[str, ...], List[torch.Tensor], LatentState]:
+        comp_names = tuple(live_state.component_names)
+        leaves = {
+            comp: live_state.components[comp].detach().float().requires_grad_(True)
+            for comp in comp_names
+        }
+        leaf_list = [leaves[comp] for comp in comp_names]
+        return comp_names, leaf_list, LatentState(leaves, active_masks=live_state.active_masks)
+
     def _compute_real_role_mmd_vjp_surrogate(
         self,
         item: _SwDWorkItem,
@@ -664,7 +693,8 @@ class SwDTrainer(BaseTrainer):
         weights into the live generator parameters and restores generator weights on exit.
         Computing ``d(L_MMD)/d(noised_gen)`` via ``torch.autograd.grad`` on detached leaves
         inside ``use_ref_parameters()`` (under ``no_sync``) prevents any gradient leakage
-        into teacher weights and guarantees exact dense-vs-frozen-teacher parity for both
+        into teacher weights, keeps activation-checkpoint recomputation under the exact
+        reference weights, and guarantees exact dense-vs-frozen-teacher parity for both
         LoRA and full-weight finetuning across DP, TP, SP, and CP.
         """
         args = self.training_args
@@ -676,7 +706,6 @@ class SwDTrainer(BaseTrainer):
             if self.model_bundle is not None
             else nullcontext()
         )
-        comp_names = noised_gen.component_names
         pause_mmd_ckpt = self._pause_checkpointing_for_taps(self._resolved_mmd_taps)
         with self.adapter.use_ref_parameters(), no_sync_ctx:
             with torch.no_grad():
@@ -689,12 +718,7 @@ class SwDTrainer(BaseTrainer):
                     forward_kwargs=mmd_kwargs,
                     pause_gradient_checkpointing=False,
                 )
-            leaves = {
-                comp: noised_gen.components[comp].detach().float().requires_grad_(True)
-                for comp in comp_names
-            }
-            leaf_list = [leaves[comp] for comp in comp_names]
-            leaf_state = LatentState(leaves, active_masks=noised_gen.active_masks)
+            comp_names, leaf_list, leaf_state = self._make_detached_leaf_state(noised_gen)
             gen_cap = capture_backbone_features(
                 self,
                 item.stage_batch,
@@ -713,17 +737,110 @@ class SwDTrainer(BaseTrainer):
                 rbf_sigma=args.mmd_rbf_sigma,
                 batch_level=args.mmd_batch_level,
             )
-            vjps = torch.autograd.grad(mmd_loss_leaf, leaf_list, allow_unused=True)
+            vjps = torch.autograd.grad(
+                mmd_loss_leaf, leaf_list, allow_unused=True, only_inputs=True
+            )
 
-        # Attach exact input VJP back onto the live generator graph without altering loss value.
-        surrogate = mmd_loss_leaf.detach()
-        for comp, grad in zip(comp_names, vjps):
-            if grad is None:
-                continue
-            live = noised_gen.components[comp].float()
-            vjp = grad.detach().to(device=live.device, dtype=torch.float32)
-            surrogate = surrogate + ((live - live.detach()) * vjp).sum()
-        return surrogate
+        return self._attach_input_vjp_surrogate(mmd_loss_leaf, noised_gen, comp_names, vjps)
+
+    def _compute_fake_role_tapped_vjp_surrogate(
+        self,
+        item: _SwDWorkItem,
+        noised_gen: LatentState,
+        *,
+        include_mmd: bool,
+        include_gan: bool,
+        fake_kwargs: Mapping[str, Any],
+        cp_size: int,
+    ) -> torch.Tensor:
+        """Compute exact input-level VJP of frozen-``fake`` ``L_MMD`` and/or ``L_GAN``.
+
+        Differentiating inside ``use_component_variant("fake")`` + ``freeze_role_parameters``
+        ensures non-reentrant activation checkpointing recomputes under the frozen ``fake``
+        weights rather than colliding with the live ``generator`` adapter during outer
+        ``loss.backward()``, while immediately releasing the fake backbone graph.
+        """
+        args = self.training_args
+        no_sync_ctx = (
+            self.accelerator.no_sync(self.model_bundle)
+            if self.model_bundle is not None
+            else nullcontext()
+        )
+        comp_names, leaf_list, leaf_state = self._make_detached_leaf_state(noised_gen)
+        with (
+            self.adapter.use_component_variant("fake"),
+            freeze_role_parameters(self, "fake"),
+            no_sync_ctx,
+        ):
+            weighted_leaf_terms: list[torch.Tensor] = []
+            cached_mmd_cap = None
+
+            if include_mmd:
+                pause_mmd_ckpt = self._pause_checkpointing_for_taps(self._resolved_mmd_taps)
+                with torch.no_grad():
+                    real_cap = capture_backbone_features(
+                        self,
+                        item.stage_batch,
+                        item.noised_real,
+                        item.probe_times,
+                        self._resolved_mmd_taps,
+                        forward_kwargs=fake_kwargs,
+                        pause_gradient_checkpointing=False,
+                    )
+                gen_cap = capture_backbone_features(
+                    self,
+                    item.stage_batch,
+                    leaf_state,
+                    item.probe_times,
+                    self._resolved_mmd_taps,
+                    forward_kwargs=fake_kwargs,
+                    pause_gradient_checkpointing=pause_mmd_ckpt,
+                )
+                cached_mmd_cap = gen_cap
+                mmd_loss_leaf = multi_tap_patch_mmd_loss(
+                    real_cap.captured,
+                    gen_cap.captured,
+                    self._resolved_mmd_taps,
+                    kernel=args.mmd_kernel,
+                    huber_c=args.mmd_huber_c,
+                    rbf_sigma=args.mmd_rbf_sigma,
+                    batch_level=args.mmd_batch_level,
+                )
+                record_distillation_metric(self, "train/mmd_loss", mmd_loss_leaf)
+                weighted_leaf_terms.append(args.mmd_loss_weight * mmd_loss_leaf)
+
+            if include_gan:
+                if (
+                    cached_mmd_cap is not None
+                    and self.training_args.gan_taps == self.training_args.mmd_taps
+                ):
+                    gan_cap = cached_mmd_cap
+                    gan_taps_for_head = self._resolved_mmd_taps
+                else:
+                    pause_gan_ckpt = self._pause_checkpointing_for_taps(self._resolved_gan_taps)
+                    gan_cap = capture_backbone_features(
+                        self,
+                        item.stage_batch,
+                        leaf_state,
+                        item.probe_times,
+                        self._resolved_gan_taps,
+                        forward_kwargs=fake_kwargs,
+                        pause_gradient_checkpointing=pause_gan_ckpt,
+                    )
+                    gan_taps_for_head = self._resolved_gan_taps
+                disc_proxy = self.get_auxiliary_module("discriminator")
+                fake_logits = disc_proxy(
+                    [gan_cap.captured[t.name] for t in gan_taps_for_head],
+                    cp_size=cp_size,
+                )
+                gan_g_loss_leaf = adversarial_generator_loss(fake_logits)
+                record_distillation_metric(self, "train/gan_gen_loss", gan_g_loss_leaf)
+                weighted_leaf_terms.append(args.gan_loss_weight * gan_g_loss_leaf)
+
+            total_leaf = torch.stack(weighted_leaf_terms).sum()
+            vjps = torch.autograd.grad(total_leaf, leaf_list, allow_unused=True, only_inputs=True)
+
+        return self._attach_input_vjp_surrogate(total_leaf, noised_gen, comp_names, vjps)
 
     def _generator_loss(self, item: _SwDWorkItem) -> torch.Tensor:
         args = self.training_args
@@ -773,77 +890,26 @@ class SwDTrainer(BaseTrainer):
             record_distillation_metric(self, "train/dmd_loss", dmd_loss)
             losses.append(args.dmd_loss_weight * dmd_loss)
 
-        # 2. L_MMD: differentiable patch-level feature distribution matching.
-        cached_fake_mmd_cap = None
-        if args.mmd_loss_weight > 0.0:
-            if args.mmd_feature_role == "real":
-                mmd_loss = self._compute_real_role_mmd_vjp_surrogate(item, noised_gen)
-            else:
-                with self.adapter.use_component_variant("fake"):
-                    with freeze_role_parameters(self, "fake"):
-                        pause_mmd_ckpt = self._pause_checkpointing_for_taps(self._resolved_mmd_taps)
-                        with torch.no_grad():
-                            real_cap = capture_backbone_features(
-                                self,
-                                item.stage_batch,
-                                item.noised_real,
-                                item.probe_times,
-                                self._resolved_mmd_taps,
-                                forward_kwargs=fake_kwargs,
-                                pause_gradient_checkpointing=False,
-                            )
-                        gen_cap = capture_backbone_features(
-                            self,
-                            item.stage_batch,
-                            noised_gen,
-                            item.probe_times,
-                            self._resolved_mmd_taps,
-                            forward_kwargs=fake_kwargs,
-                            pause_gradient_checkpointing=pause_mmd_ckpt,
-                        )
-                        cached_fake_mmd_cap = gen_cap
-                mmd_loss = multi_tap_patch_mmd_loss(
-                    real_cap.captured,
-                    gen_cap.captured,
-                    self._resolved_mmd_taps,
-                    kernel=args.mmd_kernel,
-                    huber_c=args.mmd_huber_c,
-                    rbf_sigma=args.mmd_rbf_sigma,
-                    batch_level=args.mmd_batch_level,
-                )
+        # 2. L_MMD (real role): exact input-VJP through frozen teacher reference weights.
+        use_fake_mmd = args.mmd_loss_weight > 0.0 and args.mmd_feature_role == "fake"
+        if args.mmd_loss_weight > 0.0 and not use_fake_mmd:
+            mmd_loss = self._compute_real_role_mmd_vjp_surrogate(item, noised_gen)
             record_distillation_metric(self, "train/mmd_loss", mmd_loss)
             losses.append(args.mmd_loss_weight * mmd_loss)
 
-        # 3. L_GAN: adversarial generator loss through frozen fake backbone + discriminator head.
-        if args.uses_gan_head:
-            with self.adapter.use_component_variant("fake"):
-                with freeze_role_parameters(self, "fake"):
-                    if (
-                        cached_fake_mmd_cap is not None
-                        and self.training_args.gan_taps == self.training_args.mmd_taps
-                    ):
-                        gan_cap = cached_fake_mmd_cap
-                        gan_taps_for_head = self._resolved_mmd_taps
-                    else:
-                        pause_gan_ckpt = self._pause_checkpointing_for_taps(self._resolved_gan_taps)
-                        gan_cap = capture_backbone_features(
-                            self,
-                            item.stage_batch,
-                            noised_gen,
-                            item.probe_times,
-                            self._resolved_gan_taps,
-                            forward_kwargs=fake_kwargs,
-                            pause_gradient_checkpointing=pause_gan_ckpt,
-                        )
-                        gan_taps_for_head = self._resolved_gan_taps
-                    disc_proxy = self.get_auxiliary_module("discriminator")
-                    fake_logits = disc_proxy(
-                        [gan_cap.captured[t.name] for t in gan_taps_for_head],
-                        cp_size=cp_size,
-                    )
-                    gan_g_loss = adversarial_generator_loss(fake_logits)
-            record_distillation_metric(self, "train/gan_gen_loss", gan_g_loss)
-            losses.append(args.gan_loss_weight * gan_g_loss)
+        # 3. Frozen-fake tapped losses (fake-role L_MMD and/or adversarial L_GAN):
+        # exact input-VJP computed while the frozen fake variant is active.
+        if use_fake_mmd or args.uses_gan_head:
+            losses.append(
+                self._compute_fake_role_tapped_vjp_surrogate(
+                    item,
+                    noised_gen,
+                    include_mmd=use_fake_mmd,
+                    include_gan=args.uses_gan_head,
+                    fake_kwargs=fake_kwargs,
+                    cp_size=cp_size,
+                )
+            )
 
         return torch.stack(losses).sum()
 
