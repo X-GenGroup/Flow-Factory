@@ -36,6 +36,7 @@ from ...models.multiscale import (
     get_separable_jump,
     randn_for_generator,
     renoise_upscaled_clean,
+    resample_spatial_grid,
     resolve_schedule_for_adapter,
 )
 from ...samples import ComponentTimes, LatentState, StackedSampleBatch
@@ -157,17 +158,32 @@ def _build_stage_times(
     )
 
 
+def _has_inactive_coordinates(state: LatentState) -> bool:
+    """Return whether ``state.active_masks`` marks any conditioned (inactive) coordinates."""
+    if state.active_masks is None:
+        return False
+    return any(
+        not bool(mask.to(dtype=torch.bool).all().item()) for mask in state.active_masks.values()
+    )
+
+
 def _restore_conditioned(
     adapter: Any,
     surface: MultiScaleSurface,
     state: LatentState,
     stage_batch: StackedSampleBatch,
     geometry: ScaleGeometry,
+    *,
+    anchor_state: Optional[LatentState] = None,
 ) -> LatentState:
     """Restore fixed conditioned coordinates through the adapter surface or default mask owner."""
     if surface.restore_conditioned_state is not None:
-        return surface.restore_conditioned_state(adapter, state, stage_batch, geometry)
-    return default_restore_conditioned_state(adapter, state, stage_batch, geometry)
+        return surface.restore_conditioned_state(
+            adapter, state, stage_batch, geometry, anchor_state=anchor_state
+        )
+    return default_restore_conditioned_state(
+        adapter, state, stage_batch, geometry, anchor_state=anchor_state
+    )
 
 
 def _resolve_autocast_dtype(adapter: Any, explicit: Optional[torch.dtype]) -> Optional[torch.dtype]:
@@ -290,6 +306,8 @@ def progressive_sample_latents(
     state = initial_state
     stage0_geom = resolved.stages[0].geometry
     current_geometry = initial_geometry or stage0_geom
+    conditioned_anchor = initial_state if _has_inactive_coordinates(initial_state) else None
+    anchor_geometry = current_geometry
     if current_geometry != stage0_geom:
         # Never area-downsample white noise (which shrinks variance by 1 / (r_h * r_w)).
         # Sample fresh unit-variance Gaussian noise directly at stage-0 spatial resolution
@@ -314,9 +332,23 @@ def progressive_sample_latents(
     resolved_autocast = _resolve_autocast_dtype(adapter, autocast_dtype)
     for stage_idx, stage in enumerate(resolved.stages):
         stage_batch = surface.build_scale_forward_context(adapter, batch, stage.geometry)
+        if conditioned_anchor is None:
+            stage_anchor: Optional[LatentState] = None
+        elif stage.geometry == anchor_geometry:
+            stage_anchor = conditioned_anchor
+        else:
+            stage_anchor = surface.apply_spatial_transform(
+                adapter,
+                conditioned_anchor,
+                anchor_geometry,
+                stage.geometry,
+                lambda grid, hw: resample_spatial_grid(grid, hw, mode="area"),
+            )
 
         if stage_idx == 0:
-            state = _restore_conditioned(adapter, surface, state, stage_batch, stage.geometry)
+            state = _restore_conditioned(
+                adapter, surface, state, stage_batch, stage.geometry, anchor_state=stage_anchor
+            )
         else:
             prev_stage = resolved.stages[stage_idx - 1]
             src_hw = surface.resolve_latent_grid(adapter, prev_stage.geometry)
@@ -352,7 +384,9 @@ def progressive_sample_latents(
                     start_sigma=stage.sigma_start,
                     generator=generator,
                 )
-            state = _restore_conditioned(adapter, surface, state, stage_batch, stage.geometry)
+            state = _restore_conditioned(
+                adapter, surface, state, stage_batch, stage.geometry, anchor_state=stage_anchor
+            )
 
         assert isinstance(stage.sigma_start, float)
         sigmas = torch.linspace(stage.sigma_start, stage.sigma_end, stage.num_steps + 1).tolist()
@@ -421,7 +455,9 @@ def progressive_sample_latents(
                 state = _euler_step(
                     state, output.velocity, times, flow_velocity_direction=velocity_direction
                 )
-            state = _restore_conditioned(adapter, surface, state, stage_batch, stage.geometry)
+            state = _restore_conditioned(
+                adapter, surface, state, stage_batch, stage.geometry, anchor_state=stage_anchor
+            )
             global_step += 1
 
     return state
