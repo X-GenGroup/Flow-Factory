@@ -1067,6 +1067,73 @@ def test_multiscale_core_fp32_autocast_immunity_schedule_guards_and_anchor_failf
     with pytest.raises(ValueError, match="inactive conditioned coordinates"):
         default_restore_conditioned_state(None, noisy, batch, ScaleGeometry(64, 64))
 
+    # 5. Explicit stage_batch['latent_condition'] takes precedence over anchor_state.
+    batch_with_cond = StackedSampleBatch([BaseSample(height=64, width=64)])
+    batch_with_cond["latent_condition"] = torch.full((1, 2, 4), 9.0)
+    restored_cond = default_restore_conditioned_state(
+        None, noisy, batch_with_cond, ScaleGeometry(64, 64), anchor_state=anchor
+    )
+    torch.testing.assert_close(restored_cond.components["video"][:, 0, :], torch.full((1, 4), 9.0))
+
+    # 6. validate_and_sync_multiscale_target_geometry rejects floats and accepts 1-elem resolution.
+    from flow_factory.hparams.training_args._multiscale import (
+        validate_and_sync_multiscale_target_geometry,
+    )
+
+    sched_1024 = ScaleSchedule.from_sequence(
+        [{"height": 1024, "width": 1024, "sigma_start": 1.0, "sigma_end": 0.0, "num_steps": 1}],
+        default_transition="re_noise_x0",
+    )
+    ns_float = SimpleNamespace(resolution=None, height=1024.5, width=None, num_frames=None)
+    with pytest.raises((TypeError, ValueError)):
+        validate_and_sync_multiscale_target_geometry(ns_float, sched_1024)
+    ns_one = SimpleNamespace(resolution=[1024], height=None, width=None, num_frames=None)
+    validate_and_sync_multiscale_target_geometry(ns_one, sched_1024)
+    assert ns_one.resolution == (1024, 1024)
+
+    # 7. Loaded-adapter TP/CP check rejects Wan2.2 TI2V-5B 96x96x9 (27 tokens) under TP=2 SP.
+    from flow_factory.models.multiscale import (
+        make_grid_multiscale_surface,
+        resolve_schedule_for_adapter,
+    )
+
+    ti2v_stub = SimpleNamespace(
+        multiscale_surface=make_grid_multiscale_surface(
+            vae_scale_attr="vae_scale_factor_spatial",
+            spatial_multiple=16,
+            token_stride=16,
+            temporal_stride=4,
+            check_transformer_patch_size=True,
+        ),
+        pipeline=SimpleNamespace(
+            vae_scale_factor_spatial=16,
+            vae_scale_factor_temporal=4,
+            transformer=SimpleNamespace(config=SimpleNamespace(patch_size=(1, 2, 2))),
+        ),
+        config=SimpleNamespace(
+            parallelism_args=SimpleNamespace(
+                effective_tensor_parallel_size=2,
+                effective_context_parallel_size=1,
+                sequence_parallel=None,
+            )
+        ),
+    )
+    sched_27 = ScaleSchedule.from_sequence(
+        [
+            {
+                "height": 96,
+                "width": 96,
+                "num_frames": 9,
+                "sigma_start": 1.0,
+                "sigma_end": 0.0,
+                "num_steps": 1,
+            }
+        ],
+        default_transition="re_noise_x0",
+    )
+    with pytest.raises(ValueError, match="loaded token count 27"):
+        resolve_schedule_for_adapter(ti2v_stub, sched_27)
+
 
 def test_minimax_h3_fl2va_and_t2va_layout_rebuild_matches_official_diffusers_bit_for_bit():
     """H3 multi-scale context rebuild matches PrepareLayoutStep on audio width RoPE & FL2VA keyframes."""

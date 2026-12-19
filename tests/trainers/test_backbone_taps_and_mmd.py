@@ -851,3 +851,54 @@ def test_tiled_rbf_mmd_has_exact_gradients_and_linear_saved_memory():
     assert (
         ratio < 2.2
     ), f"expected linear O(L) saved memory, got ratio={ratio:.2f} ({saved_elements_by_len})"
+
+    # BF16 autocast must not degrade tiled RBF gradients vs FP32 dense oracle.
+    torch.manual_seed(11)
+    x_ac = torch.randn(1, 8, 64)
+    y_base = x_ac + 0.01 * torch.randn_like(x_ac)
+    y_d = y_base.clone().requires_grad_(True)
+    y_t = y_base.clone().requires_grad_(True)
+    l_d = patch_mmd_loss(
+        CapturedTokens(tokens=x_ac),
+        CapturedTokens(tokens=y_d),
+        kernel="rbf",
+        rbf_sigma=1.0,
+        chunk_size=None,
+    )
+    (g_d,) = torch.autograd.grad(l_d, y_d)
+    with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
+        l_t = patch_mmd_loss(
+            CapturedTokens(tokens=x_ac),
+            CapturedTokens(tokens=y_t),
+            kernel="rbf",
+            rbf_sigma=1.0,
+            chunk_size=4,
+        )
+        (g_t,) = torch.autograd.grad(l_t, y_t)
+    torch.testing.assert_close(l_t, l_d, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(g_t, g_d, atol=1e-5, rtol=1e-5)
+
+    # ResolvedBackboneTap.resolve_channel_dim resolves config.dim (e.g. ZImageTransformer2DModel).
+    z_block = nn.Identity()
+
+    class _ZAdapterStub:
+        pipeline = SimpleNamespace(transformer=SimpleNamespace(config=SimpleNamespace(dim=32)))
+        backbone_feature_surface = BackboneFeatureSurface(
+            stacks={
+                "layers": BlockStackSpec(
+                    resolve_blocks=lambda _a, _s: (z_block,),
+                    streams={
+                        "image": StreamSpec(
+                            spatial_rank=2,
+                            select_raw=select_output_tensor(None),
+                            build=lambda t, _c: CapturedTokens(tokens=t),
+                        )
+                    },
+                )
+            },
+            default_stack="layers",
+        )
+
+    z_adapter = _ZAdapterStub()
+    z_taps = resolve_backbone_taps(z_adapter, (BackboneTapConfig(stream="image", layer=0),))
+    assert z_taps[0].resolve_channel_dim(z_adapter) == 32

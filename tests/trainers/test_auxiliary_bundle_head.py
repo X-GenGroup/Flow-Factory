@@ -479,3 +479,72 @@ def test_muon_role_routes_auxiliary_head_to_adamw_fallback():
     assert disc_ids.isdisjoint(muon_ids)
     assert disc_ids <= adamw_ids
     assert id(trainer.adapter.transformer.inner.linear.weight) in muon_ids
+
+
+def test_real_model_bundle_member_partition_empty_aux_sync_and_load_checkpoint_aux_restore(
+    tmp_path,
+):
+    """Verify real ModelBundle primary/aux partitioning, empty-rank aux sync, and load_checkpoint."""
+    from flow_factory.models.model_bundle import (
+        ModelBundle,
+        auxiliary_member_key,
+        is_auxiliary_member_key,
+    )
+
+    tx = nn.Linear(4, 4)
+    disc = FeatureDiscriminatorHead(in_dim=4, hidden_dim=8, num_layers=1)
+    aux_key = auxiliary_member_key("discriminator")
+    assert is_auxiliary_member_key(aux_key)
+    assert not is_auxiliary_member_key("transformer")
+
+    bundle = ModelBundle({"transformer": tx, aux_key: disc})
+    assert list(bundle.primary_members().keys()) == ["transformer"]
+    assert list(bundle.auxiliary_members().keys()) == [aux_key]
+
+    # Empty-aux rank still enters synchronize_auxiliary_modules so collectives stay symmetric.
+    seen_aux_sync: list[tuple[nn.Module, ...]] = []
+    trainer_no_aux = _wire_trainer(
+        backbone_roles=("base",),
+        trainable_roles=("base",),
+        optimizer_configs=[AdamWOptimizerArguments(name="base", learning_rate=1e-2)],
+        aux_specs={},
+    )
+    assert trainer_no_aux.model_preparation is not None
+    orig_sync = trainer_no_aux.model_preparation.load_coordinator.synchronize_auxiliary_modules
+    trainer_no_aux.model_preparation.load_coordinator.synchronize_auxiliary_modules = lambda mods: (
+        seen_aux_sync.append(tuple(mods)),
+        orig_sync(mods),
+    )
+    trainer_no_aux.model_preparation._phase = "new"
+    trainer_no_aux.model_preparation.parallelize()
+    assert seen_aux_sync == [()]
+
+    # BaseTrainer.load_checkpoint restores persisted auxiliary/<name>.pt symmetrically.
+    trainer_aux = _wire_trainer(
+        backbone_roles=("generator", "fake"),
+        trainable_roles=("generator", "fake"),
+        optimizer_configs=[
+            AdamWOptimizerArguments(name="generator", learning_rate=1e-2),
+            AdamWOptimizerArguments(name="fake", learning_rate=1e-2),
+        ],
+        aux_specs={"discriminator": AuxiliaryModuleSpec(module=disc, role_name="fake")},
+    )
+    with torch.no_grad():
+        for p in disc.parameters():
+            p.fill_(2.5)
+    ckpt_dir = tmp_path / "ckpt"
+    ckpt_dir.mkdir()
+    trainer_aux.step = 1
+    trainer_aux.log_args = SimpleNamespace(save_model_only=True)
+    trainer_aux.accelerator.get_state_dict = lambda m: m.state_dict()
+    trainer_aux.accelerator.wait_for_everyone = lambda: None
+    trainer_aux.adapter.save_checkpoint = lambda **_kw: None
+    trainer_aux.adapter.load_checkpoint = lambda **_kw: None
+    trainer_aux.save_checkpoint(str(ckpt_dir))
+    assert (ckpt_dir / "auxiliary" / "discriminator.pt").is_file()
+    with torch.no_grad():
+        for p in disc.parameters():
+            p.zero_()
+    trainer_aux.load_checkpoint(str(ckpt_dir), resume_type="lora")
+    for p in disc.parameters():
+        torch.testing.assert_close(p, torch.full_like(p, 2.5))
