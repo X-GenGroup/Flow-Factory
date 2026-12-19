@@ -184,8 +184,9 @@ class ModelPreparation:
         aux_sync_modules = tuple(
             spec.module for spec in self._auxiliary_specs.values() if spec.sync_from_rank0
         )
-        if aux_sync_modules:
-            self.load_coordinator.synchronize_auxiliary_modules(aux_sync_modules)
+        # Always enter synchronize_auxiliary_modules on every rank (including empty tuples) so
+        # cross-rank count-mismatch validation collectives never deadlock.
+        self.load_coordinator.synchronize_auxiliary_modules(aux_sync_modules)
         self.load_coordinator.synchronize_initial_state(registry.bundle_members().values())
         all_members = {**registry.bundle_members(), **self._auxiliary_bundle_members()}
         resolve_target_materialization(self.accelerator, type(self.adapter), self.parallelism)

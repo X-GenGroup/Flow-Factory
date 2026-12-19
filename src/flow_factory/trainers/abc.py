@@ -1567,13 +1567,44 @@ class BaseTrainer(MultiRoleCheckpointingMixin, MultiRoleBackendValidationMixin, 
         resume_path = getattr(self.adapter.model_args, "resume_path", None)
         resume_type = getattr(self.adapter.model_args, "resume_type", None)
         if resume_path and resume_type != "state":
-            aux_dir = os.path.join(resume_path, "auxiliary")
-            for name, spec in specs.items():
-                aux_file = os.path.join(aux_dir, f"{name}.pt")
-                if os.path.isfile(aux_file):
-                    aux_state = torch.load(aux_file, map_location="cpu", weights_only=True)
-                    spec.module.load_state_dict(aux_state, strict=True)
+            self._load_auxiliary_model_weights(
+                resume_path, {name: spec.module for name, spec in specs.items()}
+            )
         self.model_preparation.register_auxiliary_modules(specs)
+
+    def _load_auxiliary_model_weights(
+        self,
+        checkpoint_path: str,
+        modules: Mapping[str, nn.Module],
+    ) -> None:
+        """Restore persisted ``auxiliary/<name>.pt`` weights when present in ``checkpoint_path``."""
+        if not modules:
+            return
+        resolve_fn = getattr(self.adapter, "_resolve_checkpoint_path", None)
+        resolved = resolve_fn(checkpoint_path) if callable(resolve_fn) else checkpoint_path
+        aux_dir = os.path.join(resolved, "auxiliary")
+        if not os.path.isdir(aux_dir):
+            return
+        from torch.distributed.tensor import DTensor
+
+        for name, module in modules.items():
+            aux_file = os.path.join(aux_dir, f"{name}.pt")
+            if not os.path.isfile(aux_file):
+                continue
+            aux_state = torch.load(aux_file, map_location="cpu", weights_only=True)
+            if any(isinstance(p, DTensor) for p in module.parameters()):
+                from torch.distributed.checkpoint.state_dict import (
+                    StateDictOptions,
+                    set_model_state_dict,
+                )
+
+                set_model_state_dict(
+                    module,
+                    aux_state,
+                    options=StateDictOptions(full_state_dict=True, strict=True),
+                )
+            else:
+                module.load_state_dict(aux_state, strict=True)
 
     def get_auxiliary_module(self, name: str) -> AuxiliaryModuleProxy:
         """Return the prepared single-root proxy for one registered auxiliary module."""
@@ -3919,6 +3950,11 @@ class BaseTrainer(MultiRoleCheckpointingMixin, MultiRoleBackendValidationMixin, 
             strict=True,
             resume_type=resume_type,
         )
+        prep = getattr(self, "model_preparation", None)
+        if prep is not None and prep.auxiliary_proxies:
+            self._load_auxiliary_model_weights(
+                path, {name: proxy.inner for name, proxy in prep.auxiliary_proxies.items()}
+            )
         self.accelerator.wait_for_everyone()
 
     # ============================ Shutdown ============================
