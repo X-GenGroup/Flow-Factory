@@ -146,6 +146,7 @@ def infer_requirements(
     symbols: dict[str, list[str]],
     *,
     base_policy: dict | None = None,
+    deleted_paths: set[str] | list[str] | tuple[str, ...] | None = None,
 ) -> dict:
     """Retain uncovered owners and mandatory interactions before optimizing test cost."""
     reasons: dict[str, list[str]] = {}
@@ -164,6 +165,7 @@ def infer_requirements(
         | set(scope.get("logging_only_paths", []))
         | set(scope.get("metadata_only_paths", []))
     )
+    deleted = set(deleted_paths or ())
     for path in scope["paths"]:
         if path in exempt:
             continue
@@ -201,7 +203,7 @@ def infer_requirements(
             continue
         reached = False
         path_rules = [rule for rule in policy["owners"] if matches(path, rule["paths"])]
-        if not path_rules and base_policy is not None and path in scope.get("deleted_paths", ()):
+        if not path_rules and base_policy is not None and path in deleted:
             path_rules = [
                 rule for rule in base_policy.get("owners", []) if matches(path, rule["paths"])
             ]
@@ -337,11 +339,6 @@ def classify_snapshot(snapshot: dict, rules: dict) -> tuple[dict, dict]:
         else []
     )
     scope["uninspected"] = snapshot["uninspected"]
-    scope["deleted_paths"] = sorted(
-        path
-        for path, (before, after) in snapshot["pairs"].items()
-        if before is not None and after is None
-    )
     symbols = {
         path: changed_symbols(*pair)
         for path, pair in snapshot["pairs"].items()
@@ -357,6 +354,7 @@ def requirements_for(
     policy: dict,
     *,
     base_policy: dict | None = None,
+    deleted_paths: set[str] | list[str] | tuple[str, ...] | None = None,
 ) -> dict:
     """Use identical owner and catalog rules for executable plans and historical analysis."""
     policy = copy.deepcopy(policy)
@@ -409,7 +407,9 @@ def requirements_for(
                     "catalog_test_owner": True,
                 }
             )
-    requirements = infer_requirements(scope, policy, symbols, base_policy=base_policy)
+    requirements = infer_requirements(
+        scope, policy, symbols, base_policy=base_policy, deleted_paths=deleted_paths
+    )
     for generic in ("parallel.tp_parity", "parallel.sp_parity"):
         if generic in requirements["obligations"]:
             for case in catalog["cases"]:
@@ -532,14 +532,26 @@ def generate(root: Path, base: str, head: str, additions: list[str], extra: list
     validation_catalog.validate_catalog(catalog, root=root, source=source)
     if policy.get("change_aware_routing", False):
         refine_routing(snapshot, scope, symbols, rules, source, policy)
+    deleted_paths = {
+        path
+        for path, (before, after) in snapshot["pairs"].items()
+        if before is not None and after is None
+    }
     base_policy = None
     if (
-        scope.get("deleted_paths")
+        deleted_paths
         and agent_diff.source(root, snapshot["base_commit"], POLICY, agent_diff.MAX_SOURCE_BYTES)
         is not None
     ):
         base_policy = read_yaml(root, snapshot["base_commit"], POLICY)
-    requirements = requirements_for(scope, symbols, catalog, policy, base_policy=base_policy)
+    requirements = requirements_for(
+        scope,
+        symbols,
+        catalog,
+        policy,
+        base_policy=base_policy,
+        deleted_paths=deleted_paths,
+    )
     for obligation in extra:
         requirements["obligations"].setdefault(obligation, []).append(
             "Explicit reviewer obligation."

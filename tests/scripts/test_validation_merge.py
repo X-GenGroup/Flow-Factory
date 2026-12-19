@@ -382,3 +382,63 @@ def test_report_cli_keeps_qualification_and_merge_acceptance_separate(
     else:
         assert report["status"] == "blocked"
         assert report["merge_acceptance"]["status"] == "accepted_merged"
+
+
+def test_historical_planner_fallback_accepts_stacked_planner_evolution(merged, monkeypatch):
+    root, _, _, _, pr, files = merged
+    plan = json.loads(files["plan.json"])
+    repo_root = Path(__file__).resolve().parents[2]
+    historical_blobs = {
+        path.relative_to(repo_root).as_posix(): path.read_bytes()
+        for path in [
+            *(repo_root / "scripts").rglob("*.py"),
+            *(repo_root / ".agents/harness").glob("*.yaml"),
+        ]
+    }
+    # Match the synthetic fixture's reduced POLICY_INPUTS inside the historical planner snapshot.
+    vp_src = historical_blobs["scripts/validation_plan.py"].decode("utf-8")
+    vp_src += f"\nPOLICY_INPUTS = {tuple(sorted(plan['artifacts']))!r}\n"
+    historical_blobs["scripts/validation_plan.py"] = vp_src.encode("utf-8")
+    # Simulate an evolved checkout planner that would reject the historical PR's plan schema,
+    # while the historical PR's own commit-time planner verifies it cleanly.
+    monkeypatch.setattr(
+        merge, "_planner_blobs_if_diverged", lambda _root, _commit: historical_blobs
+    )
+    orig_verify = planner.verify_generated_plan
+
+    def guarded_verify(check_root, check_plan):
+        if check_plan["tested_commit"] == plan["tested_commit"]:
+            pytest.fail("Should have verified diverged PR with its historical planner")
+        return orig_verify(check_root, check_plan)
+
+    monkeypatch.setattr(planner, "verify_generated_plan", guarded_verify)
+    receipt = decide(merged)
+    assert receipt["status"] == "accepted_merged"
+    assert receipt["transitions"][0]["source_head"] == plan["tested_commit"]
+
+    # Tampering with the uploaded plan must still fail under the historical planner.
+    tampered = json.loads(files["plan.json"])
+    tampered["risk"] = "R0"
+    files["plan.json"] = json.dumps(tampered).encode()
+    with pytest.raises(ValueError, match="Historical planner check failed"):
+        decide(merged)
+
+
+def test_historical_planner_fallback_rejects_fork_modified_planner(merged, monkeypatch):
+    pr = merged[4]
+    pr["head"]["repo"] = {"full_name": "contributor/fork"}
+    monkeypatch.setattr(
+        merge,
+        "_planner_blobs_if_diverged",
+        lambda _root, _commit: {"scripts/validation_plan.py": b"# fork-modified\n"},
+    )
+    orig_source = merge.agent_diff.source
+
+    def fake_source(root, rev, path, limit):
+        if path == "scripts/validation_plan.py" and rev == pr["base"]["sha"]:
+            return b"# base-original\n"
+        return orig_source(root, rev, path, limit)
+
+    monkeypatch.setattr(merge.agent_diff, "source", fake_source)
+    with pytest.raises(ValueError, match="Fork PR modifying scripts/validation_plan.py"):
+        decide(merged)

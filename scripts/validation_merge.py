@@ -25,8 +25,11 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import re
 import subprocess
+import sys
+import tempfile
 import zipfile
 from pathlib import Path, PurePosixPath
 
@@ -173,6 +176,130 @@ def fetch_report(repository: str, pr: dict) -> tuple[dict[str, bytes], dict]:
     }
 
 
+def _planner_blobs_if_diverged(root: Path, commit: str) -> dict[str, bytes] | None:
+    """Return commit-time ``scripts/**/*.py`` and ``.agents/harness/*.yaml`` if diverged."""
+    if (
+        agent_diff.source(root, commit, "scripts/validation_plan.py", agent_diff.MAX_SOURCE_BYTES)
+        is None
+    ):
+        return None
+    listed = (
+        agent_diff.git(
+            root, "ls-tree", "-r", "--name-only", commit, "--", "scripts", ".agents/harness"
+        )
+        .decode()
+        .splitlines()
+    )
+    tracked_paths = [
+        p
+        for p in listed
+        if (p.startswith("scripts/") and p.endswith(".py"))
+        or (p.startswith(".agents/harness/") and p.endswith(".yaml"))
+    ]
+    blobs: dict[str, bytes] = {}
+    diverged = False
+    for rel_path in tracked_paths:
+        blob = agent_diff.source(root, commit, rel_path, agent_diff.MAX_SOURCE_BYTES)
+        if blob is None:
+            continue
+        blobs[rel_path] = blob
+        local_file = root / rel_path
+        if not local_file.is_file() or local_file.read_bytes() != blob:
+            diverged = True
+    return blobs if diverged else None
+
+
+def _run_planner_at_commit(
+    root: Path,
+    blobs: dict[str, bytes],
+    action: str,
+    payload: dict,
+) -> dict | None:
+    """Execute a historical commit's planner in an isolated temp dir without touching the checkout."""
+    with tempfile.TemporaryDirectory(prefix="ff-merge-planner-") as tmp:
+        tmp_path = Path(tmp)
+        scripts_dir = tmp_path / "scripts"
+        for rel_path, content in blobs.items():
+            target = tmp_path / rel_path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(content)
+        payload_path = tmp_path / "payload.json"
+        output_path = tmp_path / "output.json"
+        payload_path.write_text(json.dumps(payload), encoding="utf-8")
+        driver = (
+            "import json, sys\n"
+            "from pathlib import Path\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "import validation_plan as vp\n"
+            "root = Path(sys.argv[2])\n"
+            "action = sys.argv[3]\n"
+            "data = json.loads(Path(sys.argv[4]).read_text(encoding='utf-8'))\n"
+            "if action == 'verify_plan':\n"
+            "    vp.verify_generated_plan(root, data['plan'])\n"
+            "elif action == 'source_plan':\n"
+            "    out = vp.source_plan(root, data['plan'], data['bundle'])\n"
+            "    Path(sys.argv[5]).write_text(json.dumps(out), encoding='utf-8')\n"
+            "else:\n"
+            "    raise ValueError(f'Unknown action: {action}')\n"
+        )
+        env = dict(os.environ)
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                driver,
+                str(scripts_dir),
+                str(root),
+                action,
+                str(payload_path),
+                str(output_path),
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout).strip()
+            last_line = detail.splitlines()[-1] if detail else f"exit code {proc.returncode}"
+            raise ValueError(f"Historical planner check failed ({action}): {last_line}")
+        if action == "source_plan":
+            return json.loads(output_path.read_text(encoding="utf-8"))
+        return None
+
+
+def _verify_historical_plan(
+    root: Path,
+    repository: str,
+    pr: dict,
+    plan: dict,
+    *,
+    bundle: dict | None = None,
+) -> dict | None:
+    """Verify ``plan`` (and optional ancestor ``bundle``) using the PR's own planner if evolved."""
+    blobs = _planner_blobs_if_diverged(root, plan["tested_commit"])
+    if blobs is None:
+        planner.verify_generated_plan(root, plan)
+        return planner.source_plan(root, plan, bundle) if bundle is not None else None
+
+    head_repo = ((pr.get("head") or {}).get("repo") or {}).get("full_name")
+    if head_repo != repository:
+        for rel_path, head_blob in blobs.items():
+            base_blob = agent_diff.source(
+                root, pr["base"]["sha"], rel_path, agent_diff.MAX_SOURCE_BYTES
+            )
+            require(
+                base_blob == head_blob,
+                f"Fork PR modifying {rel_path} cannot be verified with historical planner",
+            )
+
+    _run_planner_at_commit(root, blobs, "verify_plan", {"plan": plan})
+    if bundle is None:
+        return None
+    return _run_planner_at_commit(root, blobs, "source_plan", {"plan": plan, "bundle": bundle})
+
+
 def verify_report(
     root: Path,
     repository: str,
@@ -187,7 +314,8 @@ def verify_report(
         plan["base_commit"] == pr["base"]["sha"] and plan["tested_commit"] == pr["head"]["sha"],
         "PR report base/head mismatch",
     )
-    planner.verify_generated_plan(root, plan)
+    bundle = json.loads(files["bundle.json"]) if "bundle.json" in files else None
+    original = _verify_historical_plan(root, repository, pr, plan, bundle=bundle)
     validator.verify_source(plan, root)
     cpu = json.loads(files["cpu.json"])
     logs = {}
@@ -214,9 +342,8 @@ def verify_report(
     }
     documents = [transport.import_bundle(root, plan, envelope)]
     inherited = []
-    if "bundle.json" in files:
-        bundle = json.loads(files["bundle.json"])
-        original = planner.source_plan(root, plan, bundle)
+    if bundle is not None:
+        assert original is not None
         results = transport.import_bundle(root, original, bundle)
         if original["tested_commit"] == plan["tested_commit"]:
             documents.append(results)
