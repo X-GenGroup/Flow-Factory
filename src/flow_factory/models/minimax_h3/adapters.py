@@ -240,6 +240,7 @@ def _build_h3_multiscale_surface():
         SpatialTransformFn,
         clone_batch_with_updates,
         make_divisibility_validator,
+        resample_spatial_grid,
     )
     from ._common import pack_video_latents, unpack_video_latents
     from .blocks import require_minimax_h3_support
@@ -293,17 +294,61 @@ def _build_h3_multiscale_surface():
                 new_masks["video"] = resized_mask.unsqueeze(-1) if has_trailing else resized_mask
         return LatentState(new_components, active_masks=new_masks)
 
+    def _extract_scalar_int(val: Any) -> int:
+        if isinstance(val, torch.Tensor):
+            return int(val.item())
+        if isinstance(val, (list, tuple)):
+            return int(val[0])
+        return int(val)
+
+    def _probe_official_target_grids(
+        adapter: Any,
+        dst_h_lat: int,
+        dst_w_lat: int,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> Tuple[torch.Tensor, float, float]:
+        """Query ``PrepareLayoutStep.build_packed_sequence`` for exact frame & width RoPE."""
+        sym = require_minimax_h3_support()
+        patch_size = tuple(int(v) for v in adapter.pipeline.patch_size)
+        audio_channels = int(getattr(adapter.pipeline, "audio_channels", 2))
+        audio_tag = int(getattr(adapter.pipeline, "audio_tag", 2))
+        video_tag = int(adapter.pipeline.video_tag)
+        probe_pos, _, probe_vid, probe_aud, _, _, _ = sym.PrepareLayoutStep.build_packed_sequence(
+            text_token_tags=torch.ones((1,), dtype=torch.long),
+            num_latent_frames=1,
+            latent_height=dst_h_lat,
+            latent_width=dst_w_lat,
+            num_audio_latents=1,
+            patch_size=patch_size,
+            audio_channels=audio_channels,
+            audio_tag=audio_tag,
+            video_tag=video_tag,
+            keyframe_anchors=(),
+        )
+        frame_grid = probe_pos[probe_vid, 1:].to(device=device, dtype=dtype)
+        width_first = float(probe_pos[probe_aud[0], 2].item())
+        width_last = float(probe_pos[probe_aud[-1], 2].item())
+        return frame_grid, width_first, width_last
+
     def _rebuild_layout_dict(
         adapter: Any,
         layout: Mapping[str, Any],
         dst_h_lat: int,
         dst_w_lat: int,
-    ) -> Dict[str, Any]:
+    ) -> Tuple[Dict[str, Any], Optional[Tuple[int, int, int]]]:
+        """Rebuild H3 packed layout using official Diffusers rules for t2va, fl2va, and ref2va.
+
+        Returns ``(rebuilt_layout, fl2va_keyframe_resize)`` where ``fl2va_keyframe_resize`` is
+        ``(num_anchors, old_h_tok, old_w_tok)`` when FL2VA keyframe prefixes must also be resized.
+        """
         sym = require_minimax_h3_support()
-        frame_pos_fn = sym.PrepareLayoutStep.build_packed_sequence.__globals__[
-            "_frame_position_grid"
-        ]
-        _, patch_h, patch_w = adapter.pipeline.patch_size
+        patch_size = tuple(int(v) for v in adapter.pipeline.patch_size)
+        _, patch_h, patch_w = patch_size
+        audio_channels = int(getattr(adapter.pipeline, "audio_channels", 2))
+        audio_tag = int(getattr(adapter.pipeline, "audio_tag", 2))
+        video_tag = int(adapter.pipeline.video_tag)
+
         pos_ids = layout["position_ids"]
         if pos_ids.ndim == 3:
             pos_ids = pos_ids[0]
@@ -313,33 +358,127 @@ def _build_h3_multiscale_surface():
         video_indices = layout["video_indices"]
         if video_indices.ndim == 2:
             video_indices = video_indices[0]
-        cond_video_raw = layout["num_condition_video_rows"]
-        cond_video = (
-            int(cond_video_raw.item())
-            if isinstance(cond_video_raw, torch.Tensor)
-            else int(cond_video_raw[0] if isinstance(cond_video_raw, list) else cond_video_raw)
+        audio_indices = layout.get("audio_indices")
+        if isinstance(audio_indices, torch.Tensor) and audio_indices.ndim == 2:
+            audio_indices = audio_indices[0]
+        text_indices = layout.get("text_indices")
+        if isinstance(text_indices, torch.Tensor) and text_indices.ndim == 2:
+            text_indices = text_indices[0]
+
+        cond_video = _extract_scalar_int(layout["num_condition_video_rows"])
+        cond_audio = (
+            _extract_scalar_int(layout["num_condition_audio_rows"])
+            if "num_condition_audio_rows" in layout
+            else 0
         )
         old_target_indices = video_indices[cond_video:]
-        target_start = int(old_target_indices[0].item())
-
-        old_h_raw = layout.get("latent_height")
-        old_w_raw = layout.get("latent_width")
-        # Preserve each target frame's exact rotary time coordinate (including prefix clock).
         frame_times = torch.unique_consecutive(pos_ids[old_target_indices, 0])
-        old_f = int(frame_times.numel())
-        new_rows_per_frame = (dst_h_lat // int(patch_h)) * (dst_w_lat // int(patch_w))
-        new_video_rows = old_f * new_rows_per_frame
+        num_latent_frames = int(frame_times.numel())
+        workflow = getattr(adapter, "workflow", None)
 
-        frame_grid, _ = frame_pos_fn(dst_h_lat, dst_w_lat, int(patch_h), int(patch_w))
-        frame_grid = frame_grid.to(device=pos_ids.device, dtype=pos_ids.dtype)
+        # Official full rebuild for t2va and fl2va (recomputes keyframe rows + audio width RoPE).
+        if (
+            workflow in ("t2va", "fl2va")
+            and isinstance(text_indices, torch.Tensor)
+            and isinstance(audio_indices, torch.Tensor)
+        ):
+            num_text = int(text_indices.numel())
+            num_audio_latents = int(audio_indices.numel() - cond_audio) // audio_channels
+            old_rpf = int(old_target_indices.numel()) // max(num_latent_frames, 1)
+            keyframe_anchors: tuple[str, ...] = ()
+            fl2va_resize: Optional[Tuple[int, int, int]] = None
+            if workflow == "fl2va" and cond_video > 0:
+                if old_rpf < 1 or cond_video % old_rpf != 0:
+                    raise ValueError(
+                        f"MiniMax H3 FL2VA cond_video={cond_video} not divisible by "
+                        f"rows_per_frame={old_rpf}"
+                    )
+                num_anchors = cond_video // old_rpf
+                old_anchor_times = [
+                    float(pos_ids[video_indices[k * old_rpf], 0].item()) for k in range(num_anchors)
+                ]
+                keyframe_anchors = tuple(
+                    "first" if abs(t - float(num_text)) < 1e-4 else "last" for t in old_anchor_times
+                )
+                old_h_tok = int(torch.unique(pos_ids[old_target_indices, 1]).numel())
+                old_w_tok = int(torch.unique(pos_ids[old_target_indices, 2]).numel())
+                fl2va_resize = (num_anchors, old_h_tok, old_w_tok)
+
+            (
+                new_pos_ids,
+                new_token_tags,
+                new_video_indices,
+                new_audio_indices,
+                new_text_indices,
+                new_cond_video,
+                new_cond_audio,
+            ) = sym.PrepareLayoutStep.build_packed_sequence(
+                text_token_tags=token_tags[text_indices].cpu(),
+                num_latent_frames=num_latent_frames,
+                latent_height=dst_h_lat,
+                latent_width=dst_w_lat,
+                num_audio_latents=num_audio_latents,
+                patch_size=patch_size,
+                audio_channels=audio_channels,
+                audio_tag=audio_tag,
+                video_tag=video_tag,
+                keyframe_anchors=keyframe_anchors,
+            )
+            rebuilt = dict(layout)
+            rebuilt["position_ids"] = new_pos_ids.to(device=pos_ids.device, dtype=pos_ids.dtype)
+            rebuilt["token_tags"] = new_token_tags.to(
+                device=token_tags.device, dtype=token_tags.dtype
+            )
+            rebuilt["video_indices"] = new_video_indices.to(
+                device=video_indices.device, dtype=video_indices.dtype
+            )
+            rebuilt["audio_indices"] = new_audio_indices.to(
+                device=audio_indices.device, dtype=audio_indices.dtype
+            )
+            rebuilt["text_indices"] = new_text_indices.to(
+                device=text_indices.device, dtype=text_indices.dtype
+            )
+            rebuilt["num_condition_video_rows"] = new_cond_video
+            rebuilt["num_condition_audio_rows"] = new_cond_audio
+            if "latent_height" in layout:
+                rebuilt["latent_height"] = dst_h_lat
+            if "latent_width" in layout:
+                rebuilt["latent_width"] = dst_w_lat
+            return rebuilt, fl2va_resize
+
+        # Ref2VA (or mock layout without text/audio indices): keep independent reference blocks
+        # untouched, update target audio (and target-pinned pure-audio ref) width RoPE extremes,
+        # and rebuild target video rows with the official target frame grid.
+        target_start = int(old_target_indices[0].item())
+        new_rows_per_frame = (dst_h_lat // patch_h) * (dst_w_lat // patch_w)
+        new_video_rows = num_latent_frames * new_rows_per_frame
+        frame_grid, width_first, width_last = _probe_official_target_grids(
+            adapter, dst_h_lat, dst_w_lat, pos_ids.device, pos_ids.dtype
+        )
+
+        prefix_pos = pos_ids[:target_start].clone()
+        if isinstance(audio_indices, torch.Tensor) and audio_indices.numel() > cond_audio:
+            target_audio_idx = audio_indices[cond_audio:]
+            old_w_first = float(prefix_pos[target_audio_idx[0], 2].item())
+            old_w_last = float(prefix_pos[target_audio_idx[-1], 2].item())
+            # Update target audio channels (and any pure-audio ref rows pinned to old target width).
+            for a_idx in audio_indices:
+                row = int(a_idx.item())
+                if row >= target_start:
+                    continue
+                old_x = float(prefix_pos[row, 2].item())
+                if abs(old_x - old_w_first) < 1e-6:
+                    prefix_pos[row, 2] = width_first
+                elif abs(old_x - old_w_last) < 1e-6:
+                    prefix_pos[row, 2] = width_last
+
         new_video_pos = torch.empty(
-            (old_f, new_rows_per_frame, 3), device=pos_ids.device, dtype=pos_ids.dtype
+            (num_latent_frames, new_rows_per_frame, 3), device=pos_ids.device, dtype=pos_ids.dtype
         )
         new_video_pos[:, :, 0] = frame_times[:, None]
         new_video_pos[:, :, 1:] = frame_grid[None]
 
-        new_pos_ids = torch.cat([pos_ids[:target_start], new_video_pos.reshape(-1, 3)], dim=0)
-        video_tag = int(adapter.pipeline.video_tag)
+        new_pos_ids = torch.cat([prefix_pos, new_video_pos.reshape(-1, 3)], dim=0)
         new_token_tags = torch.cat(
             [
                 token_tags[:target_start],
@@ -368,11 +507,51 @@ def _build_h3_multiscale_surface():
         rebuilt["position_ids"] = new_pos_ids
         rebuilt["token_tags"] = new_token_tags
         rebuilt["video_indices"] = new_video_indices
-        if old_h_raw is not None:
+        if "latent_height" in layout:
             rebuilt["latent_height"] = dst_h_lat
-        if old_w_raw is not None:
+        if "latent_width" in layout:
             rebuilt["latent_width"] = dst_w_lat
-        return rebuilt
+        return rebuilt, None
+
+    def _resize_fl2va_video_prefix(
+        adapter: Any,
+        prefixes: Any,
+        fl2va_resize: Tuple[int, int, int],
+        dst_h_lat: int,
+        dst_w_lat: int,
+    ) -> Any:
+        """Resample packed FL2VA keyframe condition_prefixes['video'] to target latent grid."""
+        num_anchors, old_h_tok, old_w_tok = fl2va_resize
+        _, patch_h, patch_w = (int(v) for v in adapter.pipeline.patch_size)
+        old_h_lat, old_w_lat = old_h_tok * patch_h, old_w_tok * patch_w
+        if (old_h_lat, old_w_lat) == (dst_h_lat, dst_w_lat):
+            return prefixes
+
+        def _resize_one_dict(entry: Mapping[str, Any]) -> dict[str, Any]:
+            copied = dict(entry)
+            vid = copied.get("video")
+            if (
+                not isinstance(vid, torch.Tensor)
+                or vid.shape[-2] != num_anchors * old_h_tok * old_w_tok
+            ):
+                return copied
+            unbatched = vid.ndim == 2
+            packed = vid.unsqueeze(0) if unbatched else vid
+            grid = unpack_video_latents(
+                packed, frames=num_anchors, height=old_h_lat, width=old_w_lat
+            )
+            resized = resample_spatial_grid(grid, (dst_h_lat, dst_w_lat), mode="area")
+            repacked = pack_video_latents(resized)
+            copied["video"] = repacked[0] if unbatched else repacked
+            return copied
+
+        if isinstance(prefixes, list):
+            return [
+                _resize_one_dict(item) if isinstance(item, Mapping) else item for item in prefixes
+            ]
+        if isinstance(prefixes, Mapping):
+            return _resize_one_dict(prefixes)
+        return prefixes
 
     def build_context(
         adapter: Any,
@@ -384,27 +563,48 @@ def _build_h3_multiscale_surface():
             "height": target_geometry.height,
             "width": target_geometry.width,
         }
-        if target_geometry.num_frames is not None:
+        # Preserve already-aligned num_frames on the batch instead of overwriting it.
+        if target_geometry.num_frames is not None and batch.get("num_frames") is None:
             updates["num_frames"] = target_geometry.num_frames
         raw_layout = batch.get("layout")
         rebuilt_for_flat: Optional[Mapping[str, Any]] = None
+        fl2va_resize: Optional[Tuple[int, int, int]] = None
         if isinstance(raw_layout, list) and raw_layout:
-            rebuilt_list = [
+            pairs = [
                 _rebuild_layout_dict(adapter, entry, dst_h_lat, dst_w_lat) for entry in raw_layout
             ]
+            rebuilt_list = [p[0] for p in pairs]
             updates["layout"] = rebuilt_list
             rebuilt_for_flat = rebuilt_list[0]
+            fl2va_resize = pairs[0][1]
         elif isinstance(raw_layout, Mapping):
-            rebuilt_single = _rebuild_layout_dict(adapter, raw_layout, dst_h_lat, dst_w_lat)
+            rebuilt_single, fl2va_resize = _rebuild_layout_dict(
+                adapter, raw_layout, dst_h_lat, dst_w_lat
+            )
             updates["layout"] = rebuilt_single
             rebuilt_for_flat = rebuilt_single
         elif "position_ids" in batch and "video_indices" in batch:
-            rebuilt_single = _rebuild_layout_dict(adapter, batch, dst_h_lat, dst_w_lat)
+            rebuilt_single, fl2va_resize = _rebuild_layout_dict(
+                adapter, batch, dst_h_lat, dst_w_lat
+            )
             updates["layout"] = rebuilt_single
             rebuilt_for_flat = rebuilt_single
 
+        if fl2va_resize is not None and batch.get("condition_prefixes") is not None:
+            updates["condition_prefixes"] = _resize_fl2va_video_prefix(
+                adapter, batch["condition_prefixes"], fl2va_resize, dst_h_lat, dst_w_lat
+            )
+
         if rebuilt_for_flat is not None:
-            for key in ("position_ids", "token_tags", "video_indices"):
+            for key in (
+                "position_ids",
+                "token_tags",
+                "video_indices",
+                "audio_indices",
+                "text_indices",
+                "num_condition_video_rows",
+                "num_condition_audio_rows",
+            ):
                 if key in batch and key in rebuilt_for_flat:
                     updates[key] = rebuilt_for_flat[key]
         if "latent_height" in batch:
@@ -434,6 +634,59 @@ def _build_h3_multiscale_surface():
             }
         return clone_batch_with_updates(batch, updates)
 
+    def _align_rank(orig: Any, rebuilt: Any) -> Any:
+        if (
+            isinstance(orig, torch.Tensor)
+            and isinstance(rebuilt, torch.Tensor)
+            and orig.ndim == rebuilt.ndim + 1
+            and orig.shape[0] == 1
+        ):
+            return rebuilt.unsqueeze(0)
+        return rebuilt
+
+    def prepare_stage_condition(
+        adapter: Any,
+        prepared_condition: Any,
+        geometry: ScaleGeometry,
+        batch_size: int,
+    ) -> Any:
+        """Rebuild H3 nested & flat layout, geometry, and FL2VA prefixes for stage encoding."""
+        from ...samples import BaseSample, StackedSampleBatch
+        from ..condition_state import PreparedConditionState
+
+        def _wrap(merged: Mapping[str, Any]) -> StackedSampleBatch:
+            wrapped = StackedSampleBatch(
+                [
+                    BaseSample(height=geometry.height, width=geometry.width)
+                    for _ in range(batch_size)
+                ]
+            )
+            for k, v in merged.items():
+                wrapped[k] = v
+            return wrapped
+
+        if isinstance(prepared_condition, PreparedConditionState):
+            cond = dict(prepared_condition.condition)
+            fwd = dict(prepared_condition.forward_context)
+            out = dict(prepared_condition.output_context)
+            rebuilt = build_context(adapter, _wrap({**cond, **fwd, **out}), geometry)
+            for key in list(rebuilt.keys()):
+                val = rebuilt[key]
+                if key in fwd:
+                    fwd[key] = _align_rank(fwd[key], val)
+                if key in out:
+                    out[key] = _align_rank(out[key], val)
+                if key in cond:
+                    cond[key] = _align_rank(cond[key], val)
+            return PreparedConditionState(condition=cond, forward_context=fwd, output_context=out)
+
+        updated = dict(prepared_condition)
+        rebuilt = build_context(adapter, _wrap(updated), geometry)
+        for key in list(rebuilt.keys()):
+            if key in updated:
+                updated[key] = _align_rank(updated[key], rebuilt[key])
+        return updated
+
     return MultiScaleSurface(
         spatial_components=("video",),
         non_spatial_components=("audio",),
@@ -442,6 +695,8 @@ def _build_h3_multiscale_surface():
         build_scale_forward_context=build_context,
         validate_scale_geometry=make_divisibility_validator(spatial_multiple=32, token_stride=32),
         resolve_latent_grid=resolve_grid,
+        prepare_stage_condition=prepare_stage_condition,
+        eval_init_at_target_geometry=True,
     )
 
 
@@ -730,13 +985,19 @@ class _MiniMaxH3WorkflowAdapter:
                 "MiniMax H3 FSDP2 checkpointing expected a ModelBundle ModuleDict, "
                 f"received {type(members).__name__}"
             )
-        from ..model_bundle import AUXILIARY_MEMBER_PREFIX
+        if callable(getattr(model_root, "primary_members", None)):
+            primary_components = model_root.primary_members().values()
+        else:
+            from ..model_bundle import AUXILIARY_MEMBER_PREFIX
 
+            primary_components = (
+                component
+                for member_name, component in members.items()
+                if not member_name.startswith(AUXILIARY_MEMBER_PREFIX)
+            )
         configured = 0
         seen = set()
-        for member_name, component in members.items():
-            if member_name.startswith(AUXILIARY_MEMBER_PREFIX):
-                continue
+        for component in primary_components:
             if id(component) in seen:
                 continue
             seen.add(id(component))

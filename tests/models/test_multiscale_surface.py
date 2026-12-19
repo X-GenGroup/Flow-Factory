@@ -1066,3 +1066,85 @@ def test_multiscale_core_fp32_autocast_immunity_schedule_guards_and_anchor_failf
     torch.testing.assert_close(restored.components["video"][:, 1, :], torch.zeros(1, 4))
     with pytest.raises(ValueError, match="inactive conditioned coordinates"):
         default_restore_conditioned_state(None, noisy, batch, ScaleGeometry(64, 64))
+
+
+def test_minimax_h3_fl2va_and_t2va_layout_rebuild_matches_official_diffusers_bit_for_bit():
+    """H3 multi-scale context rebuild matches PrepareLayoutStep on audio width RoPE & FL2VA keyframes."""
+    from diffusers.modular_pipelines.minimax_h3.before_denoise import MiniMaxH3PrepareLayoutStep
+
+    from flow_factory.models.minimax_h3.adapters import MiniMaxH3FL2VAAdapter
+
+    text_tags = torch.ones((5,), dtype=torch.long)
+    patch_size = (1, 2, 2)
+    # Build official FL2VA layout at 256x256 (16x16 latents -> 8x8 = 64 rows/frame) with 1 first keyframe.
+    pos_256, tags_256, vid_256, aud_256, txt_256, cv_256, ca_256 = (
+        MiniMaxH3PrepareLayoutStep.build_packed_sequence(
+            text_token_tags=text_tags,
+            num_latent_frames=4,
+            latent_height=16,
+            latent_width=16,
+            num_audio_latents=6,
+            patch_size=patch_size,
+            audio_channels=2,
+            audio_tag=2,
+            video_tag=0,
+            keyframe_anchors=("first",),
+        )
+    )
+    # Official ground truth at 128x128 (8x8 latents -> 4x4 = 16 rows/frame).
+    pos_128, tags_128, vid_128, aud_128, txt_128, cv_128, ca_128 = (
+        MiniMaxH3PrepareLayoutStep.build_packed_sequence(
+            text_token_tags=text_tags,
+            num_latent_frames=4,
+            latent_height=8,
+            latent_width=8,
+            num_audio_latents=6,
+            patch_size=patch_size,
+            audio_channels=2,
+            audio_tag=2,
+            video_tag=0,
+            keyframe_anchors=("first",),
+        )
+    )
+    assert cv_256 == 64 and cv_128 == 16
+
+    fl2va_stub = SimpleNamespace(
+        workflow="fl2va",
+        pipeline=SimpleNamespace(
+            vae_spatial_compression_ratio=16,
+            patch_size=patch_size,
+            audio_channels=2,
+            audio_tag=2,
+            video_tag=0,
+        ),
+    )
+    batch = StackedSampleBatch([BaseSample(height=256, width=256)])
+    batch["num_frames"] = 124
+    batch["layout"] = {
+        "position_ids": pos_256,
+        "token_tags": tags_256,
+        "video_indices": vid_256,
+        "audio_indices": aud_256,
+        "text_indices": txt_256,
+        "num_condition_video_rows": cv_256,
+        "num_condition_audio_rows": ca_256,
+    }
+    batch["condition_prefixes"] = {
+        "video": torch.full((1, 64, 96), 3.0),
+        "audio": torch.zeros((1, 0, 8)),
+    }
+
+    rebuilt = MiniMaxH3FL2VAAdapter.multiscale_surface.build_scale_forward_context(
+        fl2va_stub, batch, ScaleGeometry(128, 128, num_frames=120)
+    )
+    # 1. Exact bit-for-bit match on position_ids (incl. audio width RoPE!), tags, indices, cond_video=16.
+    torch.testing.assert_close(rebuilt["layout"]["position_ids"], pos_128, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(rebuilt["layout"]["token_tags"], tags_128, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(rebuilt["layout"]["video_indices"], vid_128, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(rebuilt["layout"]["audio_indices"], aud_128, atol=0.0, rtol=0.0)
+    assert rebuilt["layout"]["num_condition_video_rows"] == cv_128 == 16
+    # 2. FL2VA keyframe condition_prefixes['video'] resampled from 64 -> 16 rows preserving constant value.
+    assert rebuilt["condition_prefixes"]["video"].shape == (1, 16, 96)
+    torch.testing.assert_close(rebuilt["condition_prefixes"]["video"], torch.full((1, 16, 96), 3.0))
+    # 3. Already-VAE-aligned num_frames=124 on batch is preserved rather than overwritten by raw 120.
+    assert rebuilt["num_frames"] == 124

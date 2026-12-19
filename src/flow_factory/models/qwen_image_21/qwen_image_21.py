@@ -328,6 +328,7 @@ def _build_qwen21_multiscale_surface():
         build_scale_forward_context=build_context,
         validate_scale_geometry=make_divisibility_validator(spatial_multiple=32, token_stride=16),
         resolve_latent_grid=resolve_grid,
+        eval_init_at_target_geometry=True,
     )
 
 
