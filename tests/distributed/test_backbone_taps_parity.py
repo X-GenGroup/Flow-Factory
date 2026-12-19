@@ -202,7 +202,6 @@ def _probe_taps_and_mmd(trainer, *, expect_checkpoint_wrappers: bool):
             LatentState({"latent": real_latents}),
             times,
             taps,
-            pause_gradient_checkpointing=True,
         ).captured
 
     out = {"features": {k: v.tokens.detach().float().cpu() for k, v in real_captured.items()}}
@@ -217,7 +216,6 @@ def _probe_taps_and_mmd(trainer, *, expect_checkpoint_wrappers: bool):
                 LatentState({"latent": fake_leaf}),
                 times,
                 taps,
-                pause_gradient_checkpointing=True,
             ).captured
             for cap in fake_captured.values():
                 assert cap.tokens.requires_grad, "captured tokens lost autograd link"
@@ -239,7 +237,6 @@ def _probe_taps_and_mmd(trainer, *, expect_checkpoint_wrappers: bool):
             LatentState({"latent": fake_base.clone().detach()}),
             times,
             taps,
-            pause_gradient_checkpointing=True,
         ).captured
         loss_p = multi_tap_patch_mmd_loss(
             real_captured,
