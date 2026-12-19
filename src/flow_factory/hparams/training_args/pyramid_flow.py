@@ -287,8 +287,8 @@ class PyramidFlowTrainingArguments(TrainingArguments):
         return False
 
     def get_preprocess_guidance_scale(self) -> float:
-        """Offline flow-matching training never applies CFG during condition preprocessing."""
-        return 1.0
+        """Offline flow-matching never applies CFG (preserves Z-Image guidance_scale=0.0)."""
+        return min(1.0, float(self.guidance_scale))
 
     def validate_configuration(self, args: "Arguments") -> None:
         """Validate adapter MultiScaleSurface, audio_clock, and SP-aware TP/CP pre-load."""
