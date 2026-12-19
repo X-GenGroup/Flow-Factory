@@ -336,10 +336,14 @@ class PyramidFlowTrainer(BaseTrainer):
         self.adapter.train()
         prepared_condition = self.adapter.prepare_condition_state(condition)
         identity = record_noise_ids(batch.record_ids)
-        schedule = resolve_effective_schedule_for_batch(
-            self.adapter, self._resolved_schedule(), prepared_condition
-        )
+        nominal_schedule = self.training_args.resolved_scale_schedule
         surface: MultiScaleSurface = self.adapter.multiscale_surface
+        if surface.resolve_effective_schedule is not None:
+            schedule = resolve_effective_schedule_for_batch(
+                self.adapter, nominal_schedule, prepared_condition
+            )
+        else:
+            schedule = self._resolved_schedule()
 
         time_gen = identity_timestep_generator(self, identity)
         raw_stage_index = self._sample_stage_index(time_gen, schedule.num_stages)
@@ -367,6 +371,7 @@ class PyramidFlowTrainer(BaseTrainer):
             stage_index,
             identity,
             need_prev_stage=True,
+            nominal_schedule=nominal_schedule,
         )
 
         noise_gen = independent_batch_generator(self, identity, stage_index, STREAM_FORWARD_NOISE)
@@ -423,6 +428,7 @@ class PyramidFlowTrainer(BaseTrainer):
         initial_geometry: Optional[ScaleGeometry] = None,
         generator: GeneratorLike = None,
         forward_kwargs: Optional[Dict[str, Any]] = None,
+        schedule: Optional[ScaleSchedule] = None,
     ) -> LatentState:
         """Run train-consistent progressive sampling using this trainer's resolved schedule."""
         self.adapter.eval()
@@ -431,7 +437,7 @@ class PyramidFlowTrainer(BaseTrainer):
         return progressive_sample_latents(
             self.adapter,
             stacked,
-            self._resolved_schedule(),
+            schedule if schedule is not None else self._resolved_schedule(),
             initial_state=initial_state,
             initial_geometry=initial_geometry,
             generator=generator,

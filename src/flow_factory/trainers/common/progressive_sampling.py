@@ -300,10 +300,11 @@ def _build_per_sample_jump_generators(
     generators: list[torch.Generator] = []
     for idx, sample in enumerate(base_samples):
         sample_id = getattr(sample, "sampling_sample_id", None)
+        prompt = getattr(sample, "prompt", None)
         if isinstance(sample_id, int) and not isinstance(sample_id, bool):
             offset = int(sample_id)
-        elif isinstance(getattr(sample, "prompt", None), str):
-            offset = int(stable_text_id(sample.prompt)) & 0x7FFFFFFF
+        elif isinstance(prompt, str) and prompt:
+            offset = int(stable_text_id(prompt)) & 0x7FFFFFFF
         else:
             offset = idx
         generators.append(
@@ -328,8 +329,10 @@ def run_progressive_sample_batch(
     per-sample deterministic jump RNG and adapter-owned guidance kwargs, decodes final
     target-scale media onto ``base_samples``, and feeds ``reward_buffer`` when provided.
     """
-    base_schedule = trainer._resolved_schedule()
-    schedule = resolve_effective_schedule_for_batch(trainer.adapter, base_schedule, batch)
+    # Start from unresolved training schedule so 'auto' sigma resolves cleanly on
+    # aspect-ratio-derived geometries (e.g. Qwen-Image-Edit with non-square references).
+    unresolved_schedule = trainer.training_args.resolved_scale_schedule
+    schedule = resolve_effective_schedule_for_batch(trainer.adapter, unresolved_schedule, batch)
     finest = schedule.target_geometry
     guidance_scale = extra_inference_kwargs.get("guidance_scale", trainer.eval_args.guidance_scale)
     eval_gen = extra_inference_kwargs.get("generator")
@@ -351,25 +354,30 @@ def run_progressive_sample_batch(
     stacked = BaseSample.stack(base_samples)
     device = trainer.accelerator.device
     move_stacked_batch_to_device(stacked, device)
+    # Preserve input-batch reference size metadata (e.g. condition_image_sizes / condition_images)
+    # that BaseSample.stack does not copy, so effective aspect-ratio schedule never reverts.
+    merged_meta = {**batch, **stacked}
     effective_schedule = resolve_effective_schedule_for_batch(
-        trainer.adapter, base_schedule, stacked
+        trainer.adapter, unresolved_schedule, merged_meta
     )
     finest = effective_schedule.target_geometry
-    if init_geom == base_schedule.target_geometry:
+    if init_geom == schedule.target_geometry:
         init_geom = finest
-    elif init_geom == base_schedule.stages[0].geometry:
+    elif init_geom == schedule.stages[0].geometry:
         init_geom = effective_schedule.stages[0].geometry
     init_state = extract_initial_latent_state(trainer.adapter, stacked, base_samples, device=device)
 
     jump_generators = _build_per_sample_jump_generators(trainer, base_samples, eval_gen)
 
-    final_state = trainer.sample_progressive(
-        stacked,
-        init_state,
-        initial_geometry=init_geom,
-        generator=jump_generators,
-        forward_kwargs=progressive_eval_guidance_kwargs(trainer.adapter, float(guidance_scale)),
-    )
+    # Pass effective_schedule directly when trainer.sample_progressive supports it.
+    prog_kwargs: dict[str, Any] = {
+        "initial_geometry": init_geom,
+        "generator": jump_generators,
+        "forward_kwargs": progressive_eval_guidance_kwargs(trainer.adapter, float(guidance_scale)),
+    }
+    if effective_schedule != unresolved_schedule:
+        prog_kwargs["schedule"] = effective_schedule
+    final_state = trainer.sample_progressive(stacked, init_state, **prog_kwargs)
     decode_and_assign_progressive_outputs(
         trainer.adapter,
         base_samples,
@@ -704,9 +712,7 @@ def progressive_sample_latents(
     else:
         resolved_audio_clock = audio_clock
 
-    resolved = resolve_schedule_for_adapter(
-        adapter, resolve_effective_schedule_for_batch(adapter, schedule, batch)
-    )
+    resolved = resolve_schedule_for_adapter(adapter, schedule)
     batch_size = len(batch.samples)
     first_tensor = next(iter(initial_state.components.values()))
     device = first_tensor.device
