@@ -452,11 +452,20 @@ def _run_tap_session(
     active_meshes = active_token_meshes(trainer)
     captured_chunks: dict[str, list[Any]] = {tap.name: [] for tap in resolved_taps}
     seen_counts: dict[str, int] = {tap.name: 0 for tap in resolved_taps}
+    outer_grad_enabled = torch.is_grad_enabled()
+    state_requires_grad = any(t.requires_grad for t in state.components.values())
 
     def make_hook(tap: ResolvedBackboneTap):
         def hook(_module: nn.Module, _inputs: Any, output: Any) -> None:
             if is_backbone_taps_suspended():
                 return
+            if outer_grad_enabled and not torch.is_grad_enabled():
+                raise RuntimeError(
+                    f"Backbone tap {tap.name!r} executed under torch.no_grad() despite an active "
+                    "autograd context (likely a reentrant activation-checkpoint wrapper such as "
+                    "CheckpointImpl.REENTRANT or use_reentrant=True); use non-reentrant "
+                    "checkpointing (use_reentrant=False) or pass pause_gradient_checkpointing=True."
+                )
             raw = tap.stream_spec.select_raw(output)
             if isinstance(raw, DTensor):
                 tokens = raw.full_tensor()
@@ -471,6 +480,12 @@ def _run_tap_session(
                 cp_mesh = active_meshes.get("cp")
                 if cp_mesh is not None and "cp" not in tap.stream_spec.sharded_meshes:
                     tokens = scale_backward_gradient(tokens, 1.0 / cp_mesh.size())
+            if outer_grad_enabled and state_requires_grad and not tokens.requires_grad:
+                raise RuntimeError(
+                    f"Backbone tap {tap.name!r} captured detached tokens (requires_grad=False) "
+                    "for an input state requiring gradients; verify activation checkpointing is "
+                    "non-reentrant (use_reentrant=False) or pass pause_gradient_checkpointing=True."
+                )
             meta = current_backbone_tap_meta()
             seen = seen_counts[tap.name]
             if tap.stream_spec.gather_dim == 0:
@@ -652,15 +667,17 @@ def capture_backbone_features(
     *,
     forward_kwargs: Mapping[str, Any] | None = None,
     compute_dtype: torch.dtype | None = None,
-    pause_gradient_checkpointing: bool = True,
+    pause_gradient_checkpointing: bool = False,
     return_fields: tuple[str, ...] = ("velocity",),
     noise_level: float = 0.0,
 ) -> BackboneTapCapture:
     """Run one ``forward_state`` pass under the caller's active weight role and capture streams.
 
-    Gradients flow naturally through captured ``CapturedTokens.tokens`` into both
-    ``state`` and any trainable parameters of the currently active weight role
-    unless the caller wraps this call in ``torch.no_grad()``.
+    Preserves non-reentrant activation checkpointing (``use_reentrant=False`` /
+    ``CheckpointImpl.NO_REENTRANT``) by default so video and high-resolution DiTs avoid
+    full-activation memory blowups while retaining exact autograd links through captured
+    ``CapturedTokens.tokens``. Pass ``pause_gradient_checkpointing=True`` only for legacy
+    reentrant checkpoint wrappers that execute block forward hooks inside ``torch.no_grad``.
     """
     chunks, forward_output = _run_tap_session(
         trainer,
@@ -693,7 +710,7 @@ def capture_projected_backbone_features(
     explicit_sigma: float | None = None,
     forward_kwargs: Mapping[str, Any] | None = None,
     compute_dtype: torch.dtype | None = None,
-    pause_gradient_checkpointing: bool = True,
+    pause_gradient_checkpointing: bool = False,
     upcast_sub_batch_to_fp32: bool = False,
     return_fields: tuple[str, ...] = ("velocity",),
     noise_level: float = 0.0,
