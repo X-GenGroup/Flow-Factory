@@ -576,10 +576,12 @@ def _case(name, monkeypatch):
             )
             clean_st = LatentState({"latent": s_tensor})
             noise_st = LatentState({"latent": torch.full_like(s_tensor, 0.25)})
+            from flow_factory.models.multiscale import ScaleGeometry
+
             work = _SwDWorkItem(
-                stage_index=0,
+                stage_geometry=ScaleGeometry(64, 64),
                 stage_batch=sbatch,
-                clean_real=clean_st,
+                conditioned_anchor=None,
                 student_input=noise_st,
                 student_times=st_times,
                 probe_times=pr_times,
