@@ -1992,9 +1992,19 @@ class QwenImageEditPlusAdapter(BaseAdapter):
             )
 
             single_img_shapes = [img_shapes[idx]] if img_shapes is not None else None
-            single_image_latents = (
-                image_latents[idx].unsqueeze(0) if image_latents[idx] is not None else None
-            )
+            raw_image_latents = image_latents[idx]
+            if raw_image_latents is None:
+                single_image_latents = None
+            elif raw_image_latents.ndim == 2:
+                single_image_latents = raw_image_latents.unsqueeze(0)
+            elif raw_image_latents.ndim == 3 and raw_image_latents.shape[0] == 1:
+                single_image_latents = raw_image_latents
+            else:
+                raise ValueError(
+                    "QwenImageEditPlusAdapter.forward expected per-sample image_latents with "
+                    "shape (seq_len, C) or (1, seq_len, C), received "
+                    f"{tuple(raw_image_latents.shape)}"
+                )
             single_next_latents = (
                 next_latents[idx].unsqueeze(0) if next_latents is not None else None
             )
