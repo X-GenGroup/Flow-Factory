@@ -250,22 +250,25 @@ def _build_wan_i2v_multiscale_surface() -> MultiScaleSurface:
             return state
 
         cond_aligned: Optional[torch.Tensor] = None
-        if anchor_state is not None and "latent" in anchor_state.components:
+        cond = stage_batch.get("latent_condition")
+        if isinstance(cond, torch.Tensor) and cond.ndim == 5:
+            if tuple(cond.shape) == tuple(latent.shape):
+                cond_aligned = cond
+            elif (
+                cond.shape[0] == latent.shape[0]
+                and cond.shape[1] == latent.shape[1]
+                and cond.shape[2] == 1
+                and cond.shape[3:] == latent.shape[3:]
+            ):
+                cond_aligned = cond.expand_as(latent)
+        if (
+            cond_aligned is None
+            and anchor_state is not None
+            and "latent" in anchor_state.components
+        ):
             cand = anchor_state.components["latent"]
             if tuple(cand.shape) == tuple(latent.shape):
                 cond_aligned = cand
-        if cond_aligned is None:
-            cond = stage_batch.get("latent_condition")
-            if isinstance(cond, torch.Tensor) and cond.ndim == 5:
-                if tuple(cond.shape) == tuple(latent.shape):
-                    cond_aligned = cond
-                elif (
-                    cond.shape[0] == latent.shape[0]
-                    and cond.shape[1] == latent.shape[1]
-                    and cond.shape[2] == 1
-                    and cond.shape[3:] == latent.shape[3:]
-                ):
-                    cond_aligned = cond.expand_as(latent)
         if cond_aligned is None:
             raise ValueError(
                 "Wan2 I2V has inactive conditioned frames (first_frame_mask == 0), "

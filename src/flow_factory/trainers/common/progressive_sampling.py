@@ -30,6 +30,7 @@ from typing import Any, Literal, Optional
 import torch
 
 from ...models.multiscale import (
+    GeneratorLike,
     MultiScaleSurface,
     ScaleGeometry,
     ScaleSchedule,
@@ -37,6 +38,7 @@ from ...models.multiscale import (
     get_separable_jump,
     randn_for_generator,
     renoise_upscaled_clean,
+    resample_spatial_grid,
     resolve_schedule_for_adapter,
 )
 from ...samples import (
@@ -72,25 +74,32 @@ _VIDEO_SAMPLE_TYPES = (
     Ref2AVSample,
 )
 
-_PRECACHED_GEOMETRY_KEYS = (
-    "position_ids",
-    "layout",
-    "condition_video_latents",
-    "condition_images",
-    "condition_videos",
-    "references",
-    "first_frame_mask",
-    "latent_condition",
-    "img_shapes",
-    "condition_image_sizes",
-    "image_latents",
-    "image_latent_ids",
-)
 
+def eval_init_geometry(
+    adapter: Any,
+    schedule: ScaleSchedule,
+    batch: Mapping[str, Any],
+) -> ScaleGeometry:
+    """Resolve initial evaluation geometry from adapter surface & pipeline IO contract.
 
-def batch_has_precached_geometry(batch: Mapping[str, Any]) -> bool:
-    """Return whether ``batch`` carries pre-encoded geometry/media tied to target scale."""
-    return any(batch.get(key) is not None for key in _PRECACHED_GEOMETRY_KEYS)
+    Adapters whose conditioned inputs or packed layouts are tied to the target scale
+    declare ``multiscale_surface.eval_init_at_target_geometry = True``. When an adapter
+    additionally declares ``effective_pipeline_io_contract.input_media.rules`` and any
+    input-media field is present in ``batch``, initialize at ``schedule.target_geometry``
+    so conditioned anchors and layouts are prepared at full target resolution before
+    stage-0 downsampling.
+    """
+    surface = getattr(adapter, "multiscale_surface", None)
+    if isinstance(surface, MultiScaleSurface) and surface.eval_init_at_target_geometry:
+        return schedule.target_geometry
+    io_contract = getattr(adapter, "effective_pipeline_io_contract", None)
+    input_media = getattr(io_contract, "input_media", None)
+    rules = getattr(input_media, "rules", None) or ()
+    for rule in rules:
+        field_name = getattr(rule, "field", None)
+        if field_name and batch.get(field_name) is not None:
+            return schedule.target_geometry
+    return schedule.stages[0].geometry
 
 
 def move_stacked_batch_to_device(
@@ -131,9 +140,15 @@ def extract_initial_latent_state(
             components[name] = comp.states[:, step0_pos].to(device)
             if comp.active_mask is not None:
                 active_masks[name] = comp.active_mask.to(device)
+        if 0 < len(active_masks) < len(comp_order):
+            missing = tuple(n for n in comp_order if n not in active_masks)
+            raise ValueError(
+                f"StructuredTrajectory provided partial active_mask across components; "
+                f"missing active_mask for {missing!r}"
+            )
         return LatentState(
             components,
-            active_masks=active_masks if len(active_masks) == len(comp_order) else None,
+            active_masks=active_masks if active_masks else None,
         )
 
     comp = adapter.multiscale_surface.spatial_components[0]
@@ -142,7 +157,19 @@ def extract_initial_latent_state(
             f"{type(adapter).__name__} progressive sample_batch requires adapter.inference to "
             "return initial all_latents or trajectory when trajectory_indices=[0]"
         )
-    init_tensor = torch.stack([s.all_latents[0].to(device) for s in base_samples], dim=0)
+    init_tensors: list[torch.Tensor] = []
+    for sample in base_samples:
+        index_map = getattr(sample, "latent_index_map", None)
+        if index_map is not None:
+            step0_pos = (
+                int(index_map[0].item())
+                if isinstance(index_map, torch.Tensor)
+                else int(index_map[0])
+            )
+        else:
+            step0_pos = 0
+        init_tensors.append(sample.all_latents[step0_pos].to(device))
+    init_tensor = torch.stack(init_tensors, dim=0)
     active_masks_single: Optional[dict[str, torch.Tensor]] = None
     first_frame_mask = stacked.get("first_frame_mask")
     if isinstance(first_frame_mask, torch.Tensor):
@@ -259,6 +286,41 @@ def decode_and_assign_progressive_outputs(
     )
 
 
+def _build_per_sample_jump_generators(
+    trainer: Any,
+    base_samples: Sequence[BaseSample],
+    eval_gen: Any,
+) -> list[torch.Generator]:
+    """Derive one independent CPU RNG per sample so batching/order never alters outputs."""
+    base_seed = int(
+        trainer.eval_args.seed if trainer.eval_args.seed is not None else trainer.training_args.seed
+    )
+    if (
+        isinstance(eval_gen, Sequence)
+        and not isinstance(eval_gen, (str, bytes))
+        and len(eval_gen) == len(base_samples)
+        and all(isinstance(g, torch.Generator) for g in eval_gen)
+    ):
+        return [
+            torch.Generator(device="cpu").manual_seed((int(g.initial_seed()) & 0x7FFFFFFF) + 10007)
+            for g in eval_gen
+        ]
+    if isinstance(eval_gen, torch.Generator):
+        seed_root = int(eval_gen.initial_seed()) & 0x7FFFFFFF
+    else:
+        seed_root = base_seed & 0x7FFFFFFF
+    generators: list[torch.Generator] = []
+    for idx, sample in enumerate(base_samples):
+        sample_id = getattr(sample, "sampling_sample_id", None)
+        offset = (
+            int(sample_id)
+            if isinstance(sample_id, int) and not isinstance(sample_id, bool)
+            else idx
+        )
+        generators.append(torch.Generator(device="cpu").manual_seed(seed_root + 10007 + offset))
+    return generators
+
+
 @torch.no_grad()
 def run_progressive_sample_batch(
     trainer: Any,
@@ -270,18 +332,18 @@ def run_progressive_sample_batch(
 ) -> list[BaseSample]:
     """Unified ``evaluate()`` / ``sample_batch()`` driver shared by Pyramid-Flow and SwD.
 
-    Acquires Step-0 initial state (at finest geometry when ``batch`` carries pre-cached
-    conditioning/layout fields, else stage 0), runs ``trainer.sample_progressive`` with
-    deterministic jump RNG and adapter-owned guidance kwargs, decodes final target-scale
-    media onto ``base_samples``, and feeds ``reward_buffer`` when provided.
+    Acquires Step-0 initial state (at target geometry when the adapter's surface or IO
+    contract requires target-scale conditioning, else stage 0), runs
+    ``trainer.sample_progressive`` with per-sample deterministic jump RNG and
+    adapter-owned guidance kwargs, decodes final target-scale media onto
+    ``base_samples``, and feeds ``reward_buffer`` when provided.
     """
     schedule = trainer._resolved_schedule()
-    stage0 = schedule.stages[0].geometry
     finest = schedule.target_geometry
     guidance_scale = extra_inference_kwargs.get("guidance_scale", trainer.eval_args.guidance_scale)
     eval_gen = extra_inference_kwargs.get("generator")
 
-    init_geom = finest if batch_has_precached_geometry(batch) else stage0
+    init_geom = eval_init_geometry(trainer.adapter, schedule, batch)
     init_kwargs: dict[str, Any] = {
         **extra_inference_kwargs,
         "height": init_geom.height,
@@ -300,20 +362,13 @@ def run_progressive_sample_batch(
     move_stacked_batch_to_device(stacked, device)
     init_state = extract_initial_latent_state(trainer.adapter, stacked, base_samples, device=device)
 
-    jump_seed = int(
-        trainer.eval_args.seed if trainer.eval_args.seed is not None else trainer.training_args.seed
-    )
-    if isinstance(eval_gen, list) and eval_gen:
-        jump_seed = int(eval_gen[0].initial_seed()) & 0x7FFFFFFF
-    elif isinstance(eval_gen, torch.Generator):
-        jump_seed = int(eval_gen.initial_seed()) & 0x7FFFFFFF
-    jump_gen = torch.Generator(device="cpu").manual_seed(jump_seed + 10007)
+    jump_generators = _build_per_sample_jump_generators(trainer, base_samples, eval_gen)
 
     final_state = trainer.sample_progressive(
         stacked,
         init_state,
         initial_geometry=init_geom,
-        generator=jump_gen,
+        generator=jump_generators,
         forward_kwargs=progressive_eval_guidance_kwargs(trainer.adapter, float(guidance_scale)),
     )
     decode_and_assign_progressive_outputs(
@@ -399,7 +454,17 @@ def _project_clean_state(
     """Delegate clean ``x0_hat`` projection to ``adapter.project_velocity_to_clean_state``."""
     project = getattr(adapter, "project_velocity_to_clean_state", None)
     if callable(project):
-        return project(state, times, velocity)
+        projected = project(state, times, velocity)
+        if state.active_masks is None:
+            return projected
+        preserved: dict[str, torch.Tensor] = {}
+        for name, x0 in projected.components.items():
+            if name in state.active_masks:
+                mask = state.active_masks[name].to(device=x0.device, dtype=torch.bool)
+                preserved[name] = torch.where(mask, x0, state.components[name].to(x0.dtype))
+            else:
+                preserved[name] = x0
+        return LatentState(preserved, active_masks=state.active_masks)
     flow_velocity_direction = getattr(adapter, "flow_velocity_direction", "noise")
     sign = -1.0 if flow_velocity_direction == "noise" else 1.0
     x0_components: dict[str, torch.Tensor] = {}
@@ -503,17 +568,32 @@ def _build_stage_times(
     )
 
 
+def _has_inactive_coordinates(state: LatentState) -> bool:
+    """Return whether ``state.active_masks`` marks any conditioned (inactive) coordinates."""
+    if state.active_masks is None:
+        return False
+    return any(
+        not bool(mask.to(dtype=torch.bool).all().item()) for mask in state.active_masks.values()
+    )
+
+
 def _restore_conditioned(
     adapter: Any,
     surface: MultiScaleSurface,
     state: LatentState,
     stage_batch: StackedSampleBatch,
     geometry: ScaleGeometry,
+    *,
+    anchor_state: Optional[LatentState] = None,
 ) -> LatentState:
     """Restore fixed conditioned coordinates through the adapter surface or default mask owner."""
     if surface.restore_conditioned_state is not None:
-        return surface.restore_conditioned_state(adapter, state, stage_batch, geometry)
-    return default_restore_conditioned_state(adapter, state, stage_batch, geometry)
+        return surface.restore_conditioned_state(
+            adapter, state, stage_batch, geometry, anchor_state=anchor_state
+        )
+    return default_restore_conditioned_state(
+        adapter, state, stage_batch, geometry, anchor_state=anchor_state
+    )
 
 
 def _resolve_autocast_dtype(adapter: Any, explicit: Optional[torch.dtype]) -> Optional[torch.dtype]:
@@ -533,7 +613,7 @@ def _jump_non_spatial_shared_clock(
     transition: str,
     exit_sigma: float,
     start_sigma: float,
-    generator: Optional[torch.Generator],
+    generator: GeneratorLike,
 ) -> LatentState:
     """Keep non-spatial components aligned with a shared rolled-back spatial clock.
 
@@ -578,7 +658,7 @@ def progressive_sample_latents(
     *,
     initial_state: LatentState,
     initial_geometry: Optional[ScaleGeometry] = None,
-    generator: Optional[torch.Generator] = None,
+    generator: GeneratorLike = None,
     forward_kwargs: Optional[Mapping[str, Any]] = None,
     audio_clock: AudioClockMode = "auto",
     autocast_dtype: Optional[torch.dtype] = None,
@@ -595,7 +675,8 @@ def progressive_sample_latents(
             will be initialized with fresh i.i.d. unit-variance Gaussian noise at
             stage-0 geometry so white-noise variance is never degraded by area averaging).
         initial_geometry: Geometry of ``initial_state`` if different from stage 0.
-        generator: Optional RNG for deterministic sampling and re-noising across stages.
+        generator: Optional single or per-sample RNG sequence for deterministic sampling
+            and re-noising across stages.
         forward_kwargs: Extra kwargs forwarded to ``adapter.forward_state`` (e.g. guidance).
         audio_clock: ``"independent"`` advances non-spatial components (e.g. LTX-2 audio)
             monotonically from ``1.0 -> 0.0`` across all stages without rolling back at
@@ -637,6 +718,11 @@ def progressive_sample_latents(
     state = initial_state
     stage0_geom = resolved.stages[0].geometry
     current_geometry = initial_geometry or stage0_geom
+    # Capture clean conditioned anchor before replacing spatial coordinates with fresh stage-0
+    # noise so inactive coordinates (e.g. I2AV/I2V first frame) survive every stage transition.
+    conditioned_anchor = initial_state if _has_inactive_coordinates(initial_state) else None
+    anchor_geometry = current_geometry
+
     if current_geometry != stage0_geom:
         # Never area-downsample white noise (which shrinks variance by 1 / (r_h * r_w)).
         # Sample fresh unit-variance Gaussian noise directly at stage-0 spatial resolution
@@ -661,9 +747,28 @@ def progressive_sample_latents(
     resolved_autocast = _resolve_autocast_dtype(adapter, autocast_dtype)
     for stage_idx, stage in enumerate(resolved.stages):
         stage_batch = surface.build_scale_forward_context(adapter, batch, stage.geometry)
+        if conditioned_anchor is None:
+            stage_anchor: Optional[LatentState] = None
+        elif stage.geometry == anchor_geometry:
+            stage_anchor = conditioned_anchor
+        else:
+            stage_anchor = surface.apply_spatial_transform(
+                adapter,
+                conditioned_anchor,
+                anchor_geometry,
+                stage.geometry,
+                lambda grid, hw: resample_spatial_grid(grid, hw, mode="area"),
+            )
 
         if stage_idx == 0:
-            state = _restore_conditioned(adapter, surface, state, stage_batch, stage.geometry)
+            state = _restore_conditioned(
+                adapter,
+                surface,
+                state,
+                stage_batch,
+                stage.geometry,
+                anchor_state=stage_anchor,
+            )
         else:
             prev_stage = resolved.stages[stage_idx - 1]
             src_hw = surface.resolve_latent_grid(adapter, prev_stage.geometry)
@@ -699,7 +804,14 @@ def progressive_sample_latents(
                     start_sigma=stage.sigma_start,
                     generator=generator,
                 )
-            state = _restore_conditioned(adapter, surface, state, stage_batch, stage.geometry)
+            state = _restore_conditioned(
+                adapter,
+                surface,
+                state,
+                stage_batch,
+                stage.geometry,
+                anchor_state=stage_anchor,
+            )
 
         assert isinstance(stage.sigma_start, float)
         sigmas = shifted_stage_sigma_grid(
@@ -771,7 +883,14 @@ def progressive_sample_latents(
                 state = _euler_step(
                     state, output.velocity, times, flow_velocity_direction=velocity_direction
                 )
-            state = _restore_conditioned(adapter, surface, state, stage_batch, stage.geometry)
+            state = _restore_conditioned(
+                adapter,
+                surface,
+                state,
+                stage_batch,
+                stage.geometry,
+                anchor_state=stage_anchor,
+            )
             global_step += 1
 
     return state

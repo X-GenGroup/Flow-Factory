@@ -501,10 +501,11 @@ def default_restore_conditioned_state(
 ) -> LatentState:
     """Restore fixed conditioned coordinates where ``active_masks == False``.
 
-    Prefers ``anchor_state`` (captured from the initial conditioned state and resampled to
-    the current stage), falling back to ``stage_batch['latent_condition']`` (supporting both
-    full-shape and single-frame ``(B, C, 1, H, W)`` broadcast conditions). Raises ``ValueError``
-    when a component has inactive coordinates without any matching anchor or condition tensor.
+    Prefers explicit ``stage_batch['latent_condition']`` when present (supporting both
+    full-shape and single-frame ``(B, C, 1, H, W)`` broadcast conditions), falling back to
+    ``anchor_state`` (captured from the initial conditioned state and resampled to the
+    current stage). Raises ``ValueError`` when a component has inactive coordinates without
+    any matching condition or anchor tensor.
     """
     if state.active_masks is None:
         return state
@@ -516,11 +517,7 @@ def default_restore_conditioned_state(
         if bool(bool_mask.all().item()):
             continue
         cond_aligned: Optional[torch.Tensor] = None
-        if anchor_state is not None and comp in anchor_state.components:
-            cand = anchor_state.components[comp]
-            if tuple(cand.shape) == tuple(tensor.shape):
-                cond_aligned = cand
-        if cond_aligned is None and isinstance(condition, torch.Tensor):
+        if isinstance(condition, torch.Tensor):
             if tuple(condition.shape) == tuple(tensor.shape):
                 cond_aligned = condition
             elif (
@@ -532,6 +529,10 @@ def default_restore_conditioned_state(
                 and condition.shape[3:] == tensor.shape[3:]
             ):
                 cond_aligned = condition.expand_as(tensor)
+        if cond_aligned is None and anchor_state is not None and comp in anchor_state.components:
+            cand = anchor_state.components[comp]
+            if tuple(cand.shape) == tuple(tensor.shape):
+                cond_aligned = cand
         if cond_aligned is None:
             raise ValueError(
                 f"component {comp!r} has inactive conditioned coordinates "

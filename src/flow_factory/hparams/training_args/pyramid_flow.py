@@ -30,9 +30,8 @@ from ._multiscale import (
     CleanUpsampleMode,
     JumpOperatorSpec,
     JumpUpsampleMode,
-    ScaleGeometry,
     ScaleSchedule,
-    ScaleStage,
+    validate_and_sync_multiscale_target_geometry,
 )
 
 if TYPE_CHECKING:
@@ -42,24 +41,24 @@ StageEncodingMode = Literal["latent_resample", "pixel_encode"]
 AudioClockMode = Literal["auto", "independent", "shared"]
 
 
-def _default_scale_schedule() -> Tuple[ScaleStage, ...]:
+def _default_scale_schedule() -> Tuple[dict[str, Any], ...]:
     return (
-        ScaleStage(
-            geometry=ScaleGeometry(256, 256),
-            sigma_start=1.0,
-            sigma_end=0.5,
-            num_steps=10,
-            transition="corrected_noise",
-            jump_spec=JumpOperatorSpec(upsample="area"),
-        ),
-        ScaleStage(
-            geometry=ScaleGeometry(512, 512),
-            sigma_start="auto",
-            sigma_end=0.0,
-            num_steps=10,
-            transition="corrected_noise",
-            jump_spec=JumpOperatorSpec(upsample="area"),
-        ),
+        {
+            "height": 256,
+            "width": 256,
+            "sigma_start": 1.0,
+            "sigma_end": 0.5,
+            "num_steps": 10,
+            "transition": "corrected_noise",
+        },
+        {
+            "height": 512,
+            "width": 512,
+            "sigma_start": "auto",
+            "sigma_end": 0.0,
+            "num_steps": 10,
+            "transition": "corrected_noise",
+        },
     )
 
 
@@ -239,6 +238,7 @@ class PyramidFlowTrainingArguments(TrainingArguments):
             default_transition="corrected_noise",
             default_jump_spec=default_jump_spec,
             default_clean_upsample_mode=self.clean_upsample_mode,
+            require_initial_sigma_one=True,
         )
         for index, stage in enumerate(schedule.stages):
             if stage.transition != "corrected_noise":
@@ -273,23 +273,8 @@ class PyramidFlowTrainingArguments(TrainingArguments):
                 )
             self.stage_sampling_weights = weights
 
-        # scale_schedule[-1] is the single owner of target resolution/num_frames.
-        finest = schedule.target_geometry
-        target_res = (finest.height, finest.width)
-        if self.resolution is not None:
-            parsed_res = (
-                (int(self.resolution), int(self.resolution))
-                if isinstance(self.resolution, int)
-                else (int(self.resolution[0]), int(self.resolution[1]))
-            )
-            if parsed_res != target_res:
-                raise ValueError(
-                    f"train.resolution={parsed_res} disagrees with scale_schedule[-1]="
-                    f"{target_res}; omit train.resolution or match scale_schedule[-1]"
-                )
-        self.resolution = target_res
-        if finest.num_frames is not None:
-            self.num_frames = finest.num_frames
+        # scale_schedule[-1] is the single owner of target resolution/height/width/num_frames.
+        validate_and_sync_multiscale_target_geometry(self, schedule)
         super().__post_init__()
 
     @property
@@ -328,7 +313,7 @@ class PyramidFlowTrainingArguments(TrainingArguments):
             self.resolved_scale_schedule,
             tp_size=par.effective_tensor_parallel_size,
             cp_size=par.effective_context_parallel_size,
-            sequence_parallel=bool(par.sequence_parallel),
+            sequence_parallel=par.sequence_parallel,
         )
         surface = getattr(adapter_cls, "multiscale_surface", None)
         if (

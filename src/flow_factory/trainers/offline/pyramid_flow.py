@@ -17,19 +17,16 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from contextlib import contextmanager
-from typing import Any, ClassVar, Dict, Iterator, List, Literal, Mapping, Optional, Tuple
+from typing import Any, ClassVar, Dict, List, Literal, Mapping, Optional, Tuple
 
-import numpy as np
 import torch
-import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
-from ...contracts import OFFLINE_EXECUTION_CONTRACT, MediaType
-from ...data_utils.offline_dataset import DecodedMedia, DemonstrationOutputBatch, OfflineBatch
+from ...contracts import OFFLINE_EXECUTION_CONTRACT
+from ...data_utils.offline_dataset import DemonstrationOutputBatch, OfflineBatch
 from ...data_utils.offline_train_data import build_offline_train_dataloader
-from ...models.condition_state import PreparedConditionState
 from ...models.multiscale import (
+    GeneratorLike,
     MultiScaleSurface,
     ScaleGeometry,
     ScaleSchedule,
@@ -38,21 +35,28 @@ from ...models.multiscale import (
     resample_spatial_grid,
     resolve_schedule_for_adapter,
 )
-from ...models.output_state import DecodedMediaBatch
 from ...models.sft_dropout import resolve_sft_dropout
-from ...samples import BaseSample, ComponentTimes, LatentState, NoisedState, StackedSampleBatch
+from ...samples import BaseSample, ComponentTimes, LatentState, NoisedState
 from ...utils.noise_schedule import TIMESTEP_MAX
 from ..abc import BaseTrainer
 from ..common.context_parallel import ContextParallelTrainingCapability
 from ..common.flow_matching import flow_matching_per_sample_loss
 from ..common.group_noise import (
     STREAM_FORWARD_NOISE,
-    STREAM_OUTPUT_ENCODING,
     identity_timestep_generator,
     independent_batch_generator,
     record_noise_ids,
 )
-from ..common.offline_batch import bind_prepared_condition_output, resolve_offline_condition
+from ..common.offline_batch import resolve_offline_condition
+from ..common.offline_multiscale import (
+    as_stacked_batch,
+    has_dual_transformer,
+    prepare_multiscale_stage_targets,
+    resize_decoded_media_batch,
+    stage_output_geometry,
+    stage_prepared_condition,
+    synchronize_multiscale_stage,
+)
 from ..common.progressive_sampling import (
     progressive_sample_latents,
     run_progressive_sample_batch,
@@ -60,258 +64,9 @@ from ..common.progressive_sampling import (
 )
 from ..forward_process import forward_velocity_state
 
-
-def _resize_video_payload(payload: Any, geometry: ScaleGeometry) -> Any:
-    """Resize one decoded video payload (list of PIL images, ndarray, or tensor) to ``geometry``."""
-    from PIL import Image
-
-    if isinstance(payload, list):
-        return [
-            (
-                frame.resize((geometry.width, geometry.height), Image.Resampling.BOX)
-                if isinstance(frame, Image.Image)
-                else frame
-            )
-            for frame in payload
-        ]
-    if isinstance(payload, np.ndarray) and payload.ndim == 4:
-        # (T, H, W, C) uint8/float video array -> resize each frame with exact BOX area filter.
-        frames = [
-            np.asarray(
-                Image.fromarray(frame).resize(
-                    (geometry.width, geometry.height), Image.Resampling.BOX
-                )
-            )
-            for frame in payload
-        ]
-        return np.stack(frames, axis=0)
-    if isinstance(payload, torch.Tensor) and payload.ndim >= 3:
-        if payload.ndim == 3:
-            return (
-                F.interpolate(
-                    payload.unsqueeze(0).float(),
-                    size=(geometry.height, geometry.width),
-                    mode="area",
-                )
-                .squeeze(0)
-                .to(payload.dtype)
-            )
-        return resample_spatial_grid(payload, (geometry.height, geometry.width), mode="area")
-    raise TypeError(
-        "pixel_encode video resizing requires list[PIL.Image], 4D ndarray, or tensor payload, "
-        f"received {type(payload).__name__}"
-    )
-
-
-def resize_decoded_media_batch(
-    target_media: DecodedMediaBatch,
-    geometry: ScaleGeometry,
-) -> DecodedMediaBatch:
-    """Resize a ``DecodedMediaBatch`` in pixel space for ``stage_encoding_mode='pixel_encode'``.
-
-    Preserves exact ``Tuple[Tuple[DecodedMedia, ...], ...]`` structure, audio payloads,
-    frame rates, and sample rates so every adapter's ``encode_output_state`` consumes
-    resized targets identically to full-resolution targets.
-    """
-    from PIL import Image
-
-    resized_batch: list[tuple[DecodedMedia, ...]] = []
-    for sample_media in target_media:
-        resized_sample: list[DecodedMedia] = []
-        for item in sample_media:
-            if not isinstance(item, DecodedMedia):
-                raise TypeError(
-                    "resize_decoded_media_batch expected DecodedMedia entries inside "
-                    f"DecodedMediaBatch, received {type(item).__name__}"
-                )
-            if item.type == MediaType.IMAGE:
-                if not isinstance(item.payload, Image.Image):
-                    raise TypeError(
-                        "pixel_encode image DecodedMedia expected PIL.Image payload, "
-                        f"received {type(item.payload).__name__}"
-                    )
-                resized_payload = item.payload.resize(
-                    (geometry.width, geometry.height), Image.Resampling.BOX
-                )
-                resized_sample.append(
-                    DecodedMedia(
-                        type=item.type,
-                        path=item.path,
-                        payload=resized_payload,
-                        fps=item.fps,
-                        sample_rate=item.sample_rate,
-                    )
-                )
-            elif item.type == MediaType.VIDEO:
-                resized_payload = _resize_video_payload(item.payload, geometry)
-                resized_sample.append(
-                    DecodedMedia(
-                        type=item.type,
-                        path=item.path,
-                        payload=resized_payload,
-                        fps=item.fps,
-                        sample_rate=item.sample_rate,
-                    )
-                )
-            else:
-                # Non-spatial media (e.g. MediaType.AUDIO) passes through untouched.
-                resized_sample.append(item)
-        resized_batch.append(tuple(resized_sample))
-    return tuple(resized_batch)
-
-
-@contextmanager
-def stage_output_geometry(adapter: Any, geometry: ScaleGeometry) -> Iterator[None]:
-    """Scope ``adapter.training_args`` target geometry for stage-resolution VAE encoding."""
-    training_args = getattr(adapter, "training_args", None)
-    if training_args is None:
-        yield
-        return
-    saved: dict[str, Any] = {}
-    updates: dict[str, Any] = {
-        "height": geometry.height,
-        "width": geometry.width,
-        "resolution": (geometry.height, geometry.width),
-    }
-    if geometry.num_frames is not None:
-        updates["num_frames"] = geometry.num_frames
-    for key, value in updates.items():
-        if hasattr(training_args, key):
-            saved[key] = getattr(training_args, key)
-            object.__setattr__(training_args, key, value)
-    try:
-        yield
-    finally:
-        for key, value in saved.items():
-            object.__setattr__(training_args, key, value)
-
-
-_STAGE_COUPLED_CONDITION_KEYS = (
-    "position_ids",
-    "layout",
-    "first_frame_mask",
-    "latent_condition",
-    "conditioning_mask",
-    "condition_video_latents",
-    "video_coords",
-    "latent_ids",
-)
-
-
-def _align_rebuilt_tensor_rank(orig: Any, rebuilt: Any) -> Any:
-    """Preserve leading singleton batch axis when a surface helper unbatches B=1 layout tensors."""
-    if (
-        isinstance(orig, torch.Tensor)
-        and isinstance(rebuilt, torch.Tensor)
-        and orig.ndim == rebuilt.ndim + 1
-        and orig.shape[0] == 1
-    ):
-        return rebuilt.unsqueeze(0)
-    return rebuilt
-
-
-def _stage_prepared_condition(
-    prepared_condition: Any,
-    geometry: ScaleGeometry,
-    *,
-    adapter: Any = None,
-    batch_size: Optional[int] = None,
-) -> Any:
-    """Return a stage-resolution copy of ``prepared_condition`` for VAE output encoding.
-
-    Updates only keys already owned by ``prepared_condition`` so adapters whose output codec
-    owns ``height``/``width``/``num_frames`` (e.g. LTX-2) never see key-ownership collisions.
-    When ``adapter`` is provided and stage-coupled layout/mask keys are present, rebuilds
-    them through ``adapter.multiscale_surface`` and resamples LTX-2 ``condition_video_latents``.
-    """
-    updates: dict[str, Any] = {"height": geometry.height, "width": geometry.width}
-    if geometry.num_frames is not None:
-        updates["num_frames"] = geometry.num_frames
-
-    surface = getattr(adapter, "multiscale_surface", None) if adapter is not None else None
-    if isinstance(prepared_condition, PreparedConditionState):
-        cond = dict(prepared_condition.condition)
-        fwd = dict(prepared_condition.forward_context)
-        out = dict(prepared_condition.output_context)
-        merged: dict[str, Any] = {**cond, **fwd, **out}
-        if isinstance(surface, MultiScaleSurface) and any(
-            merged.get(k) is not None for k in _STAGE_COUPLED_CONDITION_KEYS
-        ):
-            inferred_bs = batch_size if batch_size is not None else 1
-            rebuilt = surface.build_scale_forward_context(
-                adapter, _as_stacked_batch(merged, inferred_bs), geometry
-            )
-            for key in list(rebuilt.keys()):
-                if key in updates:
-                    continue
-                val = rebuilt[key]
-                if key in fwd:
-                    fwd[key] = _align_rebuilt_tensor_rank(fwd[key], val)
-                if key in out:
-                    out[key] = _align_rebuilt_tensor_rank(out[key], val)
-                if key in cond:
-                    cond[key] = _align_rebuilt_tensor_rank(cond[key], val)
-            target_hw = surface.resolve_latent_grid(adapter, geometry)
-            for partition in (out, cond, fwd):
-                cvl = partition.get("condition_video_latents")
-                if (
-                    isinstance(cvl, torch.Tensor)
-                    and cvl.ndim == 5
-                    and tuple(cvl.shape[-2:]) != target_hw
-                ):
-                    partition["condition_video_latents"] = resample_spatial_grid(
-                        cvl, target_hw, mode="area"
-                    )
-        for key, value in updates.items():
-            if key in fwd:
-                fwd[key] = value
-            if key in out:
-                out[key] = value
-            if key in cond:
-                cond[key] = value
-        return PreparedConditionState(condition=cond, forward_context=fwd, output_context=out)
-
-    updated = dict(prepared_condition)
-    if isinstance(surface, MultiScaleSurface) and any(
-        updated.get(k) is not None for k in _STAGE_COUPLED_CONDITION_KEYS
-    ):
-        inferred_bs = batch_size if batch_size is not None else 1
-        rebuilt = surface.build_scale_forward_context(
-            adapter, _as_stacked_batch(updated, inferred_bs), geometry
-        )
-        for key in list(rebuilt.keys()):
-            if key in updated:
-                updated[key] = _align_rebuilt_tensor_rank(updated[key], rebuilt[key])
-        target_hw = surface.resolve_latent_grid(adapter, geometry)
-        cvl = updated.get("condition_video_latents")
-        if isinstance(cvl, torch.Tensor) and cvl.ndim == 5 and tuple(cvl.shape[-2:]) != target_hw:
-            updated["condition_video_latents"] = resample_spatial_grid(cvl, target_hw, mode="area")
-    for key, value in updates.items():
-        if key in updated:
-            updated[key] = value
-    return updated
-
-
-def _as_stacked_batch(batch: Mapping[str, Any], batch_size: int) -> StackedSampleBatch:
-    """Wrap an offline condition dict in ``StackedSampleBatch`` for ``MultiScaleSurface``."""
-    if isinstance(batch, StackedSampleBatch):
-        return batch
-    height = batch.get("height")
-    width = batch.get("width")
-    samples = [
-        BaseSample(
-            sampling_sample_id=i,
-            sampling_group_id=0,
-            sampling_group_member_id=i,
-            height=height[i] if isinstance(height, list) else height,
-            width=width[i] if isinstance(width, list) else width,
-        )
-        for i in range(batch_size)
-    ]
-    wrapped = StackedSampleBatch(samples)
-    for key, value in batch.items():
-        wrapped[key] = value
-    return wrapped
+# Public re-exports retained for callers/tests importing these helpers from pyramid_flow.
+_stage_prepared_condition = stage_prepared_condition
+_as_stacked_batch = as_stacked_batch
 
 
 def build_pyramid_stage_training_batch(
@@ -584,8 +339,7 @@ class PyramidFlowTrainer(BaseTrainer):
         surface: MultiScaleSurface = self.adapter.multiscale_surface
 
         time_gen = identity_timestep_generator(self, identity)
-        stage_index = self._sample_stage_index(time_gen, schedule.num_stages)
-        stage = schedule.stages[stage_index]
+        raw_stage_index = self._sample_stage_index(time_gen, schedule.num_stages)
         batch_size = len(output.target_media)
         local_u = torch.rand((batch_size,), generator=time_gen, dtype=torch.float32).to(
             self.accelerator.device
@@ -593,64 +347,24 @@ class PyramidFlowTrainer(BaseTrainer):
         audio_u = torch.rand((batch_size,), generator=time_gen, dtype=torch.float32).to(
             self.accelerator.device
         )
+        stage_index, synced_u = synchronize_multiscale_stage(
+            self,
+            raw_stage_index,
+            shared_u=float(local_u[0].item()) if has_dual_transformer(self.adapter) else None,
+        )
+        if synced_u is not None:
+            local_u = torch.full_like(local_u, synced_u)
+        stage = schedule.stages[stage_index]
 
-        clean_prev_state: Optional[LatentState] = None
-        if self.training_args.stage_encoding_mode == "pixel_encode":
-            # Encode stage k directly from pixel-resized DecodedMediaBatch at stage.geometry.
-            media_k = (
-                output.target_media
-                if stage.geometry == schedule.target_geometry
-                else resize_decoded_media_batch(output.target_media, stage.geometry)
-            )
-            cond_k = _stage_prepared_condition(
-                prepared_condition,
-                stage.geometry,
-                adapter=self.adapter,
-                batch_size=batch_size,
-            )
-            with stage_output_geometry(self.adapter, stage.geometry):
-                encoded_k = self.adapter.encode_output_state(
-                    media_k,
-                    cond_k,
-                    generator=independent_batch_generator(
-                        self, identity, 0, STREAM_OUTPUT_ENCODING
-                    ),
-                )
-            clean_for_stage = encoded_k.clean_state
-            model_batch = bind_prepared_condition_output(cond_k, encoded_k.forward_context)
-            if stage_index > 0:
-                prev_geom = schedule.stages[stage_index - 1].geometry
-                media_prev = (
-                    output.target_media
-                    if prev_geom == schedule.target_geometry
-                    else resize_decoded_media_batch(output.target_media, prev_geom)
-                )
-                cond_prev = _stage_prepared_condition(
-                    prepared_condition,
-                    prev_geom,
-                    adapter=self.adapter,
-                    batch_size=batch_size,
-                )
-                with stage_output_geometry(self.adapter, prev_geom):
-                    encoded_prev = self.adapter.encode_output_state(
-                        media_prev,
-                        cond_prev,
-                        generator=independent_batch_generator(
-                            self, identity, 1, STREAM_OUTPUT_ENCODING
-                        ),
-                    )
-                clean_prev_state = encoded_prev.clean_state
-        else:
-            encoded_full = self.adapter.encode_output_state(
-                output.target_media,
-                prepared_condition,
-                generator=independent_batch_generator(self, identity, 0, STREAM_OUTPUT_ENCODING),
-            )
-            clean_for_stage = encoded_full.clean_state
-            model_batch = bind_prepared_condition_output(
-                prepared_condition,
-                encoded_full.forward_context,
-            )
+        clean_for_stage, clean_prev_state, model_batch = prepare_multiscale_stage_targets(
+            self,
+            prepared_condition,
+            output,
+            schedule,
+            stage_index,
+            identity,
+            need_prev_stage=True,
+        )
 
         noise_gen = independent_batch_generator(self, identity, stage_index, STREAM_FORWARD_NOISE)
         noised, times = build_pyramid_stage_training_batch(
@@ -668,7 +382,7 @@ class PyramidFlowTrainer(BaseTrainer):
         )
         stage_batch = surface.build_scale_forward_context(
             self.adapter,
-            _as_stacked_batch(model_batch, batch_size),
+            as_stacked_batch(model_batch, batch_size),
             stage.geometry,
         )
 
@@ -704,13 +418,13 @@ class PyramidFlowTrainer(BaseTrainer):
         initial_state: LatentState,
         *,
         initial_geometry: Optional[ScaleGeometry] = None,
-        generator: Optional[torch.Generator] = None,
+        generator: GeneratorLike = None,
         forward_kwargs: Optional[Dict[str, Any]] = None,
     ) -> LatentState:
         """Run train-consistent progressive sampling using this trainer's resolved schedule."""
         self.adapter.eval()
         first_tensor = next(iter(initial_state.components.values()))
-        stacked = _as_stacked_batch(batch, int(first_tensor.shape[0]))
+        stacked = as_stacked_batch(batch, int(first_tensor.shape[0]))
         return progressive_sample_latents(
             self.adapter,
             stacked,

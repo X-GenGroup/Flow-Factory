@@ -470,3 +470,46 @@ class ScaleSchedule:
 
     def to_identity_dict(self) -> list[dict[str, Any]]:
         return [stage.to_identity_dict() for stage in self.stages]
+
+
+def validate_and_sync_multiscale_target_geometry(
+    training_args: Any,
+    schedule: ScaleSchedule,
+) -> None:
+    """Ensure explicit resolution/height/width/num_frames agree with target stage."""
+    finest = schedule.target_geometry
+    target_res = (finest.height, finest.width)
+    if training_args.resolution is not None:
+        parsed_res = (
+            (int(training_args.resolution), int(training_args.resolution))
+            if isinstance(training_args.resolution, int)
+            else (int(training_args.resolution[0]), int(training_args.resolution[1]))
+        )
+        if parsed_res != target_res:
+            raise ValueError(
+                f"train.resolution={parsed_res} disagrees with scale_schedule[-1]="
+                f"{target_res}; omit train.resolution or match scale_schedule[-1]"
+            )
+    if training_args.height is not None and int(training_args.height) != finest.height:
+        raise ValueError(
+            f"train.height={training_args.height} disagrees with scale_schedule[-1].height="
+            f"{finest.height}; omit train.height or match scale_schedule[-1]"
+        )
+    if training_args.width is not None and int(training_args.width) != finest.width:
+        raise ValueError(
+            f"train.width={training_args.width} disagrees with scale_schedule[-1].width="
+            f"{finest.width}; omit train.width or match scale_schedule[-1]"
+        )
+    if (
+        finest.num_frames is not None
+        and training_args.num_frames is not None
+        and int(training_args.num_frames) != finest.num_frames
+    ):
+        raise ValueError(
+            f"train.num_frames={training_args.num_frames} disagrees with "
+            f"scale_schedule[-1].num_frames={finest.num_frames}; omit train.num_frames or match "
+            "scale_schedule[-1]"
+        )
+    training_args.resolution = target_res
+    if finest.num_frames is not None:
+        training_args.num_frames = finest.num_frames

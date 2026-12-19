@@ -808,6 +808,7 @@ def test_pyramid_flow_cross_paradigm_stage0_pixel_encode_multimodal_eval_and_con
         ),
         validate_scale_geometry=lambda _a, _g: None,
         resolve_latent_grid=lambda _a, g: (g.height // 8, g.width // 8),
+        eval_init_at_target_geometry=True,
     )
     seen_dtypes: list[tuple[torch.dtype, torch.dtype]] = []
 
@@ -914,10 +915,197 @@ def test_pyramid_flow_cross_paradigm_stage0_pixel_encode_multimodal_eval_and_con
         ]
 
     monkeypatch.setattr(BaseTrainer, "sample_batch", _fake_av_base_sample_batch)
-    # Pre-cached layout triggers finest-geometry init (64, not 32).
+    # Surface-declared target-geometry init starts at finest scale (64, not 32).
     out = trainer.sample_batch({"prompt": ["av"], "layout": [{"k": 1}]})
     assert init_heights == [64]
     assert out[0].image is None
     assert tuple(out[0].video.shape) == (5, 3, 64, 64)
     assert tuple(out[0].audio.shape) == (2, 160)
     assert out[0].trajectory is None and out[0].all_latents is None
+
+
+def test_progressive_sampling_preserves_conditioned_anchor_and_per_sample_rng_invariance(
+    monkeypatch,
+):
+    """P0-2 & P0-9: inactive conditioned frames survive jumps and eval is batch-order invariant."""
+    from flow_factory.models.multiscale import (
+        MultiScaleSurface,
+        ScaleGeometry,
+        ScaleSchedule,
+        ScaleStage,
+        clone_batch_with_updates,
+        resample_binary_mask,
+    )
+    from flow_factory.samples import BaseSample, LatentState, StackedSampleBatch
+    from flow_factory.trainers.abc import BaseTrainer
+    from flow_factory.trainers.common.progressive_sampling import progressive_sample_latents
+
+    def _apply_video(adapter, state, _src, dst, fn):
+        hw = (dst.height // 8, dst.width // 8)
+        new_masks = None
+        if state.active_masks is not None:
+            new_masks = {"video": resample_binary_mask(state.active_masks["video"], hw)}
+        return LatentState(
+            {"video": fn(state.components["video"], hw)},
+            active_masks=new_masks,
+        )
+
+    surface = MultiScaleSurface(
+        spatial_components=("video",),
+        apply_spatial_transform=_apply_video,
+        build_scale_forward_context=lambda _a, b, g: clone_batch_with_updates(
+            b, {"height": g.height, "width": g.width}
+        ),
+        validate_scale_geometry=lambda _a, _g: None,
+        resolve_latent_grid=lambda _a, g: (g.height // 8, g.width // 8),
+        eval_init_at_target_geometry=True,
+    )
+    adapter = SimpleNamespace(
+        multiscale_surface=surface,
+        flow_velocity_direction="noise",
+        eval=lambda: None,
+        build_training_component_times=lambda t, batch=None: SimpleNamespace(
+            timestep={"video": t},
+            next_timestep={"video": torch.zeros_like(t)},
+            sigma={"video": t / 1000.0},
+            next_sigma={"video": torch.zeros_like(t)},
+        ),
+        forward_state=lambda batch, state, times, **_kw: SimpleNamespace(
+            velocity=LatentState({"video": state.components["video"] * 0.25 + 0.5})
+        ),
+        decode_latents=lambda lat, output_type="pt": lat.detach(),
+    )
+
+    # 1. P0-2: Conditioned frame 0 (inactive mask=False, NO latent_condition in batch) survives
+    #    both corrected_noise AND re_noise_x0 jumps bit-for-bit at target resolution.
+    anchor_frame0 = torch.linspace(-2.0, 2.0, 2 * 1 * 8 * 8).reshape(1, 2, 1, 8, 8)
+    init_video = torch.randn(1, 2, 3, 8, 8)
+    init_video[:, :, :1] = anchor_frame0
+    mask = torch.ones((1, 1, 3, 8, 8), dtype=torch.bool)
+    mask[:, :, :1] = False
+    init_state = LatentState({"video": init_video}, active_masks={"video": mask})
+
+    for transition in ("corrected_noise", "re_noise_x0"):
+        sched = ScaleSchedule(
+            (
+                ScaleStage(ScaleGeometry(32, 32, 3), 1.0, 0.5, 2, transition=transition),
+                ScaleStage(
+                    ScaleGeometry(64, 64, 3),
+                    "auto" if transition == "corrected_noise" else 0.5,
+                    0.0,
+                    2,
+                    transition=transition,
+                ),
+            )
+        )
+        out_state = progressive_sample_latents(
+            adapter,
+            StackedSampleBatch([BaseSample(height=64, width=64)]),
+            sched,
+            initial_state=init_state,
+            initial_geometry=ScaleGeometry(64, 64, 3),
+            generator=torch.Generator().manual_seed(17),
+        )
+        torch.testing.assert_close(
+            out_state.components["video"][:, :, :1], anchor_frame0, atol=0.0, rtol=0.0
+        )
+
+    # 2. P0-9: Per-sample RNG invariance — prompt B produces identical tensors in [B], [A,B], [C,B].
+    trainer = object.__new__(PyramidFlowTrainer)
+    trainer.accelerator = SimpleNamespace(device=torch.device("cpu"), mixed_precision="no")
+    trainer.training_args = PyramidFlowTrainingArguments(
+        scale_schedule=(
+            {"height": 32, "width": 32, "sigma_start": 1.0, "sigma_end": 0.5, "num_steps": 2},
+            {"height": 64, "width": 64, "sigma_start": "auto", "sigma_end": 0.0, "num_steps": 2},
+        )
+    )
+    trainer.eval_args = SimpleNamespace(guidance_scale=1.0, seed=7)
+    img_surface = MultiScaleSurface(
+        spatial_components=("image",),
+        apply_spatial_transform=lambda _a, st, _s, dst, fn: LatentState(
+            {"image": fn(st.components["image"], (dst.height // 8, dst.width // 8))},
+            active_masks=st.active_masks,
+        ),
+        build_scale_forward_context=lambda _a, b, g: clone_batch_with_updates(
+            b, {"height": g.height, "width": g.width}
+        ),
+        validate_scale_geometry=lambda _a, _g: None,
+        resolve_latent_grid=lambda _a, g: (g.height // 8, g.width // 8),
+    )
+    trainer.adapter = SimpleNamespace(
+        multiscale_surface=img_surface,
+        flow_velocity_direction="noise",
+        eval=lambda: None,
+        build_training_component_times=lambda t, batch=None: SimpleNamespace(
+            timestep={"image": t},
+            next_timestep={"image": torch.zeros_like(t)},
+            sigma={"image": t / 1000.0},
+            next_sigma={"image": torch.zeros_like(t)},
+        ),
+        forward_state=lambda batch, state, times, **_kw: SimpleNamespace(
+            velocity=LatentState({"image": state.components["image"] * 0.5})
+        ),
+        decode_latents=lambda lat, output_type="pt": lat.detach(),
+    )
+
+    def _fake_img_base_sample_batch(self, batch, reward_buffer=None, **kwargs):
+        gens = kwargs["generator"]
+        out = []
+        for idx, (prompt, gen) in enumerate(zip(batch["prompt"], gens)):
+            lat = torch.randn((4, kwargs["height"] // 8, kwargs["width"] // 8), generator=gen)
+            out.append(
+                BaseSample(
+                    prompt=prompt,
+                    height=kwargs["height"],
+                    width=kwargs["width"],
+                    all_latents=[lat],
+                    sampling_sample_id=idx,
+                )
+            )
+        return out
+
+    monkeypatch.setattr(BaseTrainer, "sample_batch", _fake_img_base_sample_batch)
+    gen_b_solo = [torch.Generator().manual_seed(202)]
+    gen_ab = [torch.Generator().manual_seed(101), torch.Generator().manual_seed(202)]
+    gen_cb = [torch.Generator().manual_seed(303), torch.Generator().manual_seed(202)]
+
+    out_b = trainer.sample_batch({"prompt": ["B"]}, generator=gen_b_solo)[0].image
+    out_ab = trainer.sample_batch({"prompt": ["A", "B"]}, generator=gen_ab)[1].image
+    out_cb = trainer.sample_batch({"prompt": ["C", "B"]}, generator=gen_cb)[1].image
+    torch.testing.assert_close(out_b, out_ab, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(out_b, out_cb, atol=0.0, rtol=0.0)
+
+
+def test_pyramid_flow_config_guards_sigma_one_target_geometry_and_upsample_override():
+    """P0-8 & P1: reject stage0 sigma_start!=1, mismatched height/width, and honor upsample_mode."""
+    with pytest.raises(ValueError, match="sigma_start == 1.0"):
+        PyramidFlowTrainingArguments(
+            scale_schedule=(
+                {"height": 256, "width": 256, "sigma_start": 0.8, "sigma_end": 0.4, "num_steps": 4},
+                {
+                    "height": 512,
+                    "width": 512,
+                    "sigma_start": "auto",
+                    "sigma_end": 0.0,
+                    "num_steps": 4,
+                },
+            )
+        )
+    with pytest.raises(ValueError, match="train.height=192"):
+        PyramidFlowTrainingArguments(
+            height=192,
+            scale_schedule=(
+                {"height": 128, "width": 128, "sigma_start": 1.0, "sigma_end": 0.5, "num_steps": 4},
+                {
+                    "height": 256,
+                    "width": 256,
+                    "sigma_start": "auto",
+                    "sigma_end": 0.0,
+                    "num_steps": 4,
+                },
+            ),
+        )
+    args = PyramidFlowTrainingArguments(upsample_mode="tight_frame")
+    assert all(
+        stage.jump_spec.upsample == "tight_frame" for stage in args.resolved_scale_schedule.stages
+    )
