@@ -70,6 +70,7 @@ owners:
     reason: Verify the frozen endpoint gradient, per-replica bandwidth state, prepared replay and asynchronous joint AV.
   - paths: [src/flow_factory/hparams/training_args/_backbone_taps.py,
             src/flow_factory/trainers/common/feature_matching.py,
+            src/flow_factory/trainers/distillation/feature_matching.py,
             tests/trainers/test_backbone_taps_and_mmd.py]
     requires: [algorithm.backbone_taps.contracts, algorithm.flowrdm.contracts]
     reason: Shared tap configuration and patch MMD kernels have exact CPU analytical and tiled-memory controls.
@@ -80,6 +81,7 @@ owners:
                algorithm.flowrdm.contracts, algorithm.flowrdm.native]
     reason: Shared differentiable backbone capture owns TP/SP/CP replicated-consumer gather semantics and unified activation-checkpointing pause/restore across FlowRDM and distillation trainers.
   - paths: [src/flow_factory/trainers/common/gan_head.py,
+            src/flow_factory/trainers/distillation/gan_head.py,
             src/flow_factory/models/model_bundle.py,
             tests/trainers/test_auxiliary_bundle_head.py,
             tests/distributed/test_auxiliary_head_backends.py]
@@ -105,6 +107,7 @@ owners:
     reason: Offline multi-scale Pyramid-Flow training requires CPU mathematical/config controls, full-output CP backward/capability checks, and 8-GPU FSDP2 TP/SP/CP training, pixel_encode, and exact-resume proofs.
   - paths: [src/flow_factory/hparams/training_args/swd.py,
             src/flow_factory/trainers/multirole/offline.py,
+            src/flow_factory/trainers/distillation/offline_multirole.py,
             src/flow_factory/trainers/distillation/swd.py,
             examples/swd/**,
             tests/trainers/test_swd.py,
