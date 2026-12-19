@@ -338,7 +338,7 @@ def prepare_multiscale_stage_targets(
 
 
 def has_dual_transformer(adapter: Any) -> bool:
-    """Return whether ``adapter`` routes timesteps across two separate transformers (e.g. Wan2.2)."""
+    """Return whether ``adapter`` routes timesteps across two transformers (e.g. Wan2.2)."""
     has_comp = getattr(adapter, "has_component", None)
     if not callable(has_comp) or not has_comp("transformer_2"):
         return False
