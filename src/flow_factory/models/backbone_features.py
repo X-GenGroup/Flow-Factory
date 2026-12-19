@@ -152,6 +152,7 @@ class StreamSpec:
     build: Callable[[torch.Tensor, TapRuntimeContext], CapturedTokens]
     sharded_meshes: Tuple[MeshAxis, ...] = ("tp", "cp")
     gather_dim: int = 1
+    channel_dim_resolver: Optional[Callable[[Any, nn.Module], int]] = None
 
     def __post_init__(self) -> None:
         if self.spatial_rank not in (0, 2, 3):
@@ -256,6 +257,50 @@ class ResolvedBackboneTap:
         return self.config.to_identity_dict(
             resolved_stack=self.stack_name,
             resolved_layer=self.block_index,
+        )
+
+    def resolve_channel_dim(self, adapter: Any) -> int:
+        """Resolve the emitted token hidden dimension for this tap without guessing internals.
+
+        Uses ``stream_spec.channel_dim_resolver(adapter, block)`` when declared by the adapter;
+        otherwise reads canonical transformer config dimensions or block LayerNorm width.
+        """
+        probe_sigma = 1.0 if self.config.sigma is None else self.config.sigma
+        blocks = self.stack_spec.resolve_blocks(adapter, probe_sigma)
+        block = blocks[self.block_index]
+        if self.stream_spec.channel_dim_resolver is not None:
+            dim = int(self.stream_spec.channel_dim_resolver(adapter, block))
+            if dim < 1:
+                raise ValueError(
+                    f"channel_dim_resolver for tap {self.name!r} returned non-positive dim={dim}"
+                )
+            return dim
+        for attr in ("norm1", "norm", "input_layernorm"):
+            sub = getattr(block, attr, None)
+            if isinstance(sub, nn.LayerNorm) and sub.normalized_shape:
+                return int(sub.normalized_shape[-1])
+        for comp_name in ("transformer", "transformer_2", "transformer_ref"):
+            comp = getattr(getattr(adapter, "pipeline", None), comp_name, None)
+            cfg = getattr(comp, "config", None)
+            if cfg is None:
+                continue
+            if self.config.stream == "audio":
+                audio_heads = getattr(cfg, "audio_num_attention_heads", None)
+                audio_head_dim = getattr(cfg, "audio_attention_head_dim", None)
+                if isinstance(audio_heads, int) and isinstance(audio_head_dim, int):
+                    return audio_heads * audio_head_dim
+            if isinstance(getattr(cfg, "hidden_size", None), int):
+                return int(cfg.hidden_size)
+            heads = getattr(cfg, "num_attention_heads", None)
+            head_dim = getattr(cfg, "attention_head_dim", None)
+            if isinstance(heads, int) and isinstance(head_dim, int):
+                return heads * head_dim
+            if isinstance(getattr(cfg, "inner_dim", None), int):
+                return int(cfg.inner_dim)
+        raise ValueError(
+            f"Unable to determine token channel dimension for tap {self.name!r} on "
+            f"{type(adapter).__name__} ({type(block).__name__}); declare "
+            "StreamSpec.channel_dim_resolver on the adapter's BackboneFeatureSurface."
         )
 
 
