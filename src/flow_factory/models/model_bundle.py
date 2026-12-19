@@ -65,6 +65,11 @@ def auxiliary_member_key(name: str) -> str:
     return f"{AUXILIARY_MEMBER_PREFIX}{name}"
 
 
+def is_auxiliary_member_key(key: str) -> bool:
+    """Return whether ``key`` names an algorithm-owned auxiliary member inside ``ModelBundle``."""
+    return isinstance(key, str) and key.startswith(AUXILIARY_MEMBER_PREFIX)
+
+
 @dataclass(frozen=True)
 class AuxiliaryModuleSpec:
     """Declare one algorithm-owned trainable submodule bundled under the single root.

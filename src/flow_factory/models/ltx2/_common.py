@@ -1506,16 +1506,15 @@ def build_ltx2_multiscale_surface(*, has_conditioning_mask: bool = False):
             return state
 
         cond: Optional[torch.Tensor] = None
-        if anchor_state is not None and "video" in anchor_state.components:
+        for key in ("condition_latents", "latent_condition"):
+            cand = stage_batch.get(key)
+            if isinstance(cand, torch.Tensor) and tuple(cand.shape) == tuple(video.shape):
+                cond = cand
+                break
+        if cond is None and anchor_state is not None and "video" in anchor_state.components:
             cand = anchor_state.components["video"]
             if tuple(cand.shape) == tuple(video.shape):
                 cond = cand
-        if cond is None:
-            for key in ("condition_latents", "latent_condition"):
-                cand = stage_batch.get(key)
-                if isinstance(cand, torch.Tensor) and tuple(cand.shape) == tuple(video.shape):
-                    cond = cand
-                    break
         if cond is None:
             raise ValueError(
                 "LTX-2 I2AV has inactive conditioned video tokens (conditioning_mask == 1), "

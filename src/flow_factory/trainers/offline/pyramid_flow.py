@@ -33,6 +33,7 @@ from ...models.multiscale import (
     get_separable_jump,
     randn_for_generator,
     resample_spatial_grid,
+    resolve_effective_schedule_for_batch,
     resolve_schedule_for_adapter,
 )
 from ...models.sft_dropout import resolve_sft_dropout
@@ -335,7 +336,9 @@ class PyramidFlowTrainer(BaseTrainer):
         self.adapter.train()
         prepared_condition = self.adapter.prepare_condition_state(condition)
         identity = record_noise_ids(batch.record_ids)
-        schedule = self._resolved_schedule()
+        schedule = resolve_effective_schedule_for_batch(
+            self.adapter, self._resolved_schedule(), prepared_condition
+        )
         surface: MultiScaleSurface = self.adapter.multiscale_surface
 
         time_gen = identity_timestep_generator(self, identity)

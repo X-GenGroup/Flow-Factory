@@ -229,8 +229,17 @@ def _build_qwen_edit_multiscale_surface():
         transform_fn: SpatialTransformFn,
     ) -> LatentState:
         vae_scale = int(adapter.pipeline.vae_scale_factor)
+        src_h_lat, src_w_lat = resolve_grid(adapter, source_geometry)
+        expected_tokens = (src_h_lat // 2) * (src_w_lat // 2)
+        packed = state.components["latent"]
+        if int(packed.shape[1]) != expected_tokens:
+            raise ValueError(
+                f"QwenImageEditPlus packed latent has {packed.shape[1]} tokens, expected "
+                f"{expected_tokens} for source_geometry={(source_geometry.height, source_geometry.width)}; "
+                "resolve aspect-ratio-derived stage geometries via resolve_effective_schedule_for_batch"
+            )
         grid = adapter.pipeline._unpack_latents(
-            state.components["latent"], source_geometry.height, source_geometry.width, vae_scale
+            packed, source_geometry.height, source_geometry.width, vae_scale
         )
         resized = transform_fn(grid, resolve_grid(adapter, target_geometry))
         b, c = int(resized.shape[0]), int(resized.shape[1])
@@ -248,6 +257,66 @@ def _build_qwen_edit_multiscale_surface():
                 f"seq_len={repacked.shape[1]}"
             )
         return LatentState({"latent": repacked}, active_masks=state.active_masks)
+
+    def resolve_effective_schedule(
+        adapter: Any,
+        schedule: Any,
+        batch: Mapping[str, Any],
+    ) -> Any:
+        """Derive per-stage aspect-preserving geometries matching Qwen-Edit's output codec."""
+        from dataclasses import replace as dc_replace
+
+        from ...hparams.training_args._multiscale import ScaleSchedule
+
+        sizes_raw = None
+        for container in (
+            batch,
+            getattr(batch, "output_context", None),
+            getattr(batch, "forward_context", None),
+            getattr(batch, "condition", None),
+        ):
+            if not isinstance(container, Mapping):
+                continue
+            for key in ("condition_image_sizes", "vae_image_sizes"):
+                val = container.get(key)
+                if val is not None:
+                    sizes_raw = val
+                    break
+            if sizes_raw is not None:
+                break
+        if sizes_raw is None:
+            return schedule
+        # Support both single-sample [(w, h), ...] and batched [[(w, h), ...]].
+        sample_sizes = (
+            sizes_raw[0]
+            if isinstance(sizes_raw, (list, tuple))
+            and sizes_raw
+            and isinstance(sizes_raw[0], (list, tuple))
+            and sizes_raw[0]
+            and isinstance(sizes_raw[0][0], (list, tuple))
+            else sizes_raw
+        )
+        if not sample_sizes:
+            return schedule
+        ref_w, ref_h = sample_sizes[-1]
+        if ref_w <= 0 or ref_h <= 0:
+            return schedule
+        multiple = int(adapter.pipeline.vae_scale_factor) * 2
+        effective_stages = []
+        for stage in schedule.stages:
+            eff_w, eff_h = calculate_dimensions(
+                stage.geometry.height * stage.geometry.width,
+                ref_h / ref_w,
+            )
+            eff_w = max(multiple, (int(eff_w) // multiple) * multiple)
+            eff_h = max(multiple, (int(eff_h) // multiple) * multiple)
+            effective_stages.append(
+                dc_replace(
+                    stage,
+                    geometry=ScaleGeometry(eff_h, eff_w, num_frames=stage.geometry.num_frames),
+                )
+            )
+        return ScaleSchedule(tuple(effective_stages))
 
     def build_context(
         adapter: Any,
@@ -288,6 +357,7 @@ def _build_qwen_edit_multiscale_surface():
         build_scale_forward_context=build_context,
         validate_scale_geometry=make_divisibility_validator(spatial_multiple=16, token_stride=16),
         resolve_latent_grid=resolve_grid,
+        resolve_effective_schedule=resolve_effective_schedule,
         eval_init_at_target_geometry=True,
     )
 

@@ -39,6 +39,7 @@ from ...models.multiscale import (
     randn_for_generator,
     renoise_upscaled_clean,
     resample_spatial_grid,
+    resolve_effective_schedule_for_batch,
     resolve_schedule_for_adapter,
 )
 from ...samples import (
@@ -57,6 +58,7 @@ from ...samples import (
 from ...utils.base import (
     audio_to_tensor,
     map_tensor_leaves,
+    stable_text_id,
     standardize_image_batch,
     standardize_video_batch,
 )
@@ -80,25 +82,11 @@ def eval_init_geometry(
     schedule: ScaleSchedule,
     batch: Mapping[str, Any],
 ) -> ScaleGeometry:
-    """Resolve initial evaluation geometry from adapter surface & pipeline IO contract.
-
-    Adapters whose conditioned inputs or packed layouts are tied to the target scale
-    declare ``multiscale_surface.eval_init_at_target_geometry = True``. When an adapter
-    additionally declares ``effective_pipeline_io_contract.input_media.rules`` and any
-    input-media field is present in ``batch``, initialize at ``schedule.target_geometry``
-    so conditioned anchors and layouts are prepared at full target resolution before
-    stage-0 downsampling.
-    """
+    """Resolve initial evaluation geometry from the adapter's ``MultiScaleSurface``."""
+    del batch
     surface = getattr(adapter, "multiscale_surface", None)
     if isinstance(surface, MultiScaleSurface) and surface.eval_init_at_target_geometry:
         return schedule.target_geometry
-    io_contract = getattr(adapter, "effective_pipeline_io_contract", None)
-    input_media = getattr(io_contract, "input_media", None)
-    rules = getattr(input_media, "rules", None) or ()
-    for rule in rules:
-        field_name = getattr(rule, "field", None)
-        if field_name and batch.get(field_name) is not None:
-            return schedule.target_geometry
     return schedule.stages[0].geometry
 
 
@@ -312,12 +300,15 @@ def _build_per_sample_jump_generators(
     generators: list[torch.Generator] = []
     for idx, sample in enumerate(base_samples):
         sample_id = getattr(sample, "sampling_sample_id", None)
-        offset = (
-            int(sample_id)
-            if isinstance(sample_id, int) and not isinstance(sample_id, bool)
-            else idx
+        if isinstance(sample_id, int) and not isinstance(sample_id, bool):
+            offset = int(sample_id)
+        elif isinstance(getattr(sample, "prompt", None), str):
+            offset = int(stable_text_id(sample.prompt)) & 0x7FFFFFFF
+        else:
+            offset = idx
+        generators.append(
+            torch.Generator(device="cpu").manual_seed((seed_root + 10007 + offset) & 0x7FFFFFFF)
         )
-        generators.append(torch.Generator(device="cpu").manual_seed(seed_root + 10007 + offset))
     return generators
 
 
@@ -332,13 +323,13 @@ def run_progressive_sample_batch(
 ) -> list[BaseSample]:
     """Unified ``evaluate()`` / ``sample_batch()`` driver shared by Pyramid-Flow and SwD.
 
-    Acquires Step-0 initial state (at target geometry when the adapter's surface or IO
-    contract requires target-scale conditioning, else stage 0), runs
-    ``trainer.sample_progressive`` with per-sample deterministic jump RNG and
-    adapter-owned guidance kwargs, decodes final target-scale media onto
-    ``base_samples``, and feeds ``reward_buffer`` when provided.
+    Acquires Step-0 initial state (at target geometry when the adapter's surface declares
+    target-scale conditioning, else stage 0), runs ``trainer.sample_progressive`` with
+    per-sample deterministic jump RNG and adapter-owned guidance kwargs, decodes final
+    target-scale media onto ``base_samples``, and feeds ``reward_buffer`` when provided.
     """
-    schedule = trainer._resolved_schedule()
+    base_schedule = trainer._resolved_schedule()
+    schedule = resolve_effective_schedule_for_batch(trainer.adapter, base_schedule, batch)
     finest = schedule.target_geometry
     guidance_scale = extra_inference_kwargs.get("guidance_scale", trainer.eval_args.guidance_scale)
     eval_gen = extra_inference_kwargs.get("generator")
@@ -360,6 +351,14 @@ def run_progressive_sample_batch(
     stacked = BaseSample.stack(base_samples)
     device = trainer.accelerator.device
     move_stacked_batch_to_device(stacked, device)
+    effective_schedule = resolve_effective_schedule_for_batch(
+        trainer.adapter, base_schedule, stacked
+    )
+    finest = effective_schedule.target_geometry
+    if init_geom == base_schedule.target_geometry:
+        init_geom = finest
+    elif init_geom == base_schedule.stages[0].geometry:
+        init_geom = effective_schedule.stages[0].geometry
     init_state = extract_initial_latent_state(trainer.adapter, stacked, base_samples, device=device)
 
     jump_generators = _build_per_sample_jump_generators(trainer, base_samples, eval_gen)
@@ -705,7 +704,9 @@ def progressive_sample_latents(
     else:
         resolved_audio_clock = audio_clock
 
-    resolved = resolve_schedule_for_adapter(adapter, schedule)
+    resolved = resolve_schedule_for_adapter(
+        adapter, resolve_effective_schedule_for_batch(adapter, schedule, batch)
+    )
     batch_size = len(batch.samples)
     first_tensor = next(iter(initial_state.components.values()))
     device = first_tensor.device

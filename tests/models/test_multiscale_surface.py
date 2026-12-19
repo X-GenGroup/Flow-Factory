@@ -1067,6 +1067,73 @@ def test_multiscale_core_fp32_autocast_immunity_schedule_guards_and_anchor_failf
     with pytest.raises(ValueError, match="inactive conditioned coordinates"):
         default_restore_conditioned_state(None, noisy, batch, ScaleGeometry(64, 64))
 
+    # 5. Explicit stage_batch['latent_condition'] takes precedence over anchor_state.
+    batch_with_cond = StackedSampleBatch([BaseSample(height=64, width=64)])
+    batch_with_cond["latent_condition"] = torch.full((1, 2, 4), 9.0)
+    restored_cond = default_restore_conditioned_state(
+        None, noisy, batch_with_cond, ScaleGeometry(64, 64), anchor_state=anchor
+    )
+    torch.testing.assert_close(restored_cond.components["video"][:, 0, :], torch.full((1, 4), 9.0))
+
+    # 6. validate_and_sync_multiscale_target_geometry rejects floats and accepts 1-elem resolution.
+    from flow_factory.hparams.training_args._multiscale import (
+        validate_and_sync_multiscale_target_geometry,
+    )
+
+    sched_1024 = ScaleSchedule.from_sequence(
+        [{"height": 1024, "width": 1024, "sigma_start": 1.0, "sigma_end": 0.0, "num_steps": 1}],
+        default_transition="re_noise_x0",
+    )
+    ns_float = SimpleNamespace(resolution=None, height=1024.5, width=None, num_frames=None)
+    with pytest.raises((TypeError, ValueError)):
+        validate_and_sync_multiscale_target_geometry(ns_float, sched_1024)
+    ns_one = SimpleNamespace(resolution=[1024], height=None, width=None, num_frames=None)
+    validate_and_sync_multiscale_target_geometry(ns_one, sched_1024)
+    assert ns_one.resolution == (1024, 1024)
+
+    # 7. Loaded-adapter TP/CP check rejects Wan2.2 TI2V-5B 96x96x9 (27 tokens) under TP=2 SP.
+    from flow_factory.models.multiscale import (
+        make_grid_multiscale_surface,
+        resolve_schedule_for_adapter,
+    )
+
+    ti2v_stub = SimpleNamespace(
+        multiscale_surface=make_grid_multiscale_surface(
+            vae_scale_attr="vae_scale_factor_spatial",
+            spatial_multiple=16,
+            token_stride=16,
+            temporal_stride=4,
+            check_transformer_patch_size=True,
+        ),
+        pipeline=SimpleNamespace(
+            vae_scale_factor_spatial=16,
+            vae_scale_factor_temporal=4,
+            transformer=SimpleNamespace(config=SimpleNamespace(patch_size=(1, 2, 2))),
+        ),
+        config=SimpleNamespace(
+            parallelism_args=SimpleNamespace(
+                effective_tensor_parallel_size=2,
+                effective_context_parallel_size=1,
+                sequence_parallel=None,
+            )
+        ),
+    )
+    sched_27 = ScaleSchedule.from_sequence(
+        [
+            {
+                "height": 96,
+                "width": 96,
+                "num_frames": 9,
+                "sigma_start": 1.0,
+                "sigma_end": 0.0,
+                "num_steps": 1,
+            }
+        ],
+        default_transition="re_noise_x0",
+    )
+    with pytest.raises(ValueError, match="loaded token count 27"):
+        resolve_schedule_for_adapter(ti2v_stub, sched_27)
+
 
 def test_minimax_h3_fl2va_and_t2va_layout_rebuild_matches_official_diffusers_bit_for_bit():
     """H3 multi-scale context rebuild matches PrepareLayoutStep on audio width RoPE & FL2VA keyframes."""
@@ -1148,3 +1215,128 @@ def test_minimax_h3_fl2va_and_t2va_layout_rebuild_matches_official_diffusers_bit
     torch.testing.assert_close(rebuilt["condition_prefixes"]["video"], torch.full((1, 16, 96), 3.0))
     # 3. Already-VAE-aligned num_frames=124 on batch is preserved rather than overwritten by raw 120.
     assert rebuilt["num_frames"] == 124
+
+    # 4. Ref2VA bit-for-bit parity with official MiniMaxH3Ref2VAPrepareLayoutStep when video ref
+    #    has the SAME 16x16 latent width as the original target and target shrinks to 8x8!
+    from diffusers.modular_pipelines.minimax_h3.before_denoise import (
+        MiniMaxH3Ref2VAPrepareLayoutStep,
+    )
+
+    from flow_factory.models.minimax_h3.adapters import MiniMaxH3Ref2VAAdapter
+    from flow_factory.models.model_bundle import ModelBundle, auxiliary_member_key
+
+    refs = [
+        SimpleNamespace(kind="video", has_audio=True),
+        SimpleNamespace(kind="audio", has_audio=True),
+    ]
+    ref_cond_latents = [torch.zeros(1, 24, 2, 16, 16)]
+    ref_aud_latents = [torch.zeros(8, 8), torch.zeros(6, 8)]
+    r_pos_256, r_tags_256, r_vid_256, r_aud_256, r_txt_256, r_cv_256, r_ca_256 = (
+        MiniMaxH3Ref2VAPrepareLayoutStep.build_ref2va_packed_sequence(
+            text_token_tags=text_tags,
+            references=refs,
+            condition_latents=ref_cond_latents,
+            audio_condition_latents=ref_aud_latents,
+            num_latent_frames=4,
+            latent_height=16,
+            latent_width=16,
+            num_audio_latents=6,
+            patch_size=patch_size,
+            audio_channels=2,
+            audio_tag=2,
+            video_tag=0,
+        )
+    )
+    r_pos_128, r_tags_128, r_vid_128, r_aud_128, r_txt_128, r_cv_128, r_ca_128 = (
+        MiniMaxH3Ref2VAPrepareLayoutStep.build_ref2va_packed_sequence(
+            text_token_tags=text_tags,
+            references=refs,
+            condition_latents=ref_cond_latents,
+            audio_condition_latents=ref_aud_latents,
+            num_latent_frames=4,
+            latent_height=8,
+            latent_width=8,
+            num_audio_latents=6,
+            patch_size=patch_size,
+            audio_channels=2,
+            audio_tag=2,
+            video_tag=0,
+        )
+    )
+    ref_stub = SimpleNamespace(
+        workflow="ref2va",
+        pipeline=SimpleNamespace(
+            vae_spatial_compression_ratio=16,
+            patch_size=patch_size,
+            audio_channels=2,
+            audio_tag=2,
+            video_tag=0,
+        ),
+    )
+    ref_batch = StackedSampleBatch([BaseSample(height=256, width=256)])
+    ref_batch["layout"] = {
+        "position_ids": r_pos_256,
+        "token_tags": r_tags_256,
+        "video_indices": r_vid_256,
+        "audio_indices": r_aud_256,
+        "text_indices": r_txt_256,
+        "num_condition_video_rows": r_cv_256,
+        "num_condition_audio_rows": r_ca_256,
+    }
+    rebuilt_ref = MiniMaxH3Ref2VAAdapter.multiscale_surface.build_scale_forward_context(
+        ref_stub, ref_batch, ScaleGeometry(128, 128)
+    )
+    torch.testing.assert_close(rebuilt_ref["layout"]["position_ids"], r_pos_128, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(rebuilt_ref["layout"]["token_tags"], r_tags_128, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(
+        rebuilt_ref["layout"]["video_indices"], r_vid_128, atol=0.0, rtol=0.0
+    )
+    torch.testing.assert_close(
+        rebuilt_ref["layout"]["audio_indices"], r_aud_128, atol=0.0, rtol=0.0
+    )
+
+    # 5. Real ModelBundle primary_members() works with H3 FSDP2 checkpointing.
+    real_bundle = ModelBundle(
+        {
+            "transformer_ref": torch.nn.Linear(4, 4),
+            auxiliary_member_key("disc"): torch.nn.Linear(4, 1),
+        }
+    )
+    assert list(real_bundle.primary_members().keys()) == ["transformer_ref"]
+
+    # 6. LTX-2 I2AV restore_condition prefers explicit stage_batch condition over anchor_state.
+    from flow_factory.models.ltx2.ltx2_i2av import LTX2_I2AV_Adapter
+
+    ltx_mask = torch.ones((1, 4, 1), dtype=torch.bool)
+    ltx_mask[:, 0, :] = False
+    ltx_state = LatentState({"video": torch.zeros(1, 4, 8)}, active_masks={"video": ltx_mask})
+    ltx_anchor = LatentState(
+        {"video": torch.full((1, 4, 8), 3.0)}, active_masks={"video": ltx_mask}
+    )
+    ltx_batch = StackedSampleBatch([BaseSample(height=64, width=64)])
+    ltx_batch["latent_condition"] = torch.full((1, 4, 8), 7.0)
+    ltx_out = LTX2_I2AV_Adapter.multiscale_surface.restore_conditioned_state(
+        None, ltx_state, ltx_batch, ScaleGeometry(64, 64), anchor_state=ltx_anchor
+    )
+    torch.testing.assert_close(ltx_out.components["video"][:, 0], torch.full((1, 8), 7.0))
+
+    # 7. Qwen-Image-Edit-Plus resolves non-square reference aspect ratio to exact packed token grid.
+    from flow_factory.models.multiscale import resolve_effective_schedule_for_batch
+    from flow_factory.models.qwen_image.qwen_image_edit_plus import QwenImageEditPlusAdapter
+
+    qwen_stub = SimpleNamespace(
+        multiscale_surface=QwenImageEditPlusAdapter.multiscale_surface,
+        pipeline=SimpleNamespace(vae_scale_factor=8),
+    )
+    q_sched = ScaleSchedule.from_sequence(
+        [
+            {"height": 256, "width": 256, "sigma_start": 1.0, "sigma_end": 0.5, "num_steps": 1},
+            {"height": 512, "width": 512, "sigma_start": 0.5, "sigma_end": 0.0, "num_steps": 1},
+        ],
+        default_transition="re_noise_x0",
+    )
+    eff = resolve_effective_schedule_for_batch(
+        qwen_stub, q_sched, {"condition_image_sizes": [[(1024, 512)]]}
+    )
+    assert (eff.stages[0].geometry.height, eff.stages[0].geometry.width) == (192, 352)
+    assert (eff.stages[1].geometry.height, eff.stages[1].geometry.width) == (352, 736)
