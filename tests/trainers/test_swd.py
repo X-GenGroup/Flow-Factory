@@ -540,3 +540,80 @@ def test_swd_sample_batch_routes_standard_evaluate_under_generator_variant(monke
     assert init_calls[0]["height"] == 64
     assert out[0].height == 128 and out[0].width == 128 and out[0].all_latents is None
     assert tuple(out[0].image.shape) == (3, 128, 128)
+
+
+def test_swd_sample_batch_assigns_canonical_video_field_and_clears_image(monkeypatch):
+    """Video adapters (5D latents / T2VSample) write canonical (T, C, H, W) video and clear image."""
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from flow_factory.models.wan.wan2_t2v import Wan2_T2V_Adapter
+    from flow_factory.samples import LatentState, T2VSample
+    from flow_factory.trainers.abc import BaseTrainer
+
+    variants = []
+
+    @contextmanager
+    def _use_variant(name):
+        variants.append(name)
+        yield
+
+    trainer = object.__new__(SwDTrainer)
+    trainer.accelerator = SimpleNamespace(device=torch.device("cpu"))
+    trainer.training_args = SwDTrainingArguments(
+        frame_rate=16.0,
+        scale_schedule=(
+            {
+                "height": 240,
+                "width": 416,
+                "num_frames": 9,
+                "sigma_start": 1.0,
+                "sigma_end": 0.5,
+                "num_steps": 1,
+            },
+            {
+                "height": 480,
+                "width": 832,
+                "num_frames": 9,
+                "sigma_start": 0.5,
+                "sigma_end": 0.0,
+                "num_steps": 1,
+            },
+        ),
+    )
+    trainer.eval_args = SimpleNamespace(guidance_scale=1.0, seed=42)
+
+    def _fake_base_sample_batch(self, batch, reward_buffer=None, **kwargs):
+        return [
+            T2VSample(
+                prompt=p,
+                height=kwargs["height"],
+                width=kwargs["width"],
+                video=torch.zeros(9, 3, 240, 416),
+                all_latents=torch.zeros(1, 16, 3, 30, 52),
+            )
+            for p in batch["prompt"]
+        ]
+
+    monkeypatch.setattr(BaseTrainer, "sample_batch", _fake_base_sample_batch)
+    trainer.adapter = SimpleNamespace(
+        use_component_variant=_use_variant,
+        multiscale_surface=Wan2_T2V_Adapter.multiscale_surface,
+        pipeline=SimpleNamespace(vae_scale_factor_spatial=8, vae_scale_factor_temporal=4),
+        decode_latents=lambda lat, output_type="pt": torch.full(
+            (lat.shape[0], 9, 3, 480, 832), 0.6, dtype=torch.float32
+        ),
+    )
+    trainer.sample_progressive = lambda stacked, init_state, **_kw: LatentState(
+        {"latent": torch.ones(len(stacked["prompt"]), 16, 3, 60, 104)}
+    )
+
+    out = trainer.sample_batch({"prompt": ["rainy neon tokyo"]}, compute_log_prob=False)
+    assert variants == ["generator"]
+    assert len(out) == 1
+    sample = out[0]
+    assert sample.height == 480 and sample.width == 832 and sample.all_latents is None
+    assert sample.image is None
+    assert isinstance(sample.video, torch.Tensor)
+    assert tuple(sample.video.shape) == (9, 3, 480, 832)
+    assert float(sample.video.mean().item()) == pytest.approx(0.6)

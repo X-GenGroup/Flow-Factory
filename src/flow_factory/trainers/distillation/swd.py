@@ -52,7 +52,10 @@ from ..common.group_noise import (
     record_noise_ids,
 )
 from ..common.offline_batch import bind_prepared_condition_output, resolve_offline_condition
-from ..common.progressive_sampling import progressive_sample_latents
+from ..common.progressive_sampling import (
+    assign_progressive_decoded_outputs,
+    progressive_sample_latents,
+)
 from ..forward_process import forward_velocity_state
 from ..offline.pyramid_flow import (
     _as_stacked_batch,
@@ -902,13 +905,12 @@ class SwDTrainer(BaseTrainer):
             forward_kwargs={"guidance_scale": float(guidance_scale)},
         )
         decoded = self.adapter.decode_latents(final_state.components[comp], output_type="pt")
-        for idx, sample in enumerate(base_samples):
-            sample.height = finest.height
-            sample.width = finest.width
-            sample.image = (
-                decoded[idx].detach().cpu() if isinstance(decoded, torch.Tensor) else decoded[idx]
-            )
-            sample.all_latents = None
+        assign_progressive_decoded_outputs(
+            base_samples,
+            decoded,
+            geometry=finest,
+            final_latent=final_state.components[comp],
+        )
         if reward_buffer is not None:
             reward_buffer.add_samples(base_samples)
         return base_samples
