@@ -95,6 +95,7 @@ owners:
     requires: [model.multiscale.contracts, model.multiscale.core_models]
     reason: Multi-scale schedule types, generalized separable jump operators, and progressive sampling require CPU mathematical controls plus native CUDA execution across the 6 representative adapter families.
   - paths: [src/flow_factory/hparams/training_args/pyramid_flow.py,
+            src/flow_factory/trainers/common/offline_multiscale.py,
             src/flow_factory/trainers/offline/pyramid_flow.py,
             examples/pyramid_flow/**,
             tests/trainers/test_pyramid_flow.py,
