@@ -301,6 +301,10 @@ class PyramidFlowTrainingArguments(TrainingArguments):
     def requires_ref_model(self) -> bool:
         return False
 
+    def get_preprocess_guidance_scale(self) -> float:
+        """Offline flow-matching training never applies CFG during condition preprocessing."""
+        return 1.0
+
     def validate_configuration(self, args: "Arguments") -> None:
         """Validate adapter MultiScaleSurface, audio_clock, and SP-aware TP/CP pre-load."""
         from ...models.multiscale import (

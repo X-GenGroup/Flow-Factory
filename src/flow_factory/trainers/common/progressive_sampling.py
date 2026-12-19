@@ -23,7 +23,7 @@ same stateless stage driver and adapter ``MultiScaleSurface``.
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from numbers import Real
 from typing import Any, Literal, Optional
 
@@ -47,11 +47,17 @@ from ...samples import (
     LatentState,
     Ref2AVSample,
     StackedSampleBatch,
+    StructuredTrajectory,
     T2AVSample,
     T2VSample,
     V2VSample,
 )
-from ...utils.base import standardize_video_batch
+from ...utils.base import (
+    audio_to_tensor,
+    map_tensor_leaves,
+    standardize_image_batch,
+    standardize_video_batch,
+)
 from ...utils.media import pixels_to_unit
 from ...utils.noise_schedule import TIMESTEP_MAX
 
@@ -65,6 +71,91 @@ _VIDEO_SAMPLE_TYPES = (
     I2AVSample,
     Ref2AVSample,
 )
+
+_PRECACHED_GEOMETRY_KEYS = (
+    "position_ids",
+    "layout",
+    "condition_video_latents",
+    "condition_images",
+    "condition_videos",
+    "references",
+    "first_frame_mask",
+    "latent_condition",
+    "img_shapes",
+    "condition_image_sizes",
+    "image_latents",
+    "image_latent_ids",
+)
+
+
+def batch_has_precached_geometry(batch: Mapping[str, Any]) -> bool:
+    """Return whether ``batch`` carries pre-encoded geometry/media tied to target scale."""
+    return any(batch.get(key) is not None for key in _PRECACHED_GEOMETRY_KEYS)
+
+
+def move_stacked_batch_to_device(
+    stacked: StackedSampleBatch,
+    device: torch.device,
+) -> StackedSampleBatch:
+    """Move all tensor leaves inside ``stacked`` (including nested dicts) to ``device``."""
+    for key in list(stacked.keys()):
+        if key in ("all_latents", "trajectory", "image", "video", "audio"):
+            continue
+        stacked[key] = map_tensor_leaves(stacked[key], lambda t: t.to(device))
+    return stacked
+
+
+def extract_initial_latent_state(
+    adapter: Any,
+    stacked: StackedSampleBatch,
+    base_samples: Sequence[BaseSample],
+    *,
+    device: torch.device,
+) -> LatentState:
+    """Extract Step-0 ``LatentState`` from structured multi-modal or single-latent rollouts."""
+    trajectory = stacked.get("trajectory")
+    if isinstance(trajectory, StructuredTrajectory):
+        comp_order = getattr(
+            adapter, "trajectory_component_order", tuple(trajectory.components.keys())
+        )
+        components: dict[str, torch.Tensor] = {}
+        active_masks: dict[str, torch.Tensor] = {}
+        for name in comp_order:
+            comp = trajectory.components[name]
+            step0_pos = int(comp.state_index_map[0].item())
+            if step0_pos < 0 or step0_pos >= comp.states.shape[1]:
+                raise RuntimeError(
+                    f"initial trajectory state_index_map[0]={step0_pos} out of bounds for "
+                    f"component {name!r} with shape {tuple(comp.states.shape)}"
+                )
+            components[name] = comp.states[:, step0_pos].to(device)
+            if comp.active_mask is not None:
+                active_masks[name] = comp.active_mask.to(device)
+        return LatentState(
+            components,
+            active_masks=active_masks if len(active_masks) == len(comp_order) else None,
+        )
+
+    comp = adapter.multiscale_surface.spatial_components[0]
+    if not all(getattr(s, "all_latents", None) is not None for s in base_samples):
+        raise RuntimeError(
+            f"{type(adapter).__name__} progressive sample_batch requires adapter.inference to "
+            "return initial all_latents or trajectory when trajectory_indices=[0]"
+        )
+    init_tensor = torch.stack([s.all_latents[0].to(device) for s in base_samples], dim=0)
+    active_masks_single: Optional[dict[str, torch.Tensor]] = None
+    first_frame_mask = stacked.get("first_frame_mask")
+    if isinstance(first_frame_mask, torch.Tensor):
+        active_masks_single = {comp: first_frame_mask.to(device=device, dtype=torch.bool)}
+    return LatentState({comp: init_tensor}, active_masks=active_masks_single)
+
+
+def progressive_eval_guidance_kwargs(adapter: Any, guidance_scale: float) -> dict[str, Any]:
+    """Build adapter-owned guidance kwargs for progressive evaluation."""
+    ref_fn = getattr(adapter, "reference_guidance_kwargs", None)
+    if callable(ref_fn):
+        return dict(ref_fn(float(guidance_scale)))
+    return {"guidance_scale": float(guidance_scale)}
 
 
 def assign_progressive_decoded_outputs(
@@ -90,6 +181,8 @@ def assign_progressive_decoded_outputs(
     for idx, sample in enumerate(base_samples):
         sample.height = geometry.height
         sample.width = geometry.width
+        if geometry.num_frames is not None and hasattr(sample, "num_frames"):
+            sample.num_frames = geometry.num_frames
         item = decoded[idx]
         if isinstance(item, torch.Tensor):
             item = item.detach().cpu()
@@ -103,6 +196,136 @@ def assign_progressive_decoded_outputs(
             sample.image = item
             sample.video = None
         sample.all_latents = None
+        sample.trajectory = None
+
+
+@torch.no_grad()
+def decode_and_assign_progressive_outputs(
+    adapter: Any,
+    base_samples: Sequence[BaseSample],
+    stacked: StackedSampleBatch,
+    final_state: LatentState,
+    *,
+    geometry: ScaleGeometry,
+) -> None:
+    """Decode ``final_state`` via the adapter's canonical decoder and assign onto ``base_samples``.
+
+    Prefers ``adapter.decode_differentiable_state(final_state, batch=finest_batch)`` so every
+    adapter's required geometry, packing (``latent_ids``, ``img_shapes``, ``video_coords``,
+    ``layout``), and multi-modal outputs (``image`` / ``video`` / ``audio``) are handled
+    uniformly across all 19 adapters. Falls back to single-component ``adapter.decode_latents``
+    only for lightweight mock adapters that do not declare ``differentiable_decode_fields``.
+    """
+    surface = adapter.multiscale_surface
+    finest_batch = surface.build_scale_forward_context(adapter, stacked, geometry)
+    decode_fields = getattr(adapter, "differentiable_decode_fields", ())
+    decode_state_fn = getattr(adapter, "decode_differentiable_state", None)
+    if decode_fields and callable(decode_state_fn):
+        media = decode_state_fn(final_state, batch=finest_batch)
+        for idx, sample in enumerate(base_samples):
+            sample.height = geometry.height
+            sample.width = geometry.width
+            if geometry.num_frames is not None and hasattr(sample, "num_frames"):
+                sample.num_frames = geometry.num_frames
+            if "image" in media:
+                sample.image = pixels_to_unit(
+                    standardize_image_batch(media["image"][idx].detach().cpu(), "pt")[0],
+                    source=f"{type(sample).__name__}.image",
+                )
+            else:
+                sample.image = None
+            if "video" in media:
+                sample.video = pixels_to_unit(
+                    standardize_video_batch(media["video"][idx].detach().cpu(), "pt")[0],
+                    source=f"{type(sample).__name__}.video",
+                )
+            else:
+                sample.video = None
+            if "audio" in media:
+                sample.audio = audio_to_tensor(media["audio"][idx].detach().cpu())
+            else:
+                sample.audio = None
+            sample.all_latents = None
+            sample.trajectory = None
+        return
+
+    comp = surface.spatial_components[0]
+    decoded = adapter.decode_latents(final_state.components[comp], output_type="pt")
+    assign_progressive_decoded_outputs(
+        base_samples,
+        decoded,
+        geometry=geometry,
+        final_latent=final_state.components[comp],
+    )
+
+
+@torch.no_grad()
+def run_progressive_sample_batch(
+    trainer: Any,
+    batch: dict[str, Any],
+    *,
+    init_samples_fn: Callable[[dict[str, Any]], list[BaseSample]],
+    reward_buffer: Optional[Any] = None,
+    extra_inference_kwargs: Mapping[str, Any],
+) -> list[BaseSample]:
+    """Unified ``evaluate()`` / ``sample_batch()`` driver shared by Pyramid-Flow and SwD.
+
+    Acquires Step-0 initial state (at finest geometry when ``batch`` carries pre-cached
+    conditioning/layout fields, else stage 0), runs ``trainer.sample_progressive`` with
+    deterministic jump RNG and adapter-owned guidance kwargs, decodes final target-scale
+    media onto ``base_samples``, and feeds ``reward_buffer`` when provided.
+    """
+    schedule = trainer._resolved_schedule()
+    stage0 = schedule.stages[0].geometry
+    finest = schedule.target_geometry
+    guidance_scale = extra_inference_kwargs.get("guidance_scale", trainer.eval_args.guidance_scale)
+    eval_gen = extra_inference_kwargs.get("generator")
+
+    init_geom = finest if batch_has_precached_geometry(batch) else stage0
+    init_kwargs: dict[str, Any] = {
+        **extra_inference_kwargs,
+        "height": init_geom.height,
+        "width": init_geom.width,
+        "num_inference_steps": 1,
+        "trajectory_indices": [0],
+        "initial_state_only": True,
+        "compute_log_prob": False,
+    }
+    if init_geom.num_frames is not None:
+        init_kwargs["num_frames"] = init_geom.num_frames
+
+    base_samples = init_samples_fn(init_kwargs)
+    stacked = BaseSample.stack(base_samples)
+    device = trainer.accelerator.device
+    move_stacked_batch_to_device(stacked, device)
+    init_state = extract_initial_latent_state(trainer.adapter, stacked, base_samples, device=device)
+
+    jump_seed = int(
+        trainer.eval_args.seed if trainer.eval_args.seed is not None else trainer.training_args.seed
+    )
+    if isinstance(eval_gen, list) and eval_gen:
+        jump_seed = int(eval_gen[0].initial_seed()) & 0x7FFFFFFF
+    elif isinstance(eval_gen, torch.Generator):
+        jump_seed = int(eval_gen.initial_seed()) & 0x7FFFFFFF
+    jump_gen = torch.Generator(device="cpu").manual_seed(jump_seed + 10007)
+
+    final_state = trainer.sample_progressive(
+        stacked,
+        init_state,
+        initial_geometry=init_geom,
+        generator=jump_gen,
+        forward_kwargs=progressive_eval_guidance_kwargs(trainer.adapter, float(guidance_scale)),
+    )
+    decode_and_assign_progressive_outputs(
+        trainer.adapter,
+        base_samples,
+        stacked,
+        final_state,
+        geometry=finest,
+    )
+    if reward_buffer is not None:
+        reward_buffer.add_samples(base_samples)
+    return base_samples
 
 
 def _validate_time_shift(time_shift: float) -> float:
@@ -532,17 +755,18 @@ def progressive_sample_latents(
                 and next_stage.transition == "re_noise_x0"
             ):
                 x0_state = _project_clean_state(adapter, state, times, output.velocity)
+                merged_components = {
+                    comp: tensor.to(state.components[comp].dtype)
+                    for comp, tensor in x0_state.components.items()
+                }
                 if has_non_spatial and resolved_audio_clock == "independent":
                     euler_state = _euler_step(
                         state, output.velocity, times, flow_velocity_direction=velocity_direction
                     )
-                    merged_components = dict(x0_state.components)
                     for comp in surface.non_spatial_components:
                         if comp in euler_state.components:
                             merged_components[comp] = euler_state.components[comp]
-                    state = LatentState(merged_components, active_masks=state.active_masks)
-                else:
-                    state = x0_state
+                state = LatentState(merged_components, active_masks=state.active_masks)
             else:
                 state = _euler_step(
                     state, output.velocity, times, flow_velocity_direction=velocity_direction

@@ -54,8 +54,8 @@ from ..common.group_noise import (
 )
 from ..common.offline_batch import bind_prepared_condition_output, resolve_offline_condition
 from ..common.progressive_sampling import (
-    assign_progressive_decoded_outputs,
     progressive_sample_latents,
+    run_progressive_sample_batch,
     warp_stage_sigma,
 )
 from ..forward_process import forward_velocity_state
@@ -186,28 +186,109 @@ def stage_output_geometry(adapter: Any, geometry: ScaleGeometry) -> Iterator[Non
             object.__setattr__(training_args, key, value)
 
 
+_STAGE_COUPLED_CONDITION_KEYS = (
+    "position_ids",
+    "layout",
+    "first_frame_mask",
+    "latent_condition",
+    "conditioning_mask",
+    "condition_video_latents",
+    "video_coords",
+    "latent_ids",
+)
+
+
+def _align_rebuilt_tensor_rank(orig: Any, rebuilt: Any) -> Any:
+    """Preserve leading singleton batch axis when a surface helper unbatches B=1 layout tensors."""
+    if (
+        isinstance(orig, torch.Tensor)
+        and isinstance(rebuilt, torch.Tensor)
+        and orig.ndim == rebuilt.ndim + 1
+        and orig.shape[0] == 1
+    ):
+        return rebuilt.unsqueeze(0)
+    return rebuilt
+
+
 def _stage_prepared_condition(
     prepared_condition: Any,
     geometry: ScaleGeometry,
+    *,
+    adapter: Any = None,
+    batch_size: Optional[int] = None,
 ) -> Any:
-    """Return a stage-resolution copy of ``prepared_condition`` for VAE output encoding."""
+    """Return a stage-resolution copy of ``prepared_condition`` for VAE output encoding.
+
+    Updates only keys already owned by ``prepared_condition`` so adapters whose output codec
+    owns ``height``/``width``/``num_frames`` (e.g. LTX-2) never see key-ownership collisions.
+    When ``adapter`` is provided and stage-coupled layout/mask keys are present, rebuilds
+    them through ``adapter.multiscale_surface`` and resamples LTX-2 ``condition_video_latents``.
+    """
     updates: dict[str, Any] = {"height": geometry.height, "width": geometry.width}
     if geometry.num_frames is not None:
         updates["num_frames"] = geometry.num_frames
+
+    surface = getattr(adapter, "multiscale_surface", None) if adapter is not None else None
     if isinstance(prepared_condition, PreparedConditionState):
         cond = dict(prepared_condition.condition)
         fwd = dict(prepared_condition.forward_context)
         out = dict(prepared_condition.output_context)
+        merged: dict[str, Any] = {**cond, **fwd, **out}
+        if isinstance(surface, MultiScaleSurface) and any(
+            merged.get(k) is not None for k in _STAGE_COUPLED_CONDITION_KEYS
+        ):
+            inferred_bs = batch_size if batch_size is not None else 1
+            rebuilt = surface.build_scale_forward_context(
+                adapter, _as_stacked_batch(merged, inferred_bs), geometry
+            )
+            for key in list(rebuilt.keys()):
+                if key in updates:
+                    continue
+                val = rebuilt[key]
+                if key in fwd:
+                    fwd[key] = _align_rebuilt_tensor_rank(fwd[key], val)
+                if key in out:
+                    out[key] = _align_rebuilt_tensor_rank(out[key], val)
+                if key in cond:
+                    cond[key] = _align_rebuilt_tensor_rank(cond[key], val)
+            target_hw = surface.resolve_latent_grid(adapter, geometry)
+            for partition in (out, cond, fwd):
+                cvl = partition.get("condition_video_latents")
+                if (
+                    isinstance(cvl, torch.Tensor)
+                    and cvl.ndim == 5
+                    and tuple(cvl.shape[-2:]) != target_hw
+                ):
+                    partition["condition_video_latents"] = resample_spatial_grid(
+                        cvl, target_hw, mode="area"
+                    )
         for key, value in updates.items():
             if key in fwd:
                 fwd[key] = value
-            elif key in out:
+            if key in out:
                 out[key] = value
-            else:
+            if key in cond:
                 cond[key] = value
         return PreparedConditionState(condition=cond, forward_context=fwd, output_context=out)
+
     updated = dict(prepared_condition)
-    updated.update(updates)
+    if isinstance(surface, MultiScaleSurface) and any(
+        updated.get(k) is not None for k in _STAGE_COUPLED_CONDITION_KEYS
+    ):
+        inferred_bs = batch_size if batch_size is not None else 1
+        rebuilt = surface.build_scale_forward_context(
+            adapter, _as_stacked_batch(updated, inferred_bs), geometry
+        )
+        for key in list(rebuilt.keys()):
+            if key in updated:
+                updated[key] = _align_rebuilt_tensor_rank(updated[key], rebuilt[key])
+        target_hw = surface.resolve_latent_grid(adapter, geometry)
+        cvl = updated.get("condition_video_latents")
+        if isinstance(cvl, torch.Tensor) and cvl.ndim == 5 and tuple(cvl.shape[-2:]) != target_hw:
+            updated["condition_video_latents"] = resample_spatial_grid(cvl, target_hw, mode="area")
+    for key, value in updates.items():
+        if key in updated:
+            updated[key] = value
     return updated
 
 
@@ -244,6 +325,7 @@ def build_pyramid_stage_training_batch(
     audio_u: Optional[torch.Tensor] = None,
     audio_clock: Literal["auto", "independent", "shared"] = "auto",
     clean_prev_state: Optional[LatentState] = None,
+    clean_is_stage_encoded: bool = False,
     time_shift: float = 1.0,
 ) -> Tuple[NoisedState, ComponentTimes]:
     """Construct stage-``stage_index`` ``NoisedState`` and ``ComponentTimes``.
@@ -283,7 +365,7 @@ def build_pyramid_stage_training_batch(
         )
 
     # Stage-k clean target latent.
-    if clean_prev_state is not None or stage.geometry == full_geom:
+    if clean_is_stage_encoded or clean_prev_state is not None or stage.geometry == full_geom:
         clean_k = clean_full_state
     else:
         clean_k = surface.apply_spatial_transform(
@@ -520,7 +602,12 @@ class PyramidFlowTrainer(BaseTrainer):
                 if stage.geometry == schedule.target_geometry
                 else resize_decoded_media_batch(output.target_media, stage.geometry)
             )
-            cond_k = _stage_prepared_condition(prepared_condition, stage.geometry)
+            cond_k = _stage_prepared_condition(
+                prepared_condition,
+                stage.geometry,
+                adapter=self.adapter,
+                batch_size=batch_size,
+            )
             with stage_output_geometry(self.adapter, stage.geometry):
                 encoded_k = self.adapter.encode_output_state(
                     media_k,
@@ -538,7 +625,12 @@ class PyramidFlowTrainer(BaseTrainer):
                     if prev_geom == schedule.target_geometry
                     else resize_decoded_media_batch(output.target_media, prev_geom)
                 )
-                cond_prev = _stage_prepared_condition(prepared_condition, prev_geom)
+                cond_prev = _stage_prepared_condition(
+                    prepared_condition,
+                    prev_geom,
+                    adapter=self.adapter,
+                    batch_size=batch_size,
+                )
                 with stage_output_geometry(self.adapter, prev_geom):
                     encoded_prev = self.adapter.encode_output_state(
                         media_prev,
@@ -571,6 +663,7 @@ class PyramidFlowTrainer(BaseTrainer):
             audio_u=audio_u,
             audio_clock=self.training_args.audio_clock,
             clean_prev_state=clean_prev_state,
+            clean_is_stage_encoded=(self.training_args.stage_encoding_mode == "pixel_encode"),
             time_shift=self.training_args.time_shift,
         )
         stage_batch = surface.build_scale_forward_context(
@@ -639,64 +732,15 @@ class PyramidFlowTrainer(BaseTrainer):
         **extra_inference_kwargs: Any,
     ) -> List[BaseSample]:
         """Route periodic ``evaluate()`` through train-consistent progressive sampling."""
-        schedule = self._resolved_schedule()
-        stage0 = schedule.stages[0].geometry
-        finest = schedule.target_geometry
-        guidance_scale = extra_inference_kwargs.get("guidance_scale", self.eval_args.guidance_scale)
-        eval_gen = extra_inference_kwargs.get("generator")
-
-        init_kwargs = {
-            **extra_inference_kwargs,
-            "height": stage0.height,
-            "width": stage0.width,
-            "num_inference_steps": 1,
-            "trajectory_indices": (0,),
-            "initial_state_only": True,
-            "compute_log_prob": False,
-        }
-        if stage0.num_frames is not None:
-            init_kwargs["num_frames"] = stage0.num_frames
-
-        base_samples = super().sample_batch(batch, reward_buffer=None, **init_kwargs)
-        stacked = BaseSample.stack(base_samples)
-        device = self.accelerator.device
-        for key in list(stacked.keys()):
-            if isinstance(stacked[key], torch.Tensor):
-                stacked[key] = stacked[key].to(device)
-        comp = self.adapter.multiscale_surface.spatial_components[0]
-        if not all(getattr(s, "all_latents", None) is not None for s in base_samples):
-            raise RuntimeError(
-                f"{type(self).__name__}.sample_batch requires adapter.inference to return "
-                "initial all_latents when initial_state_only=True"
-            )
-        init_tensor = torch.stack([s.all_latents[0].to(device) for s in base_samples], dim=0)
-
-        jump_seed = int(
-            self.eval_args.seed if self.eval_args.seed is not None else self.training_args.seed
+        return run_progressive_sample_batch(
+            self,
+            batch,
+            init_samples_fn=lambda init_kwargs: super(PyramidFlowTrainer, self).sample_batch(
+                batch, reward_buffer=None, **init_kwargs
+            ),
+            reward_buffer=reward_buffer,
+            extra_inference_kwargs=extra_inference_kwargs,
         )
-        if isinstance(eval_gen, list) and eval_gen:
-            jump_seed = int(eval_gen[0].initial_seed()) & 0x7FFFFFFF
-        elif isinstance(eval_gen, torch.Generator):
-            jump_seed = int(eval_gen.initial_seed()) & 0x7FFFFFFF
-        jump_gen = torch.Generator(device="cpu").manual_seed(jump_seed + 10007)
-
-        final_state = self.sample_progressive(
-            stacked,
-            LatentState({comp: init_tensor}),
-            initial_geometry=stage0,
-            generator=jump_gen,
-            forward_kwargs={"guidance_scale": float(guidance_scale)},
-        )
-        decoded = self.adapter.decode_latents(final_state.components[comp], output_type="pt")
-        assign_progressive_decoded_outputs(
-            base_samples,
-            decoded,
-            geometry=finest,
-            final_latent=final_state.components[comp],
-        )
-        if reward_buffer is not None:
-            reward_buffer.add_samples(base_samples)
-        return base_samples
 
     def _get_loss_info(self) -> Dict[str, List[torch.Tensor]]:
         """Return the metric window, including for lightweight test instances."""

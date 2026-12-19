@@ -466,7 +466,7 @@ def test_pyramid_flow_sample_batch_routes_standard_evaluate_and_records_clean_dr
     )
     assert len(init_calls) == 1
     assert init_calls[0]["initial_state_only"] is True
-    assert init_calls[0]["trajectory_indices"] == (0,)
+    assert init_calls[0]["trajectory_indices"] == [0]
     assert init_calls[0]["height"] == 64 and init_calls[0]["width"] == 64
     assert prog_calls == [(ScaleGeometry(64, 64), (2, 4, 8, 8), {"guidance_scale": 4.5})]
     assert len(out) == 2 and len(buffered) == 2
@@ -709,3 +709,215 @@ def test_pyramid_flow_sample_batch_assigns_canonical_video_field_and_clears_imag
     assert isinstance(sample.video, torch.Tensor)
     assert tuple(sample.video.shape) == (9, 3, 480, 832)
     assert float(sample.video.mean().item()) == pytest.approx(0.75)
+
+
+def test_pyramid_flow_cross_paradigm_stage0_pixel_encode_multimodal_eval_and_condition_ownership(
+    monkeypatch,
+):
+    """Cover stage-0 packed pixel_encode, StructuredTrajectory AV eval, dtype parity, and ownership."""
+    from flow_factory.models.condition_state import PreparedConditionState
+    from flow_factory.models.multiscale import MultiScaleSurface, clone_batch_with_updates
+    from flow_factory.samples import (
+        BaseSample,
+        ComponentTrajectory,
+        LatentState,
+        StackedSampleBatch,
+        StructuredTrajectory,
+        T2AVSample,
+    )
+    from flow_factory.trainers.abc import BaseTrainer
+    from flow_factory.trainers.common.progressive_sampling import progressive_sample_latents
+    from flow_factory.trainers.offline.pyramid_flow import _stage_prepared_condition
+
+    # 1. Offline Pyramid-Flow preprocessing always uses neutral guidance_scale=1.0 (no-CFG safe).
+    pf_args = PyramidFlowTrainingArguments(
+        scale_schedule=(
+            {"height": 64, "width": 64, "sigma_start": 1.0, "sigma_end": 0.5, "num_steps": 1},
+            {"height": 128, "width": 128, "sigma_start": "auto", "sigma_end": 0.0, "num_steps": 1},
+        )
+    )
+    assert pf_args.get_preprocess_guidance_scale() == 1.0
+
+    # 2. Stage-0 packed pixel_encode uses clean_full_state directly (never unpacks as target_geometry).
+    packed_surface = MultiScaleSurface(
+        spatial_components=("latent",),
+        apply_spatial_transform=lambda *_a: (_ for _ in ()).throw(
+            AssertionError("stage-0 pixel_encode must not downsample already stage-0 encoded state")
+        ),
+        build_scale_forward_context=lambda _a, b, _g: b,
+        validate_scale_geometry=lambda _a, _g: None,
+        resolve_latent_grid=lambda _a, g: (g.height // 8, g.width // 8),
+    )
+    packed_adapter = SimpleNamespace(
+        multiscale_surface=packed_surface,
+        flow_velocity_direction="noise",
+        build_training_component_times=lambda t, batch=None: SimpleNamespace(
+            timestep={"latent": t},
+            next_timestep={"latent": torch.zeros_like(t)},
+            sigma={"latent": t / 1000.0},
+            next_sigma={"latent": torch.zeros_like(t)},
+        ),
+    )
+    noised, _ = build_pyramid_stage_training_batch(
+        packed_adapter,
+        LatentState({"latent": torch.ones(1, 16, 4)}),
+        pf_args.resolved_scale_schedule,
+        stage_index=0,
+        local_u=torch.tensor([0.5]),
+        noise_generator=torch.Generator().manual_seed(7),
+        clean_is_stage_encoded=True,
+    )
+    assert noised.state.components["latent"].shape == (1, 16, 4)
+
+    # 3. _stage_prepared_condition respects key ownership (no injection) & syncs both fwd/out layout.
+    stub_surface = MultiScaleSurface(
+        spatial_components=("video",),
+        apply_spatial_transform=lambda _a, s, *_r: s,
+        build_scale_forward_context=lambda _a, b, g: {**b, "layout": {"h": g.height}},
+        validate_scale_geometry=lambda _a, _g: None,
+        resolve_latent_grid=lambda _a, g: (g.height // 8, g.width // 8),
+    )
+    stub_adapter = SimpleNamespace(multiscale_surface=stub_surface)
+    prep = PreparedConditionState(
+        condition={"prompt_embeds": torch.zeros(1, 2, 4)},
+        forward_context={"layout": {"h": 128}},
+        output_context={"layout": {"h": 128}},
+    )
+    staged = _stage_prepared_condition(
+        prep, ScaleGeometry(64, 64, 9), adapter=stub_adapter, batch_size=1
+    )
+    assert "height" not in staged.condition and "num_frames" not in staged.condition
+    assert staged.forward_context["layout"] == {"h": 64}
+    assert staged.output_context["layout"] == {"h": 64}
+
+    # 4. StructuredTrajectory multi-modal (video + audio) sample_batch + decode_differentiable_state
+    #    + re_noise_x0 independent-audio uniform float16 dtype preservation.
+    av_surface = MultiScaleSurface(
+        spatial_components=("video",),
+        non_spatial_components=("audio",),
+        supports_independent_non_spatial_clock=True,
+        apply_spatial_transform=lambda _a, st, _s, dst, fn: LatentState(
+            {
+                "video": fn(st.components["video"], (dst.height // 8, dst.width // 8)),
+                "audio": st.components["audio"],
+            },
+            active_masks=st.active_masks,
+        ),
+        build_scale_forward_context=lambda _a, b, g: clone_batch_with_updates(
+            b, {"height": g.height, "width": g.width}
+        ),
+        validate_scale_geometry=lambda _a, _g: None,
+        resolve_latent_grid=lambda _a, g: (g.height // 8, g.width // 8),
+    )
+    seen_dtypes: list[tuple[torch.dtype, torch.dtype]] = []
+
+    def _av_forward(batch, state, times, **_kw):
+        seen_dtypes.append((state.components["video"].dtype, state.components["audio"].dtype))
+        assert state.components["video"].dtype == state.components["audio"].dtype
+        return SimpleNamespace(
+            velocity=LatentState(
+                {
+                    "video": torch.zeros_like(state.components["video"]),
+                    "audio": torch.zeros_like(state.components["audio"]),
+                }
+            )
+        )
+
+    av_adapter = SimpleNamespace(
+        multiscale_surface=av_surface,
+        trajectory_component_order=("video", "audio"),
+        differentiable_decode_fields=("video", "audio"),
+        flow_velocity_direction="data",
+        eval=lambda: None,
+        build_training_component_times=lambda t, batch=None: SimpleNamespace(
+            timestep={"video": t, "audio": t},
+            next_timestep={"video": torch.zeros_like(t), "audio": torch.zeros_like(t)},
+            sigma={"video": t / 1000.0, "audio": t / 1000.0},
+            next_sigma={"video": torch.zeros_like(t), "audio": torch.zeros_like(t)},
+        ),
+        forward_state=_av_forward,
+        decode_differentiable_state=lambda st, *, batch: {
+            "video": torch.full((1, 5, 3, batch["height"], batch["width"]), 0.5),
+            "audio": torch.full((1, 2, 160), 0.1),
+        },
+    )
+    swd_av_schedule = ScaleSchedule(
+        (
+            ScaleStage(ScaleGeometry(32, 32, 5), 1.0, 0.5, 1, transition="re_noise_x0"),
+            ScaleStage(ScaleGeometry(64, 64, 5), 0.5, 0.0, 1, transition="re_noise_x0"),
+        )
+    )
+    progressive_sample_latents(
+        av_adapter,
+        StackedSampleBatch([BaseSample(height=64, width=64)]),
+        swd_av_schedule,
+        initial_state=LatentState(
+            {
+                "video": torch.zeros(1, 4, 2, 8, 8, dtype=torch.float16),
+                "audio": torch.zeros(1, 8, 4, dtype=torch.float16),
+            }
+        ),
+        initial_geometry=ScaleGeometry(64, 64, 5),
+        generator=torch.Generator().manual_seed(3),
+        audio_clock="independent",
+    )
+    assert seen_dtypes == [(torch.float16, torch.float16), (torch.float16, torch.float16)]
+
+    trainer = object.__new__(PyramidFlowTrainer)
+    trainer.accelerator = SimpleNamespace(device=torch.device("cpu"), mixed_precision="no")
+    trainer.training_args = PyramidFlowTrainingArguments(
+        frame_rate=24.0,
+        audio_clock="independent",
+        scale_schedule=(
+            {
+                "height": 32,
+                "width": 32,
+                "num_frames": 5,
+                "sigma_start": 1.0,
+                "sigma_end": 0.5,
+                "num_steps": 1,
+            },
+            {
+                "height": 64,
+                "width": 64,
+                "num_frames": 5,
+                "sigma_start": "auto",
+                "sigma_end": 0.0,
+                "num_steps": 1,
+            },
+        ),
+    )
+    trainer.eval_args = SimpleNamespace(guidance_scale=1.0, seed=42)
+    trainer.adapter = av_adapter
+
+    init_heights: list[int] = []
+
+    def _fake_av_base_sample_batch(self, batch, reward_buffer=None, **kwargs):
+        init_heights.append(kwargs["height"])
+        traj = StructuredTrajectory(
+            components={
+                "video": ComponentTrajectory(
+                    states=torch.zeros(1, 4, 2, 8, 8, dtype=torch.float16),
+                    timesteps=torch.tensor([1000.0, 0.0]),
+                    state_index_map=torch.tensor([0, 0]),
+                ),
+                "audio": ComponentTrajectory(
+                    states=torch.zeros(1, 8, 4, dtype=torch.float16),
+                    timesteps=torch.tensor([1000.0, 0.0]),
+                    state_index_map=torch.tensor([0, 0]),
+                ),
+            }
+        )
+        return [
+            T2AVSample(prompt=p, height=kwargs["height"], width=kwargs["width"], trajectory=traj)
+            for p in batch["prompt"]
+        ]
+
+    monkeypatch.setattr(BaseTrainer, "sample_batch", _fake_av_base_sample_batch)
+    # Pre-cached layout triggers finest-geometry init (64, not 32).
+    out = trainer.sample_batch({"prompt": ["av"], "layout": [{"k": 1}]})
+    assert init_heights == [64]
+    assert out[0].image is None
+    assert tuple(out[0].video.shape) == (5, 3, 64, 64)
+    assert tuple(out[0].audio.shape) == (2, 160)
+    assert out[0].trajectory is None and out[0].all_latents is None
