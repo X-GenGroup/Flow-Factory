@@ -86,6 +86,49 @@ class BackendLoadRuntime:
     def synchronize_initial_state(self, modules: Sequence[nn.Module]) -> None:
         """Let the backend establish common weights before model-parallel transforms."""
 
+    def synchronize_auxiliary_modules(self, modules: Sequence[nn.Module]) -> None:
+        """Broadcast rank-0 initial state for algorithm-owned auxiliary modules across all ranks.
+
+        Validates exact parameter and buffer metadata (names, shapes, dtypes,
+        ``requires_grad``, materialization) across every rank before broadcasting so
+        rank-local RNG divergence never silently constructs mismatched heads.
+        """
+        if self.accelerator.num_processes <= 1 or not dist.is_initialized():
+            return
+        tensors: dict[int, tuple[str, torch.Tensor]] = {}
+        for index, module in enumerate(modules):
+            for name, tensor in (*module.named_parameters(), *module.named_buffers()):
+                tensors.setdefault(id(tensor), (f"{index}.{name}", tensor))
+        values = list(tensors.values())
+        metadata = [
+            (
+                name,
+                tuple(value.shape),
+                str(value.dtype),
+                value.requires_grad,
+                value.is_meta,
+                type(value).__name__,
+            )
+            for name, value in values
+        ]
+        peers = [None] * self.accelerator.num_processes
+        dist.all_gather_object(peers, metadata)
+        if any(peer != metadata for peer in peers) or any(
+            value.is_meta or isinstance(value, DTensor) for _, value in values
+        ):
+            raise ValueError(
+                "auxiliary module rank-0 synchronization requires matching, materialized, "
+                "unsharded parameters and buffers on every rank"
+            )
+        if not values:
+            return
+        with torch.no_grad():
+            for _, tensor in values:
+                original_device = tensor.device
+                buf = tensor.detach().to(self.accelerator.device).contiguous()
+                dist.broadcast(buf, src=0)
+                tensor.copy_(buf.to(original_device))
+
     def components_loaded(
         self,
         components: Optional[Union[str, List[str]]],

@@ -81,17 +81,22 @@ def _adamw_group(
 def build_optimizer(
     configs: Sequence[OptimizerArguments],
     parameters_by_name: Dict[str, Sequence[torch.nn.Parameter]],
+    *,
+    fallback_parameters_by_name: Dict[str, Sequence[torch.nn.Parameter]] | None = None,
 ) -> torch.optim.Optimizer:
     """Build the single optimizer root covering every configured variant.
 
     All-AdamW runs, the common case, produce one ``torch.optim.AdamW``. As soon as one
     variant asks for Muon the result is a :class:`CompositeOptimizer`, because
-    ``torch.optim.Muon`` accepts only matrices and the remaining parameters still need
-    AdamW.
+    ``torch.optim.Muon`` accepts only matrices and the remaining parameters (including
+    any algorithm-owned auxiliary heads passed via ``fallback_parameters_by_name``)
+    still need AdamW.
 
     Args:
-        configs: One configuration per trainable variant, in optimizer-group order.
-        parameters_by_name: Parameters owned by each configured variant.
+        configs: One configuration per trainable role, in optimizer-group order.
+        parameters_by_name: Backbone parameters owned by each configured role.
+        fallback_parameters_by_name: Optional auxiliary parameters owned by a role
+            that always use AdamW (or a Muon role's AdamW fallback hyperparameters).
 
     Returns:
         One optimizer whose ``param_groups`` carry a ``role_name`` per group.
@@ -103,13 +108,16 @@ def build_optimizer(
     """
     adamw_groups: List[Dict[str, Any]] = []
     muon_groups: List[Dict[str, Any]] = []
+    fallback_map = fallback_parameters_by_name or {}
 
     for config in configs:
         parameters = list(parameters_by_name.get(config.name, ()))
-        if not parameters:
+        fallback_parameters = list(fallback_map.get(config.name, ()))
+        if not parameters and not fallback_parameters:
             raise ValueError(f"expected optimizer {config.name!r} to own parameters, received none")
         if isinstance(config, MuonOptimizerArguments):
             matrices, remainder = split_muon_parameters(parameters)
+            remainder.extend(fallback_parameters)
             if not matrices:
                 raise ValueError(
                     f"expected variant {config.name!r} to own at least one matrix parameter "
@@ -140,9 +148,8 @@ def build_optimizer(
                 )
             continue
         if isinstance(config, AdamWOptimizerArguments):
-            adamw_groups.append(
-                _adamw_group(config, parameters, betas=config.betas, eps=config.eps)
-            )
+            combined = [*parameters, *fallback_parameters]
+            adamw_groups.append(_adamw_group(config, combined, betas=config.betas, eps=config.eps))
             continue
         raise ValueError(
             f"expected a registered optimizer arguments type for {config.name!r}, "

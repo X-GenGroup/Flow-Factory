@@ -89,6 +89,10 @@ class ModelLoadCoordinator:
         """Establish common initialized roots before destructive parallel transforms."""
         self.backend.synchronize_initial_state(tuple(modules))
 
+    def synchronize_auxiliary_modules(self, modules: Iterable[nn.Module]) -> None:
+        """Broadcast validated rank-0 initial state for auxiliary modules across ranks."""
+        self.backend.synchronize_auxiliary_modules(tuple(modules))
+
     def components_loaded(
         self,
         components: Optional[Union[str, List[str]]],

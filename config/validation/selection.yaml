@@ -79,6 +79,14 @@ owners:
     requires: [algorithm.backbone_taps.contracts, algorithm.backbone_taps.parity,
                algorithm.flowrdm.contracts, algorithm.flowrdm.native]
     reason: Shared differentiable backbone capture owns TP/SP/CP replicated-consumer gather semantics and unified activation-checkpointing pause/restore across FlowRDM and distillation trainers.
+  - paths: [src/flow_factory/trainers/distillation/gan_head.py,
+            src/flow_factory/models/model_bundle.py,
+            tests/trainers/test_auxiliary_bundle_head.py,
+            tests/distributed/test_auxiliary_head_backends.py]
+    requires: [algorithm.auxiliary_head.contracts, algorithm.auxiliary_head.ddp,
+               algorithm.auxiliary_head.fsdp2_sharded, algorithm.auxiliary_head.zero2,
+               algorithm.auxiliary_head.tp_cp]
+    reason: Single-root auxiliary head bundling and FeatureDiscriminatorHead require CPU controls plus DDP, FSDP2 sharded, DeepSpeed ZeRO-2, and 8-GPU TP/SP/CP gradient-parity and exact-resume proofs.
   - paths: [src/flow_factory/trainers/rl/velocity_replay.py]
     requires: [algorithm.art.contracts, algorithm.art.flux_lifecycle, algorithm.art.wan_composition, algorithm.art.av_stream]
     reason: The shared replay loop also owns the previous ART execution contract.
@@ -2505,3 +2513,105 @@ focused_owners:
     - algorithm.flowrdm.contracts
     - algorithm.flowrdm.native
     reason: Replicated-consumer gather and CP input-gradient collectives serve backbone_taps and FlowRDM without altering existing TP/SP region operators.
+  - paths:
+    - src/flow_factory/loading/backend.py
+    symbols:
+    - BackendLoadRuntime.synchronize_auxiliary_modules
+    requires:
+    - preparation.backend_runtime
+    - algorithm.auxiliary_head.contracts
+    - algorithm.auxiliary_head.ddp
+    - algorithm.auxiliary_head.fsdp2_sharded
+    - algorithm.auxiliary_head.zero2
+    reason: Auxiliary rank-0 broadcast extends BackendLoadRuntime without altering existing checkpoint loading or FSDP2 initial-state sync.
+  - paths:
+    - src/flow_factory/loading/coordinator.py
+    symbols:
+    - ModelLoadCoordinator.synchronize_auxiliary_modules
+    requires:
+    - preparation.backend_runtime
+    - algorithm.auxiliary_head.contracts
+    - algorithm.auxiliary_head.ddp
+    - algorithm.auxiliary_head.fsdp2_sharded
+    reason: Coordinator delegation exposes auxiliary rank-0 synchronization without changing target/auxiliary component loading.
+  - paths:
+    - src/flow_factory/optimizer/loader.py
+    symbols:
+    - build_optimizer
+    requires:
+    - roles.isolation
+    - algorithm.auxiliary_head.contracts
+    - algorithm.auxiliary_head.ddp
+    - algorithm.auxiliary_head.fsdp2_sharded
+    - algorithm.auxiliary_head.zero2
+    reason: Optional fallback_parameters_by_name routes auxiliary head parameters to AdamW / Muon AdamW-fallback without changing backbone optimizer construction.
+  - paths:
+    - src/flow_factory/trainers/abc.py
+    symbols:
+    - '<import:flow_factory.models.model_bundle.AuxiliaryModuleProxy>'
+    - '<import:flow_factory.models.model_bundle.AuxiliaryModuleSpec>'
+    - BaseTrainer._build_trainer_auxiliary_modules
+    - BaseTrainer._declare_model_variants
+    - BaseTrainer._init_auxiliary_modules
+    - BaseTrainer._init_optimizer
+    - BaseTrainer._initialization
+    - BaseTrainer._required_backbone_roles
+    - BaseTrainer.get_auxiliary_module
+    requires:
+    - roles.isolation
+    - runtime.identity
+    - algorithm.auxiliary_head.contracts
+    - algorithm.auxiliary_head.ddp
+    - algorithm.auxiliary_head.fsdp2_sharded
+    - algorithm.auxiliary_head.zero2
+    - algorithm.auxiliary_head.tp_cp
+    reason: Auxiliary module registration and optimizer wiring extend BaseTrainer initialization without changing existing trainer step or scheduling contracts.
+  - paths:
+    - src/flow_factory/trainers/common/model_preparation.py
+    symbols:
+    - '<import:typing.Dict>'
+    - '<import:flow_factory.models.model_bundle.AuxiliaryModuleProxy>'
+    - '<import:flow_factory.models.model_bundle.AuxiliaryModuleSpec>'
+    - '<import:flow_factory.models.model_bundle.auxiliary_member_key>'
+    - ModelPreparation.__init__
+    - ModelPreparation._apply_tensor_parallel
+    - ModelPreparation._auxiliary_bundle_members
+    - ModelPreparation.auxiliary_parameters_for_role
+    - ModelPreparation.auxiliary_proxies
+    - ModelPreparation.auxiliary_specs
+    - ModelPreparation.install_routes
+    - ModelPreparation.parallelize
+    - ModelPreparation.prepare
+    - ModelPreparation.register_auxiliary_modules
+    requires:
+    - preparation.contracts
+    - algorithm.auxiliary_head.contracts
+    - algorithm.auxiliary_head.ddp
+    - algorithm.auxiliary_head.fsdp2_sharded
+    - algorithm.auxiliary_head.zero2
+    - algorithm.auxiliary_head.tp_cp
+    reason: Auxiliary module bundling and FSDP2 eager mp_dtype initialization are proven across preparation CPU contracts plus DDP, FSDP2 sharded, ZeRO-2, and 8-GPU TP/SP/CP backends.
+  - paths:
+    - src/flow_factory/trainers/common/runtime_identity.py
+    symbols:
+    - _parameter_schema
+    requires:
+    - runtime.identity
+    - algorithm.auxiliary_head.contracts
+    - algorithm.auxiliary_head.ddp
+    - algorithm.auxiliary_head.fsdp2_sharded
+    - algorithm.auxiliary_head.zero2
+    reason: Extending _parameter_schema to include auxiliary module parameters preserves existing variant keys while locking auxiliary head shapes and dtypes for exact resume.
+  - paths:
+    - src/flow_factory/trainers/multirole/checkpointing.py
+    symbols:
+    - MultiRoleCheckpointingMixin._multirole_metadata
+    - MultiRoleCheckpointingMixin._validate_multirole_metadata
+    requires:
+    - roles.isolation
+    - runtime.identity
+    - algorithm.auxiliary_head.contracts
+    - algorithm.auxiliary_head.ddp
+    - algorithm.auxiliary_head.fsdp2_sharded
+    - algorithm.auxiliary_head.zero2
+    reason: Multi-role checkpoint metadata appends optional auxiliary_modules validation only when auxiliary modules are declared.

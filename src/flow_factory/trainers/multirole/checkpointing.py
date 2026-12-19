@@ -109,7 +109,7 @@ class MultiRoleCheckpointingMixin:
         """Return deterministic metadata used to validate resume compatibility."""
         role_metadata = self.adapter.component_variant_registry.training_state_dict()
         update_plan = self._role_update_plan()
-        return {
+        payload: dict[str, Any] = {
             "version": MULTIROLE_METADATA_VERSION,
             "roles": role_metadata["variants"],
             "optimizer_group_roles": [
@@ -123,6 +123,13 @@ class MultiRoleCheckpointingMixin:
                 for phase in update_plan.phases
             ],
         }
+        preparation = getattr(self, "model_preparation", None)
+        aux_specs = preparation.auxiliary_specs if preparation is not None else {}
+        if aux_specs:
+            payload["auxiliary_modules"] = {
+                name: spec.role_name for name, spec in sorted(aux_specs.items())
+            }
+        return payload
 
     def _validate_multirole_metadata(self, state: Mapping[str, Any]) -> None:
         """Validate all metadata that must match before prepared-state mutation."""
@@ -131,7 +138,8 @@ class MultiRoleCheckpointingMixin:
                 "expected multi-role metadata as a mapping, "
                 f"received {type(state).__name__}: {state!r}"
             )
-        expected_keys = {"version", "roles", "optimizer_group_roles", "update_plan"}
+        expected = self._multirole_metadata()
+        expected_keys = set(expected)
         received_keys = set(state)
         if received_keys != expected_keys:
             raise ValueError(
@@ -156,8 +164,10 @@ class MultiRoleCheckpointingMixin:
                 "variants": state.get("roles"),
             }
         )
-        expected = self._multirole_metadata()
-        for field_name in ("optimizer_group_roles", "update_plan"):
+        check_fields = ["optimizer_group_roles", "update_plan"]
+        if "auxiliary_modules" in expected:
+            check_fields.append("auxiliary_modules")
+        for field_name in check_fields:
             expected_value = expected[field_name]
             received_value = state.get(field_name)
             if received_value != expected_value:
