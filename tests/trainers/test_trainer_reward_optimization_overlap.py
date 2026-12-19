@@ -85,6 +85,7 @@ def test_only_declared_trainers_expose_reward_optimization_overlap() -> None:
         "dgpo",
         "dpo",
         "dppo",
+        "flowrdm",
         "grpo",
         "grpo-guard",
         "nft",
