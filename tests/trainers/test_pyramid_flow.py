@@ -643,3 +643,69 @@ def test_pyramid_time_shift_warps_train_and_inference_with_exact_ode_parity():
     expected_stage0 = shifted_stage_sigma_grid(1.0, 0.75, 4, time_shift=3.0)[:-1]
     expected_stage1 = shifted_stage_sigma_grid(s_start, 0.0, 4, time_shift=3.0)[:-1]
     assert seen_sigmas == pytest.approx(expected_stage0 + expected_stage1)
+
+
+def test_pyramid_flow_sample_batch_assigns_canonical_video_field_and_clears_image(monkeypatch):
+    """Video adapters (5D latents / T2VSample) write canonical (T, C, H, W) video and clear image."""
+    from flow_factory.models.wan.wan2_t2v import Wan2_T2V_Adapter
+    from flow_factory.samples import T2VSample
+    from flow_factory.trainers.abc import BaseTrainer
+
+    trainer = object.__new__(PyramidFlowTrainer)
+    trainer.accelerator = SimpleNamespace(device=torch.device("cpu"))
+    trainer.training_args = PyramidFlowTrainingArguments(
+        frame_rate=16.0,
+        scale_schedule=(
+            {
+                "height": 240,
+                "width": 416,
+                "num_frames": 9,
+                "sigma_start": 1.0,
+                "sigma_end": 0.5,
+                "num_steps": 2,
+            },
+            {
+                "height": 480,
+                "width": 832,
+                "num_frames": 9,
+                "sigma_start": "auto",
+                "sigma_end": 0.0,
+                "num_steps": 2,
+            },
+        ),
+    )
+    trainer.eval_args = SimpleNamespace(guidance_scale=5.0, seed=42)
+
+    def _fake_base_sample_batch(self, batch, reward_buffer=None, **kwargs):
+        return [
+            T2VSample(
+                prompt=p,
+                height=kwargs["height"],
+                width=kwargs["width"],
+                video=torch.zeros(9, 3, 240, 416),
+                all_latents=torch.zeros(1, 16, 3, 30, 52),
+            )
+            for p in batch["prompt"]
+        ]
+
+    monkeypatch.setattr(BaseTrainer, "sample_batch", _fake_base_sample_batch)
+    trainer.adapter = SimpleNamespace(
+        multiscale_surface=Wan2_T2V_Adapter.multiscale_surface,
+        pipeline=SimpleNamespace(vae_scale_factor_spatial=8, vae_scale_factor_temporal=4),
+        # Wan postprocess_video(output_type="pt") returns (B, T, C, H, W) float in [0, 1]
+        decode_latents=lambda lat, output_type="pt": torch.full(
+            (lat.shape[0], 9, 3, 480, 832), 0.75, dtype=torch.float32
+        ),
+    )
+    trainer.sample_progressive = lambda stacked, init_state, **_kw: LatentState(
+        {"latent": torch.ones(len(stacked["prompt"]), 16, 3, 60, 104)}
+    )
+
+    out = trainer.sample_batch({"prompt": ["a snowy red panda"]}, compute_log_prob=False)
+    assert len(out) == 1
+    sample = out[0]
+    assert sample.height == 480 and sample.width == 832 and sample.all_latents is None
+    assert sample.image is None
+    assert isinstance(sample.video, torch.Tensor)
+    assert tuple(sample.video.shape) == (9, 3, 480, 832)
+    assert float(sample.video.mean().item()) == pytest.approx(0.75)
