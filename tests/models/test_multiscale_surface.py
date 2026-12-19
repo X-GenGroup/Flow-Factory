@@ -1300,6 +1300,62 @@ def test_minimax_h3_fl2va_and_t2va_layout_rebuild_matches_official_diffusers_bit
         rebuilt_ref["layout"]["audio_indices"], r_aud_128, atol=0.0, rtol=0.0
     )
 
+    # 4b. Reversed Ref2VA order [audio, video_with_audio] (adjacent ref audio spans) matches bit-exact.
+    rev_refs = [
+        SimpleNamespace(kind="audio", has_audio=True),
+        SimpleNamespace(kind="video", has_audio=True),
+    ]
+    rev_aud_latents = [torch.zeros(6, 8), torch.zeros(8, 8)]
+    rev_p256, rev_t256, rev_v256, rev_a256, rev_x256, rev_cv256, rev_ca256 = (
+        MiniMaxH3Ref2VAPrepareLayoutStep.build_ref2va_packed_sequence(
+            text_token_tags=text_tags,
+            references=rev_refs,
+            condition_latents=ref_cond_latents,
+            audio_condition_latents=rev_aud_latents,
+            num_latent_frames=4,
+            latent_height=16,
+            latent_width=16,
+            num_audio_latents=6,
+            patch_size=patch_size,
+            audio_channels=2,
+            audio_tag=2,
+            video_tag=0,
+        )
+    )
+    rev_p128, rev_t128, rev_v128, rev_a128, _, _, _ = (
+        MiniMaxH3Ref2VAPrepareLayoutStep.build_ref2va_packed_sequence(
+            text_token_tags=text_tags,
+            references=rev_refs,
+            condition_latents=ref_cond_latents,
+            audio_condition_latents=rev_aud_latents,
+            num_latent_frames=4,
+            latent_height=8,
+            latent_width=8,
+            num_audio_latents=6,
+            patch_size=patch_size,
+            audio_channels=2,
+            audio_tag=2,
+            video_tag=0,
+        )
+    )
+    rev_batch = StackedSampleBatch([BaseSample(height=256, width=256)])
+    rev_batch["layout"] = {
+        "position_ids": rev_p256,
+        "token_tags": rev_t256,
+        "video_indices": rev_v256,
+        "audio_indices": rev_a256,
+        "text_indices": rev_x256,
+        "num_condition_video_rows": rev_cv256,
+        "num_condition_audio_rows": rev_ca256,
+    }
+    rebuilt_rev = MiniMaxH3Ref2VAAdapter.multiscale_surface.build_scale_forward_context(
+        ref_stub, rev_batch, ScaleGeometry(128, 128)
+    )
+    torch.testing.assert_close(rebuilt_rev["layout"]["position_ids"], rev_p128, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(rebuilt_rev["layout"]["token_tags"], rev_t128, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(rebuilt_rev["layout"]["video_indices"], rev_v128, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(rebuilt_rev["layout"]["audio_indices"], rev_a128, atol=0.0, rtol=0.0)
+
     # 5. Real ModelBundle primary_members() works with H3 FSDP2 checkpointing.
     real_bundle = ModelBundle(
         {
@@ -1345,3 +1401,12 @@ def test_minimax_h3_fl2va_and_t2va_layout_rebuild_matches_official_diffusers_bit
     )
     assert (eff.stages[0].geometry.height, eff.stages[0].geometry.width) == (192, 352)
     assert (eff.stages[1].geometry.height, eff.stages[1].geometry.width) == (352, 736)
+    # Also handles tensor-backed sizes and img_shapes-only stacked eval batches cleanly.
+    eff_t = resolve_effective_schedule_for_batch(
+        qwen_stub, q_sched, {"condition_image_sizes": torch.tensor([[[1024, 512]]])}
+    )
+    assert (eff_t.stages[1].geometry.height, eff_t.stages[1].geometry.width) == (352, 736)
+    eff_s = resolve_effective_schedule_for_batch(
+        qwen_stub, q_sched, {"img_shapes": [[(1, 22, 46), (1, 32, 64)]]}
+    )
+    assert (eff_s.stages[1].geometry.height, eff_s.stages[1].geometry.width) == (352, 736)
