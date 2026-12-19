@@ -137,7 +137,6 @@ def _feature_pass(
         context_state=working_state,
         explicit_sigma=sigma,
         compute_dtype=compute_dtype,
-        pause_gradient_checkpointing=True,
         upcast_sub_batch_to_fp32=upcast_to_fp32,
     )
 

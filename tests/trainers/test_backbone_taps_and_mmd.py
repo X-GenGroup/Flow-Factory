@@ -570,3 +570,125 @@ def test_pause_activation_checkpointing_covers_all_three_mechanisms_and_restores
     finally:
         h_re.remove()
         h_nr.remove()
+
+
+def test_capture_backbone_features_preserves_nonreentrant_checkpointing_and_fails_fast_on_reentrant():
+    """Default capture keeps non-reentrant checkpointing active and fails fast on reentrant no_grad."""
+    from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
+        CheckpointImpl,
+        checkpoint_wrapper,
+    )
+
+    from flow_factory.models.backbone_features import (
+        BackboneFeatureSurface,
+        BackboneTapConfig,
+        BlockStackSpec,
+        CapturedTokens,
+        StreamSpec,
+        resolve_backbone_taps,
+    )
+    from flow_factory.trainers.common.backbone_taps import capture_backbone_features
+
+    class _InnerBlock(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.sub = nn.Linear(8, 8, bias=False)
+            self.out = nn.Linear(8, 8, bias=False)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.out(torch.relu(self.sub(x)))
+
+    def _make_trainer(impl: CheckpointImpl):
+        torch.manual_seed(11)
+        inner = _InnerBlock()
+        wrapped = checkpoint_wrapper(inner, checkpoint_impl=impl)
+        # Hook the inner submodule to exercise hook execution inside CheckpointWrapper.
+        surface = BackboneFeatureSurface(
+            stacks={
+                "blocks": BlockStackSpec(
+                    resolve_blocks=lambda _adapter, _sigma: [inner.sub],
+                    streams={
+                        "image": StreamSpec(
+                            spatial_rank=2,
+                            select_raw=lambda out: out,
+                            build=lambda tokens, _ctx: CapturedTokens(
+                                tokens=tokens, spatial_shape=(2, 2)
+                            ),
+                        )
+                    },
+                )
+            },
+            default_stack="blocks",
+        )
+
+        class _Adapter:
+            backbone_feature_surface = surface
+            trajectory_component_order = ("latent",)
+
+            def forward_state(self, *, state, **_kw):
+                out = wrapped(state.components["latent"])
+                return SimpleNamespace(velocity=LatentState({"latent": out}))
+
+        adapter = _Adapter()
+        trainer = SimpleNamespace(
+            adapter=adapter,
+            accelerator=SimpleNamespace(
+                device=torch.device("cpu"),
+                state=SimpleNamespace(fsdp_plugin=None),
+                mixed_precision="no",
+            ),
+            model_bundle=None,
+        )
+        taps = resolve_backbone_taps(adapter, [BackboneTapConfig(stream="image", depth=0.0)])
+        return trainer, wrapped, taps
+
+    batch = StackedSampleBatch([BaseSample(height=16, width=16)])
+    times = ComponentTimes(
+        timestep={"latent": torch.tensor([500.0])},
+        next_timestep={"latent": torch.tensor([0.0])},
+        sigma={"latent": torch.tensor([0.5])},
+        next_sigma={"latent": torch.tensor([0.0])},
+    )
+    x0 = torch.randn(1, 4, 8)
+
+    # 1. Non-reentrant checkpointing stays enabled by default with exact gradients.
+    trainer_nr, inner_nr, taps_nr = _make_trainer(CheckpointImpl.NO_REENTRANT)
+    x_nr = x0.clone().detach().requires_grad_(True)
+    cap_nr = capture_backbone_features(
+        trainer_nr, batch, LatentState({"latent": x_nr}), times, taps_nr
+    )
+    assert cap_nr.captured[taps_nr[0].name].tokens.requires_grad
+    (gx_nr,) = torch.autograd.grad(cap_nr.captured[taps_nr[0].name].tokens.sum(), x_nr)
+
+    x_paused = x0.clone().detach().requires_grad_(True)
+    cap_paused = capture_backbone_features(
+        trainer_nr,
+        batch,
+        LatentState({"latent": x_paused}),
+        times,
+        taps_nr,
+        pause_gradient_checkpointing=True,
+    )
+    (gx_paused,) = torch.autograd.grad(cap_paused.captured[taps_nr[0].name].tokens.sum(), x_paused)
+    torch.testing.assert_close(gx_nr, gx_paused, atol=0.0, rtol=0.0)
+
+    # 2. Reentrant CheckpointWrapper fails fast under default pause_gradient_checkpointing=False,
+    #    and succeeds cleanly when opt-in pause_gradient_checkpointing=True is requested.
+    trainer_re, wrapped_re, taps_re = _make_trainer(CheckpointImpl.REENTRANT)
+    x_re = x0.clone().detach().requires_grad_(True)
+    with pytest.raises(RuntimeError, match="torch\\.no_grad|reentrant"):
+        capture_backbone_features(trainer_re, batch, LatentState({"latent": x_re}), times, taps_re)
+    # Opt-in pause_activation_checkpointing wraps the CheckpointWrapper root cleanly.
+    from flow_factory.trainers.common.backbone_taps import pause_activation_checkpointing
+
+    with pause_activation_checkpointing([wrapped_re]):
+        cap_re_ok = capture_backbone_features(
+            trainer_re,
+            batch,
+            LatentState({"latent": x_re}),
+            times,
+            taps_re,
+        )
+    assert cap_re_ok.captured[taps_re[0].name].tokens.requires_grad
+    (gx_re,) = torch.autograd.grad(cap_re_ok.captured[taps_re[0].name].tokens.sum(), x_re)
+    torch.testing.assert_close(gx_re, gx_paused, atol=0.0, rtol=0.0)
