@@ -458,19 +458,47 @@ def _build_h3_multiscale_surface():
 
         prefix_pos = pos_ids[:target_start].clone()
         if isinstance(audio_indices, torch.Tensor) and audio_indices.numel() > cond_audio:
+            audio_channels = int(getattr(adapter.pipeline, "audio_channels", 2))
             target_audio_idx = audio_indices[cond_audio:]
-            old_w_first = float(prefix_pos[target_audio_idx[0], 2].item())
-            old_w_last = float(prefix_pos[target_audio_idx[-1], 2].item())
-            # Update target audio channels (and any pure-audio ref rows pinned to old target width).
-            for a_idx in audio_indices:
-                row = int(a_idx.item())
-                if row >= target_start:
+            old_w_first = float(prefix_pos[int(target_audio_idx[0].item()), 2].item())
+            old_w_last = float(prefix_pos[int(target_audio_idx[-1].item()), 2].item())
+
+            # 1. Update reference audio rows (strictly [:cond_audio]): leave video-reference
+            #    soundtracks untouched (they immediately precede their video reference block at
+            #    the identical rotary_time), and re-pin pure-audio reference rows to target width.
+            ref_rows = [
+                int(v) for v in audio_indices[:cond_audio].tolist() if int(v) < target_start
+            ]
+            ref_spans: list[Tuple[int, int]] = []
+            for row in ref_rows:
+                if ref_spans and row == ref_spans[-1][1]:
+                    ref_spans[-1] = (ref_spans[-1][0], row + 1)
+                else:
+                    ref_spans.append((row, row + 1))
+            for span_start, span_stop in ref_spans:
+                is_video_ref_soundtrack = (
+                    span_stop < target_start
+                    and int(token_tags[span_stop].item()) == video_tag
+                    and abs(
+                        float(pos_ids[span_stop, 0].item()) - float(pos_ids[span_start, 0].item())
+                    )
+                    < 1e-6
+                )
+                if is_video_ref_soundtrack:
                     continue
-                old_x = float(prefix_pos[row, 2].item())
-                if abs(old_x - old_w_first) < 1e-6:
-                    prefix_pos[row, 2] = width_first
-                elif abs(old_x - old_w_last) < 1e-6:
-                    prefix_pos[row, 2] = width_last
+                for row in range(span_start, span_stop):
+                    old_x = float(prefix_pos[row, 2].item())
+                    if abs(old_x - old_w_first) < 1e-6:
+                        prefix_pos[row, 2] = width_first
+                    elif abs(old_x - old_w_last) < 1e-6:
+                        prefix_pos[row, 2] = width_last
+
+            # 2. Update target audio rows ([cond_audio:]) directly to target width extremes.
+            target_rows = [int(v) for v in target_audio_idx.tolist() if int(v) < target_start]
+            per_channel = len(target_rows) // max(audio_channels, 1)
+            if per_channel > 0:
+                for idx_in_span, row in enumerate(target_rows):
+                    prefix_pos[row, 2] = width_first if idx_in_span < per_channel else width_last
 
         new_video_pos = torch.empty(
             (num_latent_frames, new_rows_per_frame, 3), device=pos_ids.device, dtype=pos_ids.dtype
