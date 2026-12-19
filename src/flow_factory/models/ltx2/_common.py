@@ -1274,3 +1274,229 @@ def build_ltx2_backbone_surface() -> BackboneFeatureSurface:
         },
         default_stack="blocks",
     )
+
+
+def build_ltx2_multiscale_surface(*, has_conditioning_mask: bool = False):
+    """Build the shared ``MultiScaleSurface`` for LTX-2 T2AV and I2AV adapters."""
+    from ..multiscale import (
+        MultiScaleSurface,
+        ScaleGeometry,
+        SpatialTransformFn,
+        clone_batch_with_updates,
+        make_divisibility_validator,
+        resample_binary_mask,
+    )
+
+    def resolve_grid(adapter: Any, geometry: ScaleGeometry) -> Tuple[int, int]:
+        scale = int(adapter.pipeline.vae_spatial_compression_ratio)
+        if geometry.height % scale != 0 or geometry.width % scale != 0:
+            raise ValueError(
+                f"{type(adapter).__name__} geometry {(geometry.height, geometry.width)} "
+                f"must be divisible by vae_spatial_compression_ratio={scale}"
+            )
+        return geometry.height // scale, geometry.width // scale
+
+    def _infer_latent_frames(
+        adapter: Any,
+        seq_len: int,
+        h_lat: int,
+        w_lat: int,
+        geometry: ScaleGeometry,
+    ) -> int:
+        patch_s = int(adapter.pipeline.transformer_spatial_patch_size)
+        patch_t = int(adapter.pipeline.transformer_temporal_patch_size)
+        spatial_tokens = (h_lat // patch_s) * (w_lat // patch_s)
+        if spatial_tokens < 1 or seq_len % spatial_tokens != 0:
+            raise ValueError(
+                f"LTX-2 video seq_len={seq_len} is not divisible by spatial tokens "
+                f"{spatial_tokens} (latent_hw={(h_lat, w_lat)}, patch_s={patch_s})"
+            )
+        f_tok = seq_len // spatial_tokens
+        latent_f = f_tok * patch_t
+        if geometry.num_frames is not None:
+            vae_t = int(adapter.pipeline.vae_temporal_compression_ratio)
+            expected_f = (geometry.num_frames - 1) // vae_t + 1
+            if latent_f != expected_f:
+                raise ValueError(
+                    f"LTX-2 inferred latent_f={latent_f} disagrees with "
+                    f"num_frames={geometry.num_frames} (expected {expected_f})"
+                )
+        return latent_f
+
+    def apply_transform(
+        adapter: Any,
+        state: LatentState,
+        source_geometry: ScaleGeometry,
+        target_geometry: ScaleGeometry,
+        transform_fn: SpatialTransformFn,
+    ) -> LatentState:
+        src_h_lat, src_w_lat = resolve_grid(adapter, source_geometry)
+        dst_h_lat, dst_w_lat = resolve_grid(adapter, target_geometry)
+        patch_s = int(adapter.pipeline.transformer_spatial_patch_size)
+        patch_t = int(adapter.pipeline.transformer_temporal_patch_size)
+        video = state.components["video"]
+        latent_f = _infer_latent_frames(
+            adapter, int(video.shape[1]), src_h_lat, src_w_lat, source_geometry
+        )
+        grid = adapter.pipeline._unpack_latents(
+            video, latent_f, src_h_lat, src_w_lat, patch_s, patch_t
+        )
+        resized = transform_fn(grid, (dst_h_lat, dst_w_lat))
+        repacked = adapter.pipeline._pack_latents(resized, patch_s, patch_t)
+        new_components = dict(state.components)
+        new_components["video"] = repacked
+
+        new_masks = None
+        if state.active_masks is not None:
+            new_masks = dict(state.active_masks)
+            if "video" in new_masks:
+                vid_mask = new_masks["video"]
+                # Unpack binary token mask (B, F*H*W[, 1]) to spatial grid, resize with nearest.
+                bsz = int(vid_mask.shape[0])
+                has_trailing = vid_mask.ndim == 3
+                f_tok = latent_f // patch_t
+                h_tok_src, w_tok_src = src_h_lat // patch_s, src_w_lat // patch_s
+                h_tok_dst, w_tok_dst = dst_h_lat // patch_s, dst_w_lat // patch_s
+                mask_grid = vid_mask.reshape(bsz, 1, f_tok, h_tok_src, w_tok_src)
+                mask_resized = resample_binary_mask(mask_grid, (h_tok_dst, w_tok_dst))
+                flat = mask_resized.reshape(bsz, f_tok * h_tok_dst * w_tok_dst)
+                new_masks["video"] = flat.unsqueeze(-1) if has_trailing else flat
+        return LatentState(new_components, active_masks=new_masks)
+
+    def build_context(
+        adapter: Any,
+        batch: StackedSampleBatch,
+        target_geometry: ScaleGeometry,
+    ) -> StackedSampleBatch:
+        dst_h_lat, dst_w_lat = resolve_grid(adapter, target_geometry)
+        patch_s = int(adapter.pipeline.transformer_spatial_patch_size)
+        patch_t = int(adapter.pipeline.transformer_temporal_patch_size)
+        vae_t = int(adapter.pipeline.vae_temporal_compression_ratio)
+        raw_num_frames = target_geometry.num_frames
+        if raw_num_frames is None:
+            bf = batch.get("num_frames")
+            if isinstance(bf, list) and bf:
+                raw_num_frames = int(bf[0])
+            elif isinstance(bf, int):
+                raw_num_frames = bf
+        if raw_num_frames is None:
+            raise ValueError(
+                f"{type(adapter).__name__} multi-scale context requires num_frames on geometry or batch"
+            )
+        latent_f = (int(raw_num_frames) - 1) // vae_t + 1
+        h_tok = dst_h_lat // patch_s
+        w_tok = dst_w_lat // patch_s
+        f_tok = latent_f // patch_t
+        new_seq_len = f_tok * h_tok * w_tok
+
+        fps_raw = batch.get("frame_rate", 24.0)
+        fps = float(fps_raw[0]) if isinstance(fps_raw, list) and fps_raw else float(fps_raw or 24.0)
+        ref_tensor = batch.get("video_coords")
+        if not isinstance(ref_tensor, torch.Tensor):
+            ref_tensor = batch.get("connector_prompt_embeds")
+        device = ref_tensor.device if isinstance(ref_tensor, torch.Tensor) else adapter.device
+        video_coords = adapter.pipeline.transformer.rope.prepare_video_coords(
+            len(batch.samples), f_tok, h_tok, w_tok, device, fps=fps
+        )
+        updates: dict[str, Any] = {
+            "height": target_geometry.height,
+            "width": target_geometry.width,
+            "num_frames": int(raw_num_frames),
+            "video_seq_len": new_seq_len,
+            "video_coords": video_coords,
+        }
+        if has_conditioning_mask:
+            cmask = batch.get("conditioning_mask")
+            old_h_raw = batch.get("height")
+            old_w_raw = batch.get("width")
+            old_h = (
+                int(old_h_raw[0] if isinstance(old_h_raw, list) else old_h_raw)
+                if old_h_raw is not None
+                else None
+            )
+            old_w = (
+                int(old_w_raw[0] if isinstance(old_w_raw, list) else old_w_raw)
+                if old_w_raw is not None
+                else None
+            )
+            if isinstance(cmask, torch.Tensor) and old_h is not None and old_w is not None:
+                old_seq = int(cmask.shape[1])
+                old_h_lat = old_h // int(adapter.pipeline.vae_spatial_compression_ratio)
+                old_w_lat = old_w // int(adapter.pipeline.vae_spatial_compression_ratio)
+                old_h_tok = old_h_lat // patch_s
+                old_w_tok = old_w_lat // patch_s
+                if f_tok * old_h_tok * old_w_tok == old_seq:
+                    bsz = int(cmask.shape[0])
+                    has_trailing = cmask.ndim == 3
+                    grid = cmask.reshape(bsz, 1, f_tok, old_h_tok, old_w_tok)
+                    resized = resample_binary_mask(grid, (h_tok, w_tok)).reshape(bsz, new_seq_len)
+                    updates["conditioning_mask"] = (
+                        resized.unsqueeze(-1) if has_trailing else resized
+                    )
+                cond_lat = batch.get("condition_latents")
+                if not isinstance(cond_lat, torch.Tensor):
+                    cond_lat = batch.get("latent_condition")
+                if isinstance(cond_lat, torch.Tensor) and cond_lat.ndim == 3:
+                    if int(cond_lat.shape[1]) == old_seq:
+                        from ..multiscale import resample_spatial_grid
+
+                        unpacked_cond = adapter.pipeline._unpack_latents(
+                            cond_lat, latent_f, old_h_lat, old_w_lat, patch_s, patch_t
+                        )
+                        resized_cond = resample_spatial_grid(
+                            unpacked_cond, (dst_h_lat, dst_w_lat), mode="area"
+                        )
+                        repacked_cond = adapter.pipeline._pack_latents(
+                            resized_cond, patch_s, patch_t
+                        )
+                        cond_key = (
+                            "condition_latents"
+                            if "condition_latents" in batch
+                            else "latent_condition"
+                        )
+                        updates[cond_key] = repacked_cond
+        return clone_batch_with_updates(batch, updates)
+
+    def restore_condition(
+        _adapter: Any,
+        state: LatentState,
+        stage_batch: StackedSampleBatch,
+        _geometry: ScaleGeometry,
+    ) -> LatentState:
+        """Restore packed LTX-2 I2AV conditioned video tokens where inactive."""
+        if not has_conditioning_mask:
+            return state
+        cond = stage_batch.get("condition_latents")
+        if not isinstance(cond, torch.Tensor):
+            cond = stage_batch.get("latent_condition")
+        if not isinstance(cond, torch.Tensor):
+            return state
+        video = state.components["video"]
+        mask = state.active_masks.get("video") if state.active_masks is not None else None
+        if mask is None:
+            cmask = stage_batch.get("conditioning_mask")
+            if isinstance(cmask, torch.Tensor):
+                # conditioning_mask == 1 marks fixed conditioned tokens; active == ~cmask.
+                mask = ~cmask.to(dtype=torch.bool)
+        if not isinstance(mask, torch.Tensor) or tuple(cond.shape) != tuple(video.shape):
+            return state
+        bool_mask = mask.to(device=video.device, dtype=torch.bool)
+        if bool_mask.ndim == 2 and video.ndim == 3:
+            bool_mask = bool_mask.unsqueeze(-1)
+        new_components = dict(state.components)
+        new_components["video"] = torch.where(
+            bool_mask, video, cond.to(device=video.device, dtype=video.dtype)
+        )
+        return LatentState(new_components, active_masks=state.active_masks)
+
+    return MultiScaleSurface(
+        spatial_components=("video",),
+        non_spatial_components=("audio",),
+        apply_spatial_transform=apply_transform,
+        build_scale_forward_context=build_context,
+        validate_scale_geometry=make_divisibility_validator(
+            spatial_multiple=32, token_stride=32, temporal_stride=8
+        ),
+        resolve_latent_grid=resolve_grid,
+        restore_conditioned_state=restore_condition if has_conditioning_mask else None,
+    )

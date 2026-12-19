@@ -87,6 +87,13 @@ owners:
                algorithm.auxiliary_head.fsdp2_sharded, algorithm.auxiliary_head.zero2,
                algorithm.auxiliary_head.tp_cp]
     reason: Single-root auxiliary head bundling and FeatureDiscriminatorHead require CPU controls plus DDP, FSDP2 sharded, DeepSpeed ZeRO-2, and 8-GPU TP/SP/CP gradient-parity and exact-resume proofs.
+  - paths: [src/flow_factory/hparams/training_args/_multiscale.py,
+            src/flow_factory/models/multiscale.py,
+            src/flow_factory/trainers/common/progressive_sampling.py,
+            tests/models/test_multiscale_surface.py,
+            tests/distributed/test_multiscale_models.py]
+    requires: [model.multiscale.contracts, model.multiscale.core_models]
+    reason: Multi-scale schedule types, generalized separable jump operators, and progressive sampling require CPU mathematical controls plus native CUDA execution across the 6 representative adapter families.
   - paths: [src/flow_factory/trainers/rl/velocity_replay.py]
     requires: [algorithm.art.contracts, algorithm.art.flux_lifecycle, algorithm.art.wan_composition, algorithm.art.av_stream]
     reason: The shared replay loop also owns the previous ART execution contract.
@@ -2615,3 +2622,34 @@ focused_owners:
     - algorithm.auxiliary_head.fsdp2_sharded
     - algorithm.auxiliary_head.zero2
     reason: Multi-role checkpoint metadata appends optional auxiliary_modules validation only when auxiliary modules are declared.
+  - paths:
+    - src/flow_factory/models/abc.py
+    - src/flow_factory/models/stable_diffusion/sd3_5.py
+    - src/flow_factory/models/flux/flux1.py
+    - src/flow_factory/models/qwen_image/qwen_image.py
+    - src/flow_factory/models/wan/wan2_t2v.py
+    - src/flow_factory/models/wan/wan2_i2v.py
+    - src/flow_factory/models/ltx2/_common.py
+    - src/flow_factory/models/ltx2/ltx2_t2av.py
+    symbols:
+    - '*.multiscale_surface'
+    - _build_flux1_multiscale_surface
+    - _build_qwen_image_multiscale_surface
+    - _build_wan_i2v_multiscale_surface
+    - build_ltx2_multiscale_surface
+    - '<import:flow_factory.samples.LatentState>'
+    - '<import:flow_factory.samples.StackedSampleBatch>'
+    - '<import:flow_factory.models.multiscale.MultiScaleSurface>'
+    - '<import:flow_factory.models.multiscale.ScaleGeometry>'
+    - '<import:flow_factory.models.multiscale.SpatialTransformFn>'
+    - '<import:flow_factory.models.multiscale.clone_batch_with_updates>'
+    - '<import:flow_factory.models.multiscale.make_divisibility_validator>'
+    - '<import:flow_factory.models.multiscale.make_grid_multiscale_surface>'
+    - '<import:flow_factory.models.multiscale.resample_binary_mask>'
+    - '<import:flow_factory.models.multiscale.resample_spatial_grid>'
+    - '<import:flow_factory.models.ltx2._common.build_ltx2_multiscale_surface>'
+    - <definition_order>
+    requires:
+    - model.multiscale.contracts
+    - model.multiscale.core_models
+    reason: Opt-in MultiScaleSurface declarations feed multi-scale geometry and progressive sampling without altering existing single-scale forward or parallel plans.

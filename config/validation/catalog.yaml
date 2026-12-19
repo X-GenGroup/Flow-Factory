@@ -19550,3 +19550,55 @@ cases:
     packages: [pytest, torch, accelerate, diffusers, transformers, peft, numpy, tokenizers, Pillow, safetensors]
     environment: {OMP_NUM_THREADS: '1', TOKENIZERS_PARALLELISM: 'false'}
     model_paths: []
+- id: multiscale-surface-contracts
+  covers: [model.multiscale.contracts]
+  facets: [model_adapter, objective, runtime_state]
+  owners:
+  - src/flow_factory/hparams/training_args/_multiscale.py
+  - src/flow_factory/models/multiscale.py
+  - src/flow_factory/trainers/common/progressive_sampling.py
+  command: [python3, -m, pytest, -q, tests/models/test_multiscale_surface.py]
+  fixture: Synthetic rational/integer separable jumps, Monte Carlo covariance oracle, SP-aware validators, broadcast conditions, and progressive sampling stubs.
+  fixture_kind: synthetic
+  qa: Q0
+  backend: cpu
+  topology: {nodes: 1, ranks_per_node: 1, dp_replicate: 1, dp_shard: 1, tp: 1, cp: 1, ep: 1}
+  oracle:
+    kind: numerical
+    reward: none
+    description: Verify Theorem 4.1 / Prop 5.1-5.5 covariance identity, integer fast-path exactness, unit-variance initial noise, SP-aware TP/CP validation, broadcast condition restoration, and independent audio Euler stepping.
+  artifacts:
+  - tests/models/test_multiscale_surface.py
+  cost_seconds: 25
+  resources:
+    gpus: 0
+    packages: [pytest, torch, accelerate, diffusers, transformers, peft, numpy]
+    environment: {OMP_NUM_THREADS: '1', TOKENIZERS_PARALLELISM: 'false'}
+    model_paths: []
+- id: multiscale-core-models-cuda
+  covers: [model.multiscale.core_models]
+  facets: [model_adapter, objective, trajectory]
+  owners:
+  - src/flow_factory/models/multiscale.py
+  - src/flow_factory/trainers/common/progressive_sampling.py
+  - tests/distributed/test_multiscale_models.py
+  command: [python3, -m, pytest, -q, -s, tests/distributed/test_multiscale_models.py]
+  fixture: Native tiny fixtures for 6 representative model families (SD3.5, FLUX.1, Qwen-Image, Wan2 T2V, Wan2 I2V, LTX-2 T2AV) at B=2 across area, tight_frame, and re_noise_x0 jumps on CUDA.
+  fixture_kind: model_structure
+  qa: Q1
+  backend: cuda
+  topology: {nodes: 1, ranks_per_node: 1, dp_replicate: 1, dp_shard: 1, tp: 1, cp: 1, ep: 1}
+  oracle:
+    kind: numerical
+    reward: none
+    description: Execute B=2 end-to-end progressive sampling with CPU-generator CUDA safety across all 6 representative models and 3 jump modes, verifying finite outputs and geometry closure.
+  artifacts:
+  - tests/distributed/test_multiscale_models.py
+  - tests/distributed/test_flowrdm_backbone_models.py
+  - tests/distributed/test_refl_models.py
+  cost_seconds: 180
+  resources:
+    gpus: 1
+    packages: [pytest, torch, accelerate, diffusers, transformers, peft, numpy, av, tokenizers, Pillow]
+    environment: {OMP_NUM_THREADS: '1', TOKENIZERS_PARALLELISM: 'false'}
+    model_paths: []
