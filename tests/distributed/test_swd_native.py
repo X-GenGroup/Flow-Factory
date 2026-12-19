@@ -176,6 +176,7 @@ def _make_swd_config(
                     },
                 ],
                 "ema_decay": ema_decay,
+                "ema_update_interval": 1,
                 "seed": 321,
             },
             "parallelism": (
