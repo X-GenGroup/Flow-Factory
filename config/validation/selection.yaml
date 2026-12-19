@@ -68,6 +68,17 @@ owners:
     requires: [algorithm.flowrdm.contracts, algorithm.flowrdm.native, algorithm.flowrdm.av_stream,
                optimization.full_output_backward]
     reason: Verify the frozen endpoint gradient, per-replica bandwidth state, prepared replay and asynchronous joint AV.
+  - paths: [src/flow_factory/hparams/training_args/_backbone_taps.py,
+            src/flow_factory/trainers/distillation/feature_matching.py,
+            tests/trainers/test_backbone_taps_and_mmd.py]
+    requires: [algorithm.backbone_taps.contracts, algorithm.flowrdm.contracts]
+    reason: Shared tap configuration and patch MMD kernels have exact CPU analytical and tiled-memory controls.
+  - paths: [src/flow_factory/trainers/common/backbone_taps.py,
+            src/flow_factory/trainers/common/__init__.py,
+            tests/distributed/test_backbone_taps_parity.py]
+    requires: [algorithm.backbone_taps.contracts, algorithm.backbone_taps.parity,
+               algorithm.flowrdm.contracts, algorithm.flowrdm.native]
+    reason: Shared differentiable backbone capture owns TP/SP/CP replicated-consumer gather semantics and unified activation-checkpointing pause/restore across FlowRDM and distillation trainers.
   - paths: [src/flow_factory/trainers/rl/velocity_replay.py]
     requires: [algorithm.art.contracts, algorithm.art.flux_lifecycle, algorithm.art.wan_composition, algorithm.art.av_stream]
     reason: The shared replay loop also owns the previous ART execution contract.
@@ -2473,3 +2484,24 @@ focused_owners:
     - model.sensenova.cp_math
     - model.sensenova.sp_output_reference
     reason: Pointwise gather retains native head derivative/row ownership and prepared composition.
+  - paths:
+    - src/flow_factory/models/parallelism/collectives.py
+    symbols:
+    - _GatherReplicatedTokens
+    - _GatherReplicatedTokens.forward
+    - _GatherReplicatedTokens.backward
+    - _ScaleBackwardGradient
+    - _ScaleBackwardGradient.forward
+    - _ScaleBackwardGradient.backward
+    - all_reduce_input_gradient
+    - scale_backward_gradient
+    - gather_replicated_tokens
+    - <parallel_imports>
+    - <definition_order>
+    requires:
+    - parallel.import_contracts
+    - algorithm.backbone_taps.contracts
+    - algorithm.backbone_taps.parity
+    - algorithm.flowrdm.contracts
+    - algorithm.flowrdm.native
+    reason: Replicated-consumer gather and CP input-gradient collectives serve backbone_taps and FlowRDM without altering existing TP/SP region operators.

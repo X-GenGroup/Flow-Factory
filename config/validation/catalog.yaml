@@ -19333,3 +19333,58 @@ cases:
     packages: [torch, pytest, diffusers, transformers, accelerate, peft, datasets, pillow, numpy, tokenizers]
     environment: {OMP_NUM_THREADS: '1', TOKENIZERS_PARALLELISM: 'false'}
     model_paths: []
+- id: backbone-taps-mmd-contracts
+  covers: [algorithm.backbone_taps.contracts]
+  facets: [objective, distributed, runtime_state]
+  owners:
+  - src/flow_factory/hparams/training_args/_backbone_taps.py
+  - src/flow_factory/trainers/common/backbone_taps.py
+  - src/flow_factory/trainers/distillation/feature_matching.py
+  command: [python3, -m, pytest, -q, tests/trainers/test_backbone_taps_and_mmd.py]
+  fixture: Synthetic role-aware adapters, masked token clouds, tiled RBF MMD and activation checkpointing wrappers.
+  fixture_kind: synthetic
+  qa: Q0
+  backend: cpu
+  topology: {nodes: 1, ranks_per_node: 1, dp_replicate: 1, dp_shard: 1, tp: 1, cp: 1, ep: 1}
+  oracle:
+    kind: numerical
+    reward: none
+    description: Verify differentiable hook capture, activation-checkpointing pause/restore across native, FSDP2 CheckpointWrapper and H3 paths, and exact linear/RBF (including tiled) patch MMD values and gradients.
+  artifacts:
+  - tests/trainers/test_backbone_taps_and_mmd.py
+  cost_seconds: 15
+  resources:
+    gpus: 0
+    packages: [pytest, torch, accelerate, diffusers, transformers, peft, numpy]
+    environment: {OMP_NUM_THREADS: '1', TOKENIZERS_PARALLELISM: 'false'}
+    model_paths: []
+- id: backbone-taps-parity-native
+  covers: [algorithm.backbone_taps.parity]
+  facets: [objective, parity, distributed, runtime_state]
+  owners:
+  - src/flow_factory/trainers/common/backbone_taps.py
+  - src/flow_factory/trainers/distillation/feature_matching.py
+  - src/flow_factory/models/parallelism/collectives.py
+  command: [python3, -m, pytest, -q, -s, tests/distributed/test_backbone_taps_parity.py]
+  fixture: Native SD3.5 LoRA under DP=2 vs FSDP2 TP=2 x SP x CP=2 x DP=2 with and without FSDP2 activation checkpointing.
+  fixture_kind: model_structure
+  qa: Q2
+  backend: fsdp2
+  execution_scope: model_probe
+  execution_capability: sd35-tp-ulysses-fp32-probe-v1
+  topology: {nodes: 1, ranks_per_node: 8, dp_replicate: 1, dp_shard: 2, tp: 2, cp: 2, ep: 1}
+  oracle:
+    kind: numerical
+    reward: none
+    description: Match unnormalized linear and RBF patch_mmd_loss values, input gradients and LoRA parameter gradients against DP=2 control, including FSDP2 CheckpointWrapper pause and restore.
+  artifacts:
+  - tests/distributed/conftest.py
+  - tests/distributed/sd35_cp_fixture.py
+  - tests/distributed/test_backbone_taps_parity.py
+  - tests/distributed/test_model_preparation.py
+  cost_seconds: 180
+  resources:
+    gpus: 8
+    packages: [pytest, torch, accelerate, diffusers, transformers, peft, numpy, tokenizers, Pillow]
+    environment: {OMP_NUM_THREADS: '1', TOKENIZERS_PARALLELISM: 'false'}
+    model_paths: []

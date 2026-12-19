@@ -34,7 +34,10 @@ from flow_factory.models.backbone_features import (
     StreamSpec,
     select_output_tensor,
 )
-from flow_factory.models.parallelism.collectives import gather_tokens
+from flow_factory.models.parallelism.collectives import (
+    all_reduce_input_gradient,
+    gather_replicated_tokens,
+)
 from flow_factory.samples import LatentState
 from flow_factory.trainers.rl.flowrdm import backbone
 from flow_factory.trainers.rl.flowrdm.objective import normalize_direction
@@ -101,10 +104,12 @@ def _worker(rank, store_path, result_dir, _options):
         state = LatentState({"video": video, "audio": audio})
 
         def feature_pass(_trainer, _samples, leaf_state, _sigma, group_taps, **_kwargs):
-            local_video = leaf_state.components["video"].chunk(2, dim=1)[rank]
-            local_audio = leaf_state.components["audio"].chunk(2, dim=1)[rank]
-            gathered_video = gather_tokens(local_video, mesh, dim=1)
-            gathered_audio = gather_tokens(local_audio, mesh, dim=1)
+            full_video = all_reduce_input_gradient(leaf_state.components["video"], mesh)
+            full_audio = all_reduce_input_gradient(leaf_state.components["audio"], mesh)
+            local_video = full_video.chunk(2, dim=1)[rank]
+            local_audio = full_audio.chunk(2, dim=1)[rank]
+            gathered_video = gather_replicated_tokens(local_video, mesh, dim=1)
+            gathered_audio = gather_replicated_tokens(local_audio, mesh, dim=1)
             return {
                 tap.name: gathered_video * (tap.block_index + 1)
                 + gathered_audio * (tap.block_index + 3)
