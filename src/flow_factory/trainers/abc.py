@@ -1564,6 +1564,15 @@ class BaseTrainer(MultiRoleCheckpointingMixin, MultiRoleBackendValidationMixin, 
                     f"auxiliary module {name!r} targets undeclared role {spec.role_name!r}; "
                     f"declared trainable roles are {sorted(required_roles)}"
                 )
+        resume_path = getattr(self.adapter.model_args, "resume_path", None)
+        resume_type = getattr(self.adapter.model_args, "resume_type", None)
+        if resume_path and resume_type != "state":
+            aux_dir = os.path.join(resume_path, "auxiliary")
+            for name, spec in specs.items():
+                aux_file = os.path.join(aux_dir, f"{name}.pt")
+                if os.path.isfile(aux_file):
+                    aux_state = torch.load(aux_file, map_location="cpu", weights_only=True)
+                    spec.module.load_state_dict(aux_state, strict=True)
         self.model_preparation.register_auxiliary_modules(specs)
 
     def get_auxiliary_module(self, name: str) -> AuxiliaryModuleProxy:
@@ -3825,14 +3834,51 @@ class BaseTrainer(MultiRoleCheckpointingMixin, MultiRoleBackendValidationMixin, 
         )
         self.accelerator.wait_for_everyone()
 
+    def _save_auxiliary_model_weights(self, save_directory: str) -> None:
+        """Persist algorithm-owned auxiliary heads alongside resumable model-only checkpoints."""
+        prep = getattr(self, "model_preparation", None)
+        proxies = prep.auxiliary_proxies if prep is not None else {}
+        if not proxies:
+            return
+        from ..models.model_bundle import auxiliary_member_key
+
+        if self.model_bundle is not None:
+            full_state = self.accelerator.get_state_dict(self.model_bundle)
+        else:
+            full_state = {}
+        if not self.accelerator.is_main_process:
+            return
+        aux_dir = os.path.join(save_directory, "auxiliary")
+        os.makedirs(aux_dir, exist_ok=True)
+        for name, proxy in proxies.items():
+            member_key = auxiliary_member_key(name)
+            prefix = f"members.{member_key}."
+            extracted = {
+                k[len(prefix) :]: v.detach().cpu()
+                for k, v in full_state.items()
+                if k.startswith(prefix)
+            }
+            if not extracted:
+                extracted = {k: v.detach().cpu() for k, v in proxy.inner.state_dict().items()}
+            torch.save(extracted, os.path.join(aux_dir, f"{name}.pt"))
+
+    def export_student_checkpoint(self, save_directory: str) -> None:
+        """Export pure inference-only student weights (no training roles or auxiliary heads)."""
+        self.adapter.save_checkpoint(
+            save_directory=save_directory,
+            model_only=True,
+            include_training_roles=False,
+        )
+        self.accelerator.wait_for_everyone()
+
     def save_checkpoint(self, save_directory: str, epoch: Optional[int] = None) -> bool:
         """Save trainer state to a specific path.
 
         A periodic checkpoint exists to be resumed from, so it carries the
-        training-only roles too. A multi-role run that saved just its generator would
-        come back with a freshly initialized fake score and keep training happily
-        against the wrong critic. All checkpoint kinds require a completed optimizer
-        update, independently of the backend and acquisition counter.
+        training-only roles and any algorithm-owned auxiliary heads too. For a
+        pure inference-only student export without critic/auxiliary weights, call
+        :meth:`export_student_checkpoint`. All checkpoint kinds require a completed
+        optimizer update, independently of the backend and acquisition counter.
 
         Returns:
             Whether a checkpoint was saved. False means no optimizer update has
@@ -3849,6 +3895,7 @@ class BaseTrainer(MultiRoleCheckpointingMixin, MultiRoleBackendValidationMixin, 
                 model_only=True,
                 include_training_roles=True,
             )
+            self._save_auxiliary_model_weights(save_directory)
         else:
             self._save_exact_training_state(save_directory)
 
