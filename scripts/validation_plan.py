@@ -140,7 +140,13 @@ def package_version_only(before: str | None, after: str | None) -> bool:
         return False
 
 
-def infer_requirements(scope: dict, policy: dict, symbols: dict[str, list[str]]) -> dict:
+def infer_requirements(
+    scope: dict,
+    policy: dict,
+    symbols: dict[str, list[str]],
+    *,
+    base_policy: dict | None = None,
+) -> dict:
     """Retain uncovered owners and mandatory interactions before optimizing test cost."""
     reasons: dict[str, list[str]] = {}
     mandatory: dict[str, list[str]] = {}
@@ -195,6 +201,10 @@ def infer_requirements(scope: dict, policy: dict, symbols: dict[str, list[str]])
             continue
         reached = False
         path_rules = [rule for rule in policy["owners"] if matches(path, rule["paths"])]
+        if not path_rules and base_policy is not None and path in scope.get("deleted_paths", ()):
+            path_rules = [
+                rule for rule in base_policy.get("owners", []) if matches(path, rule["paths"])
+            ]
         if path in scope.get("isolated_test_paths", []):
             path_rules = [rule for rule in path_rules if rule.get("catalog_test_owner")]
         mapped_symbols = set()
@@ -327,6 +337,11 @@ def classify_snapshot(snapshot: dict, rules: dict) -> tuple[dict, dict]:
         else []
     )
     scope["uninspected"] = snapshot["uninspected"]
+    scope["deleted_paths"] = sorted(
+        path
+        for path, (before, after) in snapshot["pairs"].items()
+        if before is not None and after is None
+    )
     symbols = {
         path: changed_symbols(*pair)
         for path, pair in snapshot["pairs"].items()
@@ -335,7 +350,14 @@ def classify_snapshot(snapshot: dict, rules: dict) -> tuple[dict, dict]:
     return scope, symbols
 
 
-def requirements_for(scope: dict, symbols: dict, catalog: dict, policy: dict) -> dict:
+def requirements_for(
+    scope: dict,
+    symbols: dict,
+    catalog: dict,
+    policy: dict,
+    *,
+    base_policy: dict | None = None,
+) -> dict:
     """Use identical owner and catalog rules for executable plans and historical analysis."""
     policy = copy.deepcopy(policy)
     # Reviewed leaf-helper consumers complement symbol-partitioned source owners.
@@ -387,7 +409,7 @@ def requirements_for(scope: dict, symbols: dict, catalog: dict, policy: dict) ->
                     "catalog_test_owner": True,
                 }
             )
-    requirements = infer_requirements(scope, policy, symbols)
+    requirements = infer_requirements(scope, policy, symbols, base_policy=base_policy)
     for generic in ("parallel.tp_parity", "parallel.sp_parity"):
         if generic in requirements["obligations"]:
             for case in catalog["cases"]:
@@ -510,7 +532,14 @@ def generate(root: Path, base: str, head: str, additions: list[str], extra: list
     validation_catalog.validate_catalog(catalog, root=root, source=source)
     if policy.get("change_aware_routing", False):
         refine_routing(snapshot, scope, symbols, rules, source, policy)
-    requirements = requirements_for(scope, symbols, catalog, policy)
+    base_policy = None
+    if (
+        scope.get("deleted_paths")
+        and agent_diff.source(root, snapshot["base_commit"], POLICY, agent_diff.MAX_SOURCE_BYTES)
+        is not None
+    ):
+        base_policy = read_yaml(root, snapshot["base_commit"], POLICY)
+    requirements = requirements_for(scope, symbols, catalog, policy, base_policy=base_policy)
     for obligation in extra:
         requirements["obligations"].setdefault(obligation, []).append(
             "Explicit reviewer obligation."

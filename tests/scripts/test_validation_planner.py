@@ -4766,3 +4766,41 @@ def test_flowrdm_backbone_focus_preserves_model_fallback():
     scope["semantic_symbols"] = {path: [*declarations, "Flux1Adapter.forward"]}
     mixed = planner.infer_requirements(scope, policy, {})["obligations"]
     assert "parallel.flux_tp_cp.dppo_lora" in mixed
+
+
+def test_deleted_or_relocated_owner_resolves_from_base_policy():
+    old_path = "src/flow_factory/trainers/distillation/legacy_module.py"
+    new_path = "src/flow_factory/trainers/common/legacy_module.py"
+    base_policy = {
+        "static_paths": [],
+        "owners": [
+            {
+                "paths": [old_path],
+                "requires": ["algorithm.example.contracts"],
+                "reason": "base owner",
+            }
+        ],
+        "interactions": [],
+    }
+    head_policy = {
+        "static_paths": [],
+        "owners": [
+            {
+                "paths": [new_path],
+                "requires": ["algorithm.example.contracts"],
+                "reason": "head owner",
+            }
+        ],
+        "interactions": [],
+    }
+    scope = {
+        "paths": [old_path, new_path],
+        "deleted_paths": [old_path],
+        "scope_complete": True,
+        "facets": [],
+    }
+    obligations = planner.infer_requirements(scope, head_policy, {}, base_policy=base_policy)[
+        "obligations"
+    ]
+    assert "algorithm.example.contracts" in obligations
+    assert f"review.owner:{old_path}" not in obligations

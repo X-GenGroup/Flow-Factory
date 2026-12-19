@@ -850,7 +850,7 @@ def run_role_phase(
     """
     if not work_items:
         raise ValueError(f"{role_name} phase expected at least one work item, received none")
-    from .gan_head import freeze_role_parameters
+    from ..common.gan_head import freeze_role_parameters
 
     role_state = trainer.role_optimization.roles[role_name]
     prev_step = getattr(role_state, "step", 0)

@@ -151,7 +151,7 @@ def _probe_taps_and_mmd(trainer, *, expect_checkpoint_wrappers: bool):
         build_device_batch,
         capture_backbone_features,
     )
-    from flow_factory.trainers.distillation.feature_matching import multi_tap_patch_mmd_loss
+    from flow_factory.trainers.common.feature_matching import multi_tap_patch_mmd_loss
     from flow_factory.utils.noise_schedule import TIMESTEP_MAX
 
     # Give LoRA B matrices nonzero deterministic weights so both lora_A and lora_B carry

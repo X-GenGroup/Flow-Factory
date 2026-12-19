@@ -40,12 +40,12 @@ from flow_factory.models.model_bundle import (
 from flow_factory.models.variants import ComponentVariantRegistry, ComponentVariantSpec
 from flow_factory.optimizer import CompositeOptimizer
 from flow_factory.trainers.abc import BaseTrainer
-from flow_factory.trainers.common.model_preparation import ModelPreparation
-from flow_factory.trainers.distillation.gan_head import (
+from flow_factory.trainers.common.gan_head import (
     FeatureDiscriminatorHead,
     adversarial_discriminator_loss,
     adversarial_generator_loss,
 )
+from flow_factory.trainers.common.model_preparation import ModelPreparation
 from flow_factory.trainers.role_optimization import RolePhase, RoleUpdatePlan
 
 
@@ -388,7 +388,7 @@ def test_feature_discriminator_head_cp_gradient_scaling():
 
 
 def test_freeze_role_parameters_covers_zero2_live_backbone_and_aux_views():
-    from flow_factory.trainers.distillation.gan_head import freeze_role_parameters
+    from flow_factory.trainers.common.gan_head import freeze_role_parameters
 
     disc = FeatureDiscriminatorHead(in_dim=8, hidden_dim=12, num_layers=2)
     trainer = _wire_trainer(

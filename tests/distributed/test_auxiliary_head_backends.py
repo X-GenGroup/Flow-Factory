@@ -48,14 +48,14 @@ from flow_factory.models.model_bundle import AuxiliaryModuleSpec, composed_forwa
 from flow_factory.samples import BaseSample, ComponentTimes, LatentState, StackedSampleBatch
 from flow_factory.trainers.abc import BaseTrainer
 from flow_factory.trainers.common.backbone_taps import capture_backbone_features
-from flow_factory.trainers.common.model_preparation import ModelPreparation
-from flow_factory.trainers.common.runtime_identity import _optimizer_schema, _parameter_schema
-from flow_factory.trainers.distillation.gan_head import (
+from flow_factory.trainers.common.gan_head import (
     FeatureDiscriminatorHead,
     adversarial_discriminator_loss,
     adversarial_generator_loss,
     freeze_role_parameters,
 )
+from flow_factory.trainers.common.model_preparation import ModelPreparation
+from flow_factory.trainers.common.runtime_identity import _optimizer_schema, _parameter_schema
 from flow_factory.trainers.loader import Accelerator
 from flow_factory.trainers.role_optimization import RolePhase, RoleUpdatePlan
 
