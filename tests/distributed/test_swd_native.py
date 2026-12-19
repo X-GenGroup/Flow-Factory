@@ -354,10 +354,15 @@ def _worker(rank, store_path, result_dir, options):
             ), f"expected ema_wrapper.num_updates > 0, got {getattr(ema_wrapper, 'num_updates', 0)}"
             torch.save(final_snap, work_dir / f"base_final_rank_{rank}.pt")
 
-            # Verify save_checkpoint(save_model_only=True) saves auxiliary/discriminator.pt,
+            # Verify save_checkpoint() with save_model_only=True saves auxiliary/discriminator.pt,
             # while export_student_checkpoint() exports ONLY student weights (zero roles/aux).
             model_only_dir = work_dir / "model_only_ckpt"
-            trainer.save_checkpoint(save_directory=str(model_only_dir), save_model_only=True)
+            orig_save_model_only = trainer.log_args.save_model_only
+            trainer.log_args.save_model_only = True
+            try:
+                assert trainer.save_checkpoint(save_directory=str(model_only_dir))
+            finally:
+                trainer.log_args.save_model_only = orig_save_model_only
             export_dir = work_dir / "student_export"
             trainer.export_student_checkpoint(save_directory=str(export_dir))
             trainer.accelerator.wait_for_everyone()

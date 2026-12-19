@@ -224,6 +224,7 @@ def test_swd_first_principles_contracts_vjp_ema_optimizer_defaults_taps_and_vali
         resolve_backbone_taps,
         select_output_tensor,
     )
+    from flow_factory.models.multiscale import ScaleGeometry
     from flow_factory.samples import BaseSample, ComponentTimes, LatentState, StackedSampleBatch
     from flow_factory.trainers.distillation.swd import (
         _SwDWorkItem,
@@ -453,6 +454,7 @@ def test_swd_first_principles_contracts_vjp_ema_optimizer_defaults_taps_and_vali
     sbatch = StackedSampleBatch([BaseSample(height=64, width=64) for _ in range(2)])
     noised_gen = LatentState({"latent": x_in @ w_gen})
     item = _SwDWorkItem(
+        stage_geometry=ScaleGeometry(64, 64),
         stage_batch=sbatch,
         conditioned_anchor=None,
         student_input=LatentState({"latent": x_in}),
@@ -688,16 +690,18 @@ def test_swd_p0_fixes_conditioned_coords_cfg_ema_ttur_overflow_nested_nosync_and
     from contextlib import contextmanager
     from types import SimpleNamespace
 
-    from flow_factory.samples import LatentState
+    from flow_factory.models.multiscale import ScaleGeometry, default_restore_conditioned_state
+    from flow_factory.samples import BaseSample, LatentState, StackedSampleBatch
     from flow_factory.trainers.distillation import offline_multirole
     from flow_factory.trainers.distillation.offline_multirole import (
         OfflineMultiRoleScheduler,
         OfflineMultiRoleState,
     )
-    from flow_factory.trainers.distillation.swd import _preserve_conditioned_coordinates
 
-    # 1. P0-3: Inactive conditioned coordinates stay exact on student_input, x0_gen, and noised_gen.
-    clean_frame0 = torch.full((1, 2, 1, 4, 4), 7.5)
+    # 1. P0-3: Unified restore helper preserves explicit latent_condition (7.5) over anchor (3.0)
+    #    and falls back to anchor (3.0) when latent_condition is absent.
+    clean_frame0 = torch.full((1, 2, 1, 4, 4), 3.0)
+    explicit_frame0 = torch.full((1, 2, 1, 4, 4), 7.5)
     noisy_video = torch.randn(1, 2, 3, 4, 4)
     mask = torch.ones((1, 1, 3, 4, 4), dtype=torch.bool)
     mask[:, :, :1] = False
@@ -705,19 +709,36 @@ def test_swd_p0_fixes_conditioned_coords_cfg_ema_ttur_overflow_nested_nosync_and
         {"video": torch.cat([clean_frame0, torch.zeros(1, 2, 2, 4, 4)], dim=2)},
         active_masks={"video": mask},
     )
-    preserved = _preserve_conditioned_coordinates(
-        LatentState({"video": noisy_video}, active_masks={"video": mask}), anchor
+    batch_no_cond = StackedSampleBatch([BaseSample(height=64, width=64)])
+    preserved_anchor = default_restore_conditioned_state(
+        None,
+        LatentState({"video": noisy_video}, active_masks={"video": mask}),
+        batch_no_cond,
+        ScaleGeometry(64, 64),
+        anchor_state=anchor,
     )
     torch.testing.assert_close(
-        preserved.components["video"][:, :, :1], clean_frame0, atol=0.0, rtol=0.0
+        preserved_anchor.components["video"][:, :, :1], clean_frame0, atol=0.0, rtol=0.0
+    )
+    batch_with_cond = StackedSampleBatch([BaseSample(height=64, width=64)])
+    batch_with_cond["latent_condition"] = explicit_frame0
+    preserved_explicit = default_restore_conditioned_state(
+        None,
+        LatentState({"video": noisy_video}, active_masks={"video": mask}),
+        batch_with_cond,
+        ScaleGeometry(64, 64),
+        anchor_state=anchor,
     )
     torch.testing.assert_close(
-        preserved.components["video"][:, :, 1:], noisy_video[:, :, 1:], atol=0.0, rtol=0.0
+        preserved_explicit.components["video"][:, :, :1], explicit_frame0, atol=0.0, rtol=0.0
+    )
+    torch.testing.assert_close(
+        preserved_explicit.components["video"][:, :, 1:], noisy_video[:, :, 1:], atol=0.0, rtol=0.0
     )
 
-    # 2. P0-5: Pure real-role MMD ignores teacher_guidance_scale in preprocess_guidance_scale;
-    #    fake_guidance_scale > 1.0 fails fast with GAN or fake-role MMD; single-pass tap kwargs
-    #    preserve Z-Image guidance_scale=0.0.
+    # 2. P0-5: Pure real-role MMD ignores teacher_guidance_scale in preprocess_guidance_scale
+    #    (returning 1.0 normally and 0.0 for Z-Image guidance_scale=0.0); rejects layer_norm=True;
+    #    fake_guidance_scale > 1.0 fails fast with GAN or fake-role MMD on true-CFG adapters.
     args_pure_mmd = SwDTrainingArguments(
         dmd_loss_weight=0.0,
         mmd_loss_weight=1.0,
@@ -731,6 +752,25 @@ def test_swd_p0_fixes_conditioned_coords_cfg_ema_ttur_overflow_nested_nosync_and
         ),
     )
     assert args_pure_mmd.get_preprocess_guidance_scale() == 1.0
+    args_z_mmd = SwDTrainingArguments(
+        dmd_loss_weight=0.0,
+        mmd_loss_weight=1.0,
+        gan_loss_weight=0.0,
+        mmd_feature_role="real",
+        mmd_taps=({"stream": "image", "depth": 0.5},),
+        guidance_scale=0.0,
+        scale_schedule=(
+            {"height": 64, "width": 64, "sigma_start": 1.0, "sigma_end": 0.5, "num_steps": 1},
+            {"height": 128, "width": 128, "sigma_start": 0.5, "sigma_end": 0.0, "num_steps": 1},
+        ),
+    )
+    assert args_z_mmd.get_preprocess_guidance_scale() == 0.0
+    with pytest.raises(ValueError, match="layer_norm=False"):
+        SwDTrainingArguments(
+            dmd_loss_weight=0.0,
+            mmd_loss_weight=1.0,
+            mmd_taps=({"stream": "image", "depth": 0.5, "layer_norm": True},),
+        )
 
     with pytest.raises(ValueError, match="fake_guidance_scale > 1.0"):
         Arguments.from_dict(

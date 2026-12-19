@@ -323,11 +323,17 @@ class SwDTrainingArguments(TrainingArguments):
                         f"{field_label}[{idx}] must not set explicit sigma={tap.sigma!r}; "
                         "SwD draws probe sigma from train.perturbation_timestep_range"
                     )
-                if tap.pool != "none" or tap.grid is not None or tap.token_limit is not None:
+                if (
+                    tap.pool != "none"
+                    or tap.grid is not None
+                    or tap.token_limit is not None
+                    or tap.layer_norm
+                ):
                     raise ValueError(
                         f"{field_label}[{idx}] must use raw token capture (pool='none', "
-                        f"grid=None, token_limit=None), received pool={tap.pool!r}, "
-                        f"grid={tap.grid!r}, token_limit={tap.token_limit!r}"
+                        f"grid=None, token_limit=None, layer_norm=False), received pool={tap.pool!r}, "
+                        f"grid={tap.grid!r}, token_limit={tap.token_limit!r}, "
+                        f"layer_norm={tap.layer_norm!r}"
                     )
                 if field_label == "train.gan_taps" and tap.weight != 1.0:
                     raise ValueError(
@@ -425,7 +431,7 @@ class SwDTrainingArguments(TrainingArguments):
         )
 
     def get_preprocess_guidance_scale(self) -> float:
-        scales = [1.0]
+        scales = [min(1.0, float(self.guidance_scale))]
         if self.dmd_loss_weight > 0.0:
             scales.append(self.get_teacher_guidance_scale())
         if self.uses_fake_role:

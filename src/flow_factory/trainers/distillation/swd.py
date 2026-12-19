@@ -36,6 +36,7 @@ from ...models.multiscale import (
     ScaleSchedule,
     randn_for_generator,
     resample_spatial_grid,
+    resolve_effective_schedule_for_batch,
     resolve_schedule_for_adapter,
 )
 from ...samples import BaseSample, ComponentTimes, LatentState, StackedSampleBatch
@@ -58,6 +59,8 @@ from ..common.offline_multiscale import (
     synchronize_multiscale_stage,
 )
 from ..common.progressive_sampling import (
+    _has_inactive_coordinates,
+    _restore_conditioned,
     progressive_sample_latents,
     run_progressive_sample_batch,
 )
@@ -92,6 +95,7 @@ def infer_tap_channel_dim(adapter: Any, taps: Sequence[ResolvedBackboneTap]) -> 
 class _SwDWorkItem:
     """Pre-encoded, deterministic stage work item shared by fake and generator phases."""
 
+    stage_geometry: ScaleGeometry
     stage_batch: StackedSampleBatch
     conditioned_anchor: Optional[LatentState]
     student_input: LatentState
@@ -99,32 +103,6 @@ class _SwDWorkItem:
     probe_times: ComponentTimes
     probe_noise: LatentState
     noised_real: LatentState
-
-
-def _has_inactive_coordinates(state: LatentState) -> bool:
-    if state.active_masks is None:
-        return False
-    return any(
-        not bool(mask.to(dtype=torch.bool).all().item()) for mask in state.active_masks.values()
-    )
-
-
-def _preserve_conditioned_coordinates(
-    state: LatentState,
-    anchor: Optional[LatentState],
-) -> LatentState:
-    """Restore clean conditioned coordinates wherever ``state.active_masks == False``."""
-    if anchor is None or state.active_masks is None:
-        return state
-    restored: dict[str, torch.Tensor] = {}
-    for comp, tensor in state.components.items():
-        if comp in state.active_masks and comp in anchor.components:
-            mask = state.active_masks[comp].to(device=tensor.device, dtype=torch.bool)
-            clean_val = anchor.components[comp].to(device=tensor.device, dtype=tensor.dtype)
-            restored[comp] = torch.where(mask, tensor, clean_val)
-        else:
-            restored[comp] = tensor
-    return LatentState(restored, active_masks=state.active_masks)
 
 
 def _align_noise_to_state(noise: LatentState, target: LatentState) -> LatentState:
@@ -307,7 +285,9 @@ class SwDTrainer(BaseTrainer):
         condition = resolve_offline_condition(dict(batch.condition), self)
         prepared_condition = self.adapter.prepare_condition_state(condition)
         identity = record_noise_ids(batch.record_ids)
-        schedule = self._resolved_schedule()
+        schedule = resolve_effective_schedule_for_batch(
+            self.adapter, self._resolved_schedule(), prepared_condition
+        )
         surface: MultiScaleSurface = self.adapter.multiscale_surface
         batch_size = len(output.target_media)
         device = self.accelerator.device
@@ -431,11 +411,15 @@ class SwDTrainer(BaseTrainer):
             active_masks=clean_real.active_masks,
         )
         anchor = coarse_upscaled if coarse_upscaled is not None else clean_real
-        student_input = _preserve_conditioned_coordinates(
+        student_input = _restore_conditioned(
+            self.adapter,
+            surface,
             self.adapter.apply_forward_process_noise(
                 anchor, student_times, _align_noise_to_state(student_noise, anchor)
             ).state,
-            conditioned_anchor,
+            stage_batch,
+            stage.geometry,
+            anchor_state=conditioned_anchor,
         )
 
         # Build shared probe timestep & noise for DMD / MMD / GAN matching.
@@ -466,14 +450,19 @@ class SwDTrainer(BaseTrainer):
             },
             active_masks=clean_real.active_masks,
         )
-        noised_real = _preserve_conditioned_coordinates(
+        noised_real = _restore_conditioned(
+            self.adapter,
+            surface,
             self.adapter.apply_forward_process_noise(
                 clean_real, probe_times, _align_noise_to_state(probe_noise, clean_real)
             ).state,
-            conditioned_anchor,
+            stage_batch,
+            stage.geometry,
+            anchor_state=conditioned_anchor,
         )
 
         return _SwDWorkItem(
+            stage_geometry=stage.geometry,
             stage_batch=stage_batch,
             conditioned_anchor=conditioned_anchor,
             student_input=student_input,
@@ -496,7 +485,14 @@ class SwDTrainer(BaseTrainer):
         projected = self.adapter.project_velocity_to_clean_state(
             item.student_input, item.student_times, velocity
         )
-        return _preserve_conditioned_coordinates(projected, item.conditioned_anchor)
+        return _restore_conditioned(
+            self.adapter,
+            self.adapter.multiscale_surface,
+            projected,
+            item.stage_batch,
+            item.stage_geometry,
+            anchor_state=item.conditioned_anchor,
+        )
 
     def _fake_loss(self, item: _SwDWorkItem) -> torch.Tensor:
         with torch.no_grad():
@@ -507,8 +503,13 @@ class SwDTrainer(BaseTrainer):
             item.probe_times,
             _align_noise_to_state(item.probe_noise, x0_gen_detached),
         )
-        noised_gen = _preserve_conditioned_coordinates(
-            noised_gen_obj.state, item.conditioned_anchor
+        noised_gen = _restore_conditioned(
+            self.adapter,
+            self.adapter.multiscale_surface,
+            noised_gen_obj.state,
+            item.stage_batch,
+            item.stage_geometry,
+            anchor_state=item.conditioned_anchor,
         )
         v_target = noised_gen_obj.target_velocity
 
@@ -755,11 +756,15 @@ class SwDTrainer(BaseTrainer):
         args = self.training_args
         cp_size = self._cp_size()
         x0_gen = self._predict_student_x0(item)
-        noised_gen = _preserve_conditioned_coordinates(
+        noised_gen = _restore_conditioned(
+            self.adapter,
+            self.adapter.multiscale_surface,
             self.adapter.apply_forward_process_noise(
                 x0_gen, item.probe_times, _align_noise_to_state(item.probe_noise, x0_gen)
             ).state,
-            item.conditioned_anchor,
+            item.stage_batch,
+            item.stage_geometry,
+            anchor_state=item.conditioned_anchor,
         )
         noised_gen_detached = detach_state(noised_gen)
         fake_kwargs = (
