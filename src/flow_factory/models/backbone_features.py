@@ -297,6 +297,8 @@ class ResolvedBackboneTap:
                 return heads * head_dim
             if isinstance(getattr(cfg, "inner_dim", None), int):
                 return int(cfg.inner_dim)
+            if isinstance(getattr(cfg, "dim", None), int):
+                return int(cfg.dim)
         raise ValueError(
             f"Unable to determine token channel dimension for tap {self.name!r} on "
             f"{type(adapter).__name__} ({type(block).__name__}); declare "
