@@ -45,6 +45,7 @@ _TRAINER_REGISTRY: Dict[str, str] = {
     "tdm": "flow_factory.trainers.distillation.tdm.TDMTrainer",
     "tdm-r1": "flow_factory.trainers.distillation.tdm_r1.TDMR1Trainer",
     "sft": "flow_factory.trainers.offline.sft.SFTTrainer",
+    "pyramid-flow": "flow_factory.trainers.offline.pyramid_flow.PyramidFlowTrainer",
     "offline-dpo": "flow_factory.trainers.offline.offline_dpo.OfflineDPOTrainer",
 }
 

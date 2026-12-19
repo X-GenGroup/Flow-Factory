@@ -1,0 +1,79 @@
+# Multi-scale Pyramid-Flow matching LoRA recipe on LTX-2 joint audio-video generation.
+launcher: "accelerate"
+config_file: "config/deepspeed/deepspeed_zero2.yaml"
+num_processes: 8
+num_machines: 1
+mixed_precision: "bf16"
+
+data:
+  datasets:
+    - name: ltx2_av_demonstrations
+      dataset_dir: "dataset/ltx2_av_sft"
+      train:
+        weight: 1
+  enable_preprocess: true
+  preprocessing_batch_size: 1
+  dataloader_num_workers: 2
+  sampler_type: "auto"
+  cache_dir: "~/.cache/flow_factory/datasets"
+
+model:
+  model_name_or_path: "Lightricks/LTX-2"
+  model_type: "ltx2_t2av"
+  finetune_type: "lora"
+  lora_rank: 32
+  lora_alpha: 64
+  target_components: [transformer]
+  target_modules: "default"
+  resume_path: null
+  resume_type: null
+
+log:
+  run_name: "ltx2_t2av_pyramid_flow_lora"
+  project: "Flow-Factory"
+  logging_backend: "none"
+  save_dir: "saves/"
+  save_freq: 1
+  save_model_only: false
+
+train:
+  trainer_type: "pyramid-flow"
+  max_epochs: 1
+  per_device_batch_size: 1
+  gradient_accumulation_steps: 2
+  transition_mode: "corrected_noise"
+  upsample_mode: "area"
+  stage_encoding_mode: "latent_resample"
+  audio_clock: "auto"
+  condition_dropout: 0.1
+  frame_rate: 24.0
+  scale_schedule:
+    - height: 256
+      width: 384
+      num_frames: 33
+      sigma_start: 1.0
+      sigma_end: 0.5
+      num_steps: 12
+    - height: 512
+      width: 768
+      num_frames: 33
+      sigma_start: "auto"
+      sigma_end: 0.0
+      num_steps: 16
+  ema_decay: 0.0
+  enable_gradient_checkpointing: true
+  seed: 42
+
+scheduler:
+  dynamics_type: "ODE"
+
+eval:
+  eval_freq: 0
+
+optimizers:
+  - name: default
+    learning_rate: 1.0e-5
+    weight_decay: 1.0e-4
+    betas: [0.9, 0.999]
+    eps: 1.0e-8
+    max_grad_norm: 1.0

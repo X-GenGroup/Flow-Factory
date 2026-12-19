@@ -19602,3 +19602,61 @@ cases:
     packages: [pytest, torch, accelerate, diffusers, transformers, peft, numpy, av, tokenizers, Pillow]
     environment: {OMP_NUM_THREADS: '1', TOKENIZERS_PARALLELISM: 'false'}
     model_paths: []
+- id: pyramid-flow-contracts
+  covers: [algorithm.pyramid_flow.contracts]
+  facets: [objective, runtime_state]
+  owners:
+  - src/flow_factory/hparams/training_args/pyramid_flow.py
+  - src/flow_factory/trainers/common/offline_multiscale.py
+  - src/flow_factory/trainers/offline/pyramid_flow.py
+  command: [python3, -m, pytest, -q, tests/trainers/test_pyramid_flow.py]
+  fixture: Synthetic rational 3/2x and 2x schedules, exact ODE endpoint integration, DecodedMediaBatch pixel_encode resizing, masked adapter FM reduction, and audio-video clocks.
+  fixture_kind: synthetic
+  qa: Q0
+  backend: cpu
+  topology: {nodes: 1, ranks_per_node: 1, dp_replicate: 1, dp_shard: 1, tp: 1, cp: 1, ep: 1}
+  oracle:
+    kind: numerical
+    reward: none
+    description: Verify Pyramid-Flow config validation, example YAML parsing, exact straight-line ODE integration across area/tight_frame/area_beta, DecodedMediaBatch pixel_encode, active mask isolation, and AV clocks.
+  artifacts:
+  - examples/pyramid_flow/lora/sd3_5/default.yaml
+  - examples/pyramid_flow/lora/wan2_t2v/default.yaml
+  - examples/pyramid_flow/lora/ltx2_t2av/default.yaml
+  - tests/trainers/test_pyramid_flow.py
+  cost_seconds: 25
+  resources:
+    gpus: 0
+    packages: [pytest, torch, accelerate, diffusers, transformers, peft, numpy, Pillow]
+    environment: {OMP_NUM_THREADS: '1', TOKENIZERS_PARALLELISM: 'false'}
+    model_paths: []
+- id: pyramid-flow-fsdp2-tp-cp
+  covers: [algorithm.pyramid_flow.fsdp2_tp_cp]
+  facets: [objective, parity, distributed, checkpoint, runtime_state]
+  owners:
+  - src/flow_factory/trainers/common/offline_multiscale.py
+  - src/flow_factory/trainers/offline/pyramid_flow.py
+  - tests/distributed/test_pyramid_flow_native.py
+  command: [python3, -m, pytest, -q, -s, tests/distributed/test_pyramid_flow_native.py]
+  fixture: Native SD3.5 offline demonstration dataset under 8-GPU FSDP2 TP=2 x SP x CP=2 x DP=2 training (latent_resample + pixel_encode), exact-state resume, and progressive sampling.
+  fixture_kind: model_structure
+  qa: Q2
+  backend: fsdp2
+  execution_scope: model_probe
+  execution_capability: sd35-tp-ulysses-fp32-probe-v1
+  topology: {nodes: 1, ranks_per_node: 8, dp_replicate: 1, dp_shard: 2, tp: 2, cp: 2, ep: 1}
+  oracle:
+    kind: numerical
+    reward: none
+    description: Verify 8-GPU FSDP2 TP=2xSPxCP=2xDP=2 training updates, nonzero gradient norms, exact checkpoint-1 resume parity, dual-stage pixel_encode, and progressive sampling output.
+  artifacts:
+  - tests/distributed/conftest.py
+  - tests/distributed/sd35_cp_fixture.py
+  - tests/distributed/test_model_preparation.py
+  - tests/distributed/test_pyramid_flow_native.py
+  cost_seconds: 240
+  resources:
+    gpus: 8
+    packages: [pytest, torch, accelerate, diffusers, transformers, peft, numpy, tokenizers, Pillow]
+    environment: {OMP_NUM_THREADS: '1', TOKENIZERS_PARALLELISM: 'false'}
+    model_paths: []

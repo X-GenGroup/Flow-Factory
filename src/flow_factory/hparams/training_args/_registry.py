@@ -35,6 +35,7 @@ from .itdm import ITDMTrainingArguments
 from .nft import NFTTrainingArguments
 from .offline_dpo import OfflineDPOTrainingArguments
 from .opd import DiffusionOPDTrainingArguments
+from .pyramid_flow import PyramidFlowTrainingArguments
 from .refl import ReFLTrainingArguments
 from .sft import SFTTrainingArguments
 from .tdm import TDMTrainingArguments
@@ -64,6 +65,7 @@ _TRAINING_ARGS_REGISTRY: Dict[str, Type[TrainingArguments]] = {
     "tdm-r1": TDMR1TrainingArguments,
     "diffusion-opd": DiffusionOPDTrainingArguments,
     "sft": SFTTrainingArguments,
+    "pyramid-flow": PyramidFlowTrainingArguments,
     "offline-dpo": OfflineDPOTrainingArguments,
 }
 
