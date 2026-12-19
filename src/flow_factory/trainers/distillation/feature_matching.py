@@ -189,16 +189,9 @@ def _tiled_rbf_kernel_sum(
     ``O(B * (L_a + L_b) * D + B * chunk_size^2)`` memory with identical values and gradients.
     """
     l_a, l_b = a.shape[1], b.shape[1]
-    if chunk_size is None or (l_a <= chunk_size and l_b <= chunk_size):
-        k = torch.exp(-_pairwise_sq_dist(a, b) * inv_two_sigma_sq)
-        mask = m_a.unsqueeze(2) * m_b.unsqueeze(1)
-        if exclude_diagonal:
-            eye = torch.eye(l_a, dtype=torch.float32, device=a.device).unsqueeze(0)
-            mask = mask * (1.0 - eye)
-        return (k * mask).sum(dim=(1, 2))
-
+    effective_chunk = max(l_a, l_b, 1) if chunk_size is None else int(chunk_size)
     return _TiledRbfKernelSumFn.apply(
-        a, m_a, b, m_b, inv_two_sigma_sq, chunk_size, exclude_diagonal
+        a, m_a, b, m_b, inv_two_sigma_sq, effective_chunk, exclude_diagonal
     )
 
 

@@ -867,6 +867,15 @@ def test_tiled_rbf_mmd_has_exact_gradients_and_linear_saved_memory():
     )
     (g_d,) = torch.autograd.grad(l_d, y_d)
     with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
+        y_d_bf = y_base.clone().requires_grad_(True)
+        l_d_bf = patch_mmd_loss(
+            CapturedTokens(tokens=x_ac),
+            CapturedTokens(tokens=y_d_bf),
+            kernel="rbf",
+            rbf_sigma=1.0,
+            chunk_size=None,
+        )
+        (g_d_bf,) = torch.autograd.grad(l_d_bf, y_d_bf)
         l_t = patch_mmd_loss(
             CapturedTokens(tokens=x_ac),
             CapturedTokens(tokens=y_t),
@@ -875,6 +884,8 @@ def test_tiled_rbf_mmd_has_exact_gradients_and_linear_saved_memory():
             chunk_size=4,
         )
         (g_t,) = torch.autograd.grad(l_t, y_t)
+    torch.testing.assert_close(l_d_bf, l_d, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(g_d_bf, g_d, atol=1e-5, rtol=1e-5)
     torch.testing.assert_close(l_t, l_d, atol=1e-5, rtol=1e-5)
     torch.testing.assert_close(g_t, g_d, atol=1e-5, rtol=1e-5)
 
