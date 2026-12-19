@@ -617,3 +617,37 @@ def test_swd_sample_batch_assigns_canonical_video_field_and_clears_image(monkeyp
     assert isinstance(sample.video, torch.Tensor)
     assert tuple(sample.video.shape) == (9, 3, 480, 832)
     assert float(sample.video.mean().item()) == pytest.approx(0.6)
+
+
+def test_swd_pause_checkpointing_for_taps_preserves_nonreentrant_and_pauses_reentrant():
+    """SwD preserves non-reentrant activation checkpointing and only pauses reentrant wrappers."""
+    from types import SimpleNamespace
+
+    from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
+        CheckpointImpl,
+        checkpoint_wrapper,
+    )
+
+    trainer = object.__new__(SwDTrainer)
+    trainer.adapter = SimpleNamespace()
+    trainer.model_bundle = None
+
+    def _tap(blocks):
+        return SimpleNamespace(
+            config=SimpleNamespace(sigma=None),
+            stack_spec=SimpleNamespace(resolve_blocks=lambda _adapter, _sigma: blocks),
+        )
+
+    # Plain Diffusers / PyTorch non-reentrant blocks do NOT pause activation checkpointing.
+    plain = torch.nn.Linear(8, 8)
+    no_re = checkpoint_wrapper(torch.nn.Linear(8, 8), checkpoint_impl=CheckpointImpl.NO_REENTRANT)
+    assert trainer._pause_checkpointing_for_taps([_tap([plain, no_re])]) is False
+
+    # Reentrant CheckpointWrapper requires pausing so forward hooks retain autograd links.
+    re_wrap = checkpoint_wrapper(torch.nn.Linear(8, 8), checkpoint_impl=CheckpointImpl.REENTRANT)
+    assert trainer._pause_checkpointing_for_taps([_tap([plain, re_wrap])]) is True
+
+    # Custom in-forward checkpointing (e.g. MiniMax-H3) also requires pausing.
+    custom = torch.nn.Linear(8, 8)
+    custom.__dict__["flow_factory_uncheckpointed_forward"] = lambda self, x: x
+    assert trainer._pause_checkpointing_for_taps([_tap([custom])]) is True

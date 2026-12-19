@@ -534,6 +534,43 @@ class SwDTrainer(BaseTrainer):
             item.student_input, item.student_times, velocity
         )
 
+    def _pause_checkpointing_for_taps(self, taps: Sequence[ResolvedBackboneTap]) -> bool:
+        """Return whether backbone tap capture must pause activation checkpointing.
+
+        Non-reentrant activation checkpointing (Diffusers ``enable_gradient_checkpointing``
+        on PyTorch >= 1.11 and FSDP2 ``CheckpointImpl.NO_REENTRANT``) keeps autograd active
+        inside block forward hooks with bit-exact gradients while reducing video DiT peak
+        VRAM by 5-10x. Only reentrant wrappers (``CheckpointImpl.REENTRANT``) or custom
+        in-forward checkpointing (``flow_factory_uncheckpointed_forward``) execute hooks
+        under ``no_grad`` and require pausing.
+        """
+        from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
+            CheckpointImpl,
+            CheckpointWrapper,
+        )
+
+        roots: list[nn.Module] = []
+        if getattr(self, "model_bundle", None) is not None:
+            roots.append(self.model_bundle)
+        for tap in taps:
+            probe_sigma = 1.0 if tap.config.sigma is None else tap.config.sigma
+            for block in tap.stack_spec.resolve_blocks(self.adapter, probe_sigma):
+                roots.append(block)
+        seen: set[int] = set()
+        for root in roots:
+            for mod in root.modules():
+                if id(mod) in seen:
+                    continue
+                seen.add(id(mod))
+                if (
+                    isinstance(mod, CheckpointWrapper)
+                    and getattr(mod, "checkpoint_impl", None) == CheckpointImpl.REENTRANT
+                ):
+                    return True
+                if "flow_factory_uncheckpointed_forward" in mod.__dict__:
+                    return True
+        return False
+
     def _fake_loss(self, item: _SwDWorkItem) -> torch.Tensor:
         with torch.no_grad():
             with self.adapter.use_component_variant("generator"):
@@ -552,6 +589,7 @@ class SwDTrainer(BaseTrainer):
 
         if args.uses_gan_head:
             disc_proxy = self.get_auxiliary_module("discriminator")
+            pause_ckpt = self._pause_checkpointing_for_taps(self._resolved_gan_taps)
 
             def _composed_fake_step() -> torch.Tensor:
                 # Single prepared-root invocation across both captures and the auxiliary head
@@ -563,6 +601,7 @@ class SwDTrainer(BaseTrainer):
                     item.probe_times,
                     self._resolved_gan_taps,
                     forward_kwargs=fake_fwd_kwargs,
+                    pause_gradient_checkpointing=pause_ckpt,
                 )
                 real_cap = capture_backbone_features(
                     self,
@@ -571,6 +610,7 @@ class SwDTrainer(BaseTrainer):
                     item.probe_times,
                     self._resolved_gan_taps,
                     forward_kwargs=fake_fwd_kwargs,
+                    pause_gradient_checkpointing=pause_ckpt,
                 )
                 real_logits = disc_proxy(
                     [real_cap.captured[t.name] for t in self._resolved_gan_taps],
@@ -637,6 +677,7 @@ class SwDTrainer(BaseTrainer):
             else nullcontext()
         )
         comp_names = noised_gen.component_names
+        pause_mmd_ckpt = self._pause_checkpointing_for_taps(self._resolved_mmd_taps)
         with self.adapter.use_ref_parameters(), no_sync_ctx:
             with torch.no_grad():
                 real_cap = capture_backbone_features(
@@ -646,6 +687,7 @@ class SwDTrainer(BaseTrainer):
                     item.probe_times,
                     self._resolved_mmd_taps,
                     forward_kwargs=mmd_kwargs,
+                    pause_gradient_checkpointing=False,
                 )
             leaves = {
                 comp: noised_gen.components[comp].detach().float().requires_grad_(True)
@@ -660,6 +702,7 @@ class SwDTrainer(BaseTrainer):
                 item.probe_times,
                 self._resolved_mmd_taps,
                 forward_kwargs=mmd_kwargs,
+                pause_gradient_checkpointing=pause_mmd_ckpt,
             )
             mmd_loss_leaf = multi_tap_patch_mmd_loss(
                 real_cap.captured,
@@ -738,6 +781,7 @@ class SwDTrainer(BaseTrainer):
             else:
                 with self.adapter.use_component_variant("fake"):
                     with freeze_role_parameters(self, "fake"):
+                        pause_mmd_ckpt = self._pause_checkpointing_for_taps(self._resolved_mmd_taps)
                         with torch.no_grad():
                             real_cap = capture_backbone_features(
                                 self,
@@ -746,6 +790,7 @@ class SwDTrainer(BaseTrainer):
                                 item.probe_times,
                                 self._resolved_mmd_taps,
                                 forward_kwargs=fake_kwargs,
+                                pause_gradient_checkpointing=False,
                             )
                         gen_cap = capture_backbone_features(
                             self,
@@ -754,6 +799,7 @@ class SwDTrainer(BaseTrainer):
                             item.probe_times,
                             self._resolved_mmd_taps,
                             forward_kwargs=fake_kwargs,
+                            pause_gradient_checkpointing=pause_mmd_ckpt,
                         )
                         cached_fake_mmd_cap = gen_cap
                 mmd_loss = multi_tap_patch_mmd_loss(
@@ -779,6 +825,7 @@ class SwDTrainer(BaseTrainer):
                         gan_cap = cached_fake_mmd_cap
                         gan_taps_for_head = self._resolved_mmd_taps
                     else:
+                        pause_gan_ckpt = self._pause_checkpointing_for_taps(self._resolved_gan_taps)
                         gan_cap = capture_backbone_features(
                             self,
                             item.stage_batch,
@@ -786,6 +833,7 @@ class SwDTrainer(BaseTrainer):
                             item.probe_times,
                             self._resolved_gan_taps,
                             forward_kwargs=fake_kwargs,
+                            pause_gradient_checkpointing=pause_gan_ckpt,
                         )
                         gan_taps_for_head = self._resolved_gan_taps
                     disc_proxy = self.get_auxiliary_module("discriminator")
