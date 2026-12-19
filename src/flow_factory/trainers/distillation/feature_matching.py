@@ -100,13 +100,17 @@ class _TiledRbfKernelSumFn(torch.autograd.Function):
 
         l_a, l_b = a.shape[1], b.shape[1]
         total = a.new_zeros(a.shape[0], dtype=torch.float32)
-        with torch.no_grad():
+        with torch.no_grad(), torch.amp.autocast(device_type=a.device.type, enabled=False):
+            a_f = a.float()
+            b_f = b.float()
+            ma_f = m_a.float()
+            mb_f = m_b.float()
             for i0 in range(0, l_a, chunk_size):
                 i1 = min(i0 + chunk_size, l_a)
-                a_blk, ma_blk = a[:, i0:i1], m_a[:, i0:i1]
+                a_blk, ma_blk = a_f[:, i0:i1], ma_f[:, i0:i1]
                 for j0 in range(0, l_b, chunk_size):
                     j1 = min(j0 + chunk_size, l_b)
-                    b_blk, mb_blk = b[:, j0:j1], m_b[:, j0:j1]
+                    b_blk, mb_blk = b_f[:, j0:j1], mb_f[:, j0:j1]
                     k_blk = torch.exp(-_pairwise_sq_dist(a_blk, b_blk) * inv_two_sigma_sq)
                     mask_blk = ma_blk.unsqueeze(2) * mb_blk.unsqueeze(1)
                     if exclude_diagonal and i0 == j0:
@@ -123,36 +127,49 @@ class _TiledRbfKernelSumFn(torch.autograd.Function):
         exclude_diagonal = ctx.exclude_diagonal
         need_a, need_b = ctx.needs_input_grad[0], ctx.needs_input_grad[2]
 
-        grad_a = torch.zeros_like(a) if need_a else None
-        grad_b = torch.zeros_like(b) if need_b else None
+        grad_a = torch.zeros_like(a, dtype=torch.float32) if need_a else None
+        grad_b = torch.zeros_like(b, dtype=torch.float32) if need_b else None
         if not (need_a or need_b):
             return grad_a, None, grad_b, None, None, None, None
 
         # d/da_i [sum_{i,j} w_{ij}] = -2 * inv_two_sigma_sq * sum_j w_{ij} (a_i - b_j)
         #                           = -2 * inv_two_sigma_sq * ((sum_j w_{ij}) a_i - (w @ b)_i)
-        scale = (-2.0 * inv_two_sigma_sq) * grad_output.float().view(-1, 1, 1)
-        l_a, l_b = a.shape[1], b.shape[1]
-        for i0 in range(0, l_a, chunk_size):
-            i1 = min(i0 + chunk_size, l_a)
-            a_blk, ma_blk = a[:, i0:i1], m_a[:, i0:i1]
-            for j0 in range(0, l_b, chunk_size):
-                j1 = min(j0 + chunk_size, l_b)
-                b_blk, mb_blk = b[:, j0:j1], m_b[:, j0:j1]
-                k_blk = torch.exp(-_pairwise_sq_dist(a_blk, b_blk) * inv_two_sigma_sq)
-                mask_blk = ma_blk.unsqueeze(2) * mb_blk.unsqueeze(1)
-                if exclude_diagonal and i0 == j0:
-                    eye = torch.eye(i1 - i0, dtype=torch.float32, device=a.device).unsqueeze(0)
-                    mask_blk = mask_blk * (1.0 - eye)
-                w_blk = k_blk * mask_blk
-                if need_a:
-                    row_sum = w_blk.sum(dim=2, keepdim=True)
-                    grad_a[:, i0:i1] += scale * (row_sum * a_blk - torch.bmm(w_blk, b_blk))
-                if need_b:
-                    col_sum = w_blk.sum(dim=1).unsqueeze(-1)
-                    grad_b[:, j0:j1] += scale * (
-                        col_sum * b_blk - torch.bmm(w_blk.transpose(1, 2), a_blk)
-                    )
-        return grad_a, None, grad_b, None, None, None, None
+        with torch.amp.autocast(device_type=a.device.type, enabled=False):
+            a_f = a.float()
+            b_f = b.float()
+            ma_f = m_a.float()
+            mb_f = m_b.float()
+            scale = (-2.0 * inv_two_sigma_sq) * grad_output.float().view(-1, 1, 1)
+            l_a, l_b = a_f.shape[1], b_f.shape[1]
+            for i0 in range(0, l_a, chunk_size):
+                i1 = min(i0 + chunk_size, l_a)
+                a_blk, ma_blk = a_f[:, i0:i1], ma_f[:, i0:i1]
+                for j0 in range(0, l_b, chunk_size):
+                    j1 = min(j0 + chunk_size, l_b)
+                    b_blk, mb_blk = b_f[:, j0:j1], mb_f[:, j0:j1]
+                    k_blk = torch.exp(-_pairwise_sq_dist(a_blk, b_blk) * inv_two_sigma_sq)
+                    mask_blk = ma_blk.unsqueeze(2) * mb_blk.unsqueeze(1)
+                    if exclude_diagonal and i0 == j0:
+                        eye = torch.eye(i1 - i0, dtype=torch.float32, device=a.device).unsqueeze(0)
+                        mask_blk = mask_blk * (1.0 - eye)
+                    w_blk = k_blk * mask_blk
+                    if need_a:
+                        row_sum = w_blk.sum(dim=2, keepdim=True)
+                        grad_a[:, i0:i1] += scale * (row_sum * a_blk - torch.bmm(w_blk, b_blk))
+                    if need_b:
+                        col_sum = w_blk.sum(dim=1).unsqueeze(-1)
+                        grad_b[:, j0:j1] += scale * (
+                            col_sum * b_blk - torch.bmm(w_blk.transpose(1, 2), a_blk)
+                        )
+        return (
+            grad_a.to(a.dtype) if grad_a is not None else None,
+            None,
+            grad_b.to(b.dtype) if grad_b is not None else None,
+            None,
+            None,
+            None,
+            None,
+        )
 
 
 def _tiled_rbf_kernel_sum(
