@@ -33,9 +33,8 @@ from ._base import TrainingArguments
 from ._multiscale import (
     VALID_CLEAN_UPSAMPLE_MODES,
     CleanUpsampleMode,
-    ScaleGeometry,
     ScaleSchedule,
-    ScaleStage,
+    validate_and_sync_multiscale_target_geometry,
 )
 
 if TYPE_CHECKING:
@@ -48,41 +47,42 @@ MMDKernel = Literal["linear", "rbf"]
 AudioClockMode = Literal["auto", "independent", "shared"]
 
 
-def _default_swd_schedule() -> Tuple[ScaleStage, ...]:
-    # Official 4-step progressive SD3.5 schedule (512 -> 640 -> 768 -> 1024 px).
+def _default_swd_schedule() -> Tuple[dict[str, Any], ...]:
+    # Official 4-step progressive SD3.5 schedule (512 -> 640 -> 768 -> 1024 px);
+    # kept unresolved so top-level train.upsample_mode overrides apply cleanly.
     return (
-        ScaleStage(
-            geometry=ScaleGeometry(512, 512),
-            sigma_start=1.0,
-            sigma_end=0.75,
-            num_steps=1,
-            transition="re_noise_x0",
-            clean_upsample_mode="bicubic",
-        ),
-        ScaleStage(
-            geometry=ScaleGeometry(640, 640),
-            sigma_start=0.75,
-            sigma_end=0.5,
-            num_steps=1,
-            transition="re_noise_x0",
-            clean_upsample_mode="bicubic",
-        ),
-        ScaleStage(
-            geometry=ScaleGeometry(768, 768),
-            sigma_start=0.5,
-            sigma_end=0.25,
-            num_steps=1,
-            transition="re_noise_x0",
-            clean_upsample_mode="bicubic",
-        ),
-        ScaleStage(
-            geometry=ScaleGeometry(1024, 1024),
-            sigma_start=0.25,
-            sigma_end=0.0,
-            num_steps=1,
-            transition="re_noise_x0",
-            clean_upsample_mode="bicubic",
-        ),
+        {
+            "height": 512,
+            "width": 512,
+            "sigma_start": 1.0,
+            "sigma_end": 0.75,
+            "num_steps": 1,
+            "transition": "re_noise_x0",
+        },
+        {
+            "height": 640,
+            "width": 640,
+            "sigma_start": 0.75,
+            "sigma_end": 0.5,
+            "num_steps": 1,
+            "transition": "re_noise_x0",
+        },
+        {
+            "height": 768,
+            "width": 768,
+            "sigma_start": 0.5,
+            "sigma_end": 0.25,
+            "num_steps": 1,
+            "transition": "re_noise_x0",
+        },
+        {
+            "height": 1024,
+            "width": 1024,
+            "sigma_start": 0.25,
+            "sigma_end": 0.0,
+            "num_steps": 1,
+            "transition": "re_noise_x0",
+        },
     )
 
 
@@ -329,6 +329,11 @@ class SwDTrainingArguments(TrainingArguments):
                         f"grid=None, token_limit=None), received pool={tap.pool!r}, "
                         f"grid={tap.grid!r}, token_limit={tap.token_limit!r}"
                     )
+                if field_label == "train.gan_taps" and tap.weight != 1.0:
+                    raise ValueError(
+                        f"train.gan_taps[{idx}] does not support non-unit weight={tap.weight!r}; "
+                        "FeatureDiscriminatorHead aggregates taps uniformly"
+                    )
 
         if self.teacher_guidance_scale is not None:
             self.teacher_guidance_scale = require_real(
@@ -370,6 +375,7 @@ class SwDTrainingArguments(TrainingArguments):
             self.scale_schedule,
             default_transition="re_noise_x0",
             default_clean_upsample_mode=self.upsample_mode,
+            require_initial_sigma_one=True,
         )
         for index, stage in enumerate(schedule.stages):
             if stage.transition != "re_noise_x0":
@@ -388,22 +394,7 @@ class SwDTrainingArguments(TrainingArguments):
                 f"received {schedule.stages[-1].sigma_end!r}"
             )
         self.scale_schedule = schedule.stages
-        finest = schedule.target_geometry
-        target_res = (finest.height, finest.width)
-        if self.resolution is not None:
-            parsed_res = (
-                (int(self.resolution), int(self.resolution))
-                if isinstance(self.resolution, int)
-                else (int(self.resolution[0]), int(self.resolution[1]))
-            )
-            if parsed_res != target_res:
-                raise ValueError(
-                    f"train.resolution={parsed_res} disagrees with scale_schedule[-1]="
-                    f"{target_res}; omit train.resolution or match scale_schedule[-1]"
-                )
-        self.resolution = target_res
-        if finest.num_frames is not None:
-            self.num_frames = finest.num_frames
+        validate_and_sync_multiscale_target_geometry(self, schedule)
         super().__post_init__()
 
     @property
@@ -434,7 +425,12 @@ class SwDTrainingArguments(TrainingArguments):
         )
 
     def get_preprocess_guidance_scale(self) -> float:
-        return max(self.get_teacher_guidance_scale(), self.fake_guidance_scale)
+        scales = [1.0]
+        if self.dmd_loss_weight > 0.0:
+            scales.append(self.get_teacher_guidance_scale())
+        if self.uses_fake_role:
+            scales.append(self.fake_guidance_scale)
+        return max(scales)
 
     def get_teacher_guidance_scale(self) -> float:
         if self.teacher_guidance_scale is None:
@@ -487,7 +483,7 @@ class SwDTrainingArguments(TrainingArguments):
             self.resolved_scale_schedule,
             tp_size=par.effective_tensor_parallel_size,
             cp_size=par.effective_context_parallel_size,
-            sequence_parallel=bool(par.sequence_parallel),
+            sequence_parallel=par.sequence_parallel,
         )
         from ...models.multiscale import MultiScaleSurface
 
@@ -505,6 +501,25 @@ class SwDTrainingArguments(TrainingArguments):
             validate_backbone_taps_for_adapter_class(adapter_cls, self.mmd_taps)
         if self.gan_loss_weight > 0.0:
             validate_backbone_taps_for_adapter_class(adapter_cls, self.gan_taps)
+        # True-CFG adapters (single-pass override guidance_scale <= 1.0) double the batch when
+        # fake_guidance_scale > 1.0, which breaks single-pass fake-role feature taps.
+        # Embedded-guidance adapters (e.g. FLUX.1 guidance_scale=3.5) stay single-pass.
+        overrides = getattr(adapter_cls, "offline_training_forward_overrides", None) or {}
+        single_pass_gs = float(overrides.get("guidance_scale", 1.0))
+        if (
+            single_pass_gs <= 1.0
+            and self.fake_guidance_scale > 1.0
+            and (
+                self.uses_gan_head
+                or (self.mmd_loss_weight > 0.0 and self.mmd_feature_role == "fake")
+            )
+        ):
+            raise ValueError(
+                f"{adapter_cls.__name__} uses true CFG (single-pass guidance_scale={single_pass_gs}); "
+                "train.fake_guidance_scale > 1.0 is incompatible with fake-role backbone feature "
+                "taps (gan_loss_weight > 0 or mmd_feature_role='fake') because CFG doubles the "
+                f"forward batch (received fake_guidance_scale={self.fake_guidance_scale!r})"
+            )
 
 
 __all__ = ["SwDTrainingArguments"]

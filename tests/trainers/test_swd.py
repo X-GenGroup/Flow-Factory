@@ -146,6 +146,7 @@ def test_offline_multirole_scheduler_ttur_cadence_and_state_resume():
 
     def fake_run_role_phase(trainer, role_name, work_items, loss_fn, *, frozen_roles=()):
         events.append((role_name, tuple(work_items), tuple(frozen_roles)))
+        return True
 
     state = OfflineMultiRoleState()
     sched = OfflineMultiRoleScheduler(
@@ -268,10 +269,10 @@ def test_swd_first_principles_contracts_vjp_ema_optimizer_defaults_taps_and_vali
             scale_schedule=[{"height": 64, "width": 64, "sigma_start": 1.0, "sigma_end": 0.0}],
         )
 
-    # 2. OfflineMultiRoleState rejects out-of-range cursor on resume & fires EMA only on gen step.
+    # 2. OfflineMultiRoleState rejects out-of-range cursor (> max_fake_steps) on resume & fires EMA only on gen step.
     bad_state = OfflineMultiRoleState(max_fake_steps=3)
-    with pytest.raises(ValueError, match="strictly less than fake_update_frequency"):
-        bad_state.load_state_dict({"version": 1, "fake_steps_since_generator": 3})
+    with pytest.raises(ValueError, match="must be <= fake_update_frequency"):
+        bad_state.load_state_dict({"version": 1, "fake_steps_since_generator": 4})
 
     ema_calls = []
     st = OfflineMultiRoleState()
@@ -336,6 +337,9 @@ def test_swd_first_principles_contracts_vjp_ema_optimizer_defaults_taps_and_vali
                             spatial_rank=0,
                             select_raw=select_output_tensor(None),
                             build=lambda t, _c: CapturedTokens(t),
+                            channel_dim_resolver=lambda _a, b: int(
+                                b.audio_norm1.normalized_shape[-1]
+                            ),
                         ),
                     },
                 )
@@ -449,9 +453,8 @@ def test_swd_first_principles_contracts_vjp_ema_optimizer_defaults_taps_and_vali
     sbatch = StackedSampleBatch([BaseSample(height=64, width=64) for _ in range(2)])
     noised_gen = LatentState({"latent": x_in @ w_gen})
     item = _SwDWorkItem(
-        stage_index=0,
         stage_batch=sbatch,
-        clean_real=LatentState({"latent": x_real}),
+        conditioned_anchor=None,
         student_input=LatentState({"latent": x_in}),
         student_times=t_times,
         probe_times=t_times,
@@ -676,3 +679,180 @@ def test_swd_input_vjp_surrogate_and_no_cfg_preprocess_guidance():
     assert frozen_layer.weight.grad is None
     torch.testing.assert_close(surrogate.detach(), oracle_loss.detach(), atol=1e-6, rtol=1e-6)
     torch.testing.assert_close(gen_layer.weight.grad, expected_grad, atol=1e-6, rtol=1e-6)
+
+
+def test_swd_p0_fixes_conditioned_coords_cfg_ema_ttur_overflow_nested_nosync_and_config_guards(
+    monkeypatch,
+):
+    """Cover P0-3, P0-5, P0-6, P0-7, P0-8, and P1 nested no_sync/empty-VJP guards."""
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from flow_factory.samples import LatentState
+    from flow_factory.trainers.distillation import offline_multirole
+    from flow_factory.trainers.distillation.offline_multirole import (
+        OfflineMultiRoleScheduler,
+        OfflineMultiRoleState,
+    )
+    from flow_factory.trainers.distillation.swd import _preserve_conditioned_coordinates
+
+    # 1. P0-3: Inactive conditioned coordinates stay exact on student_input, x0_gen, and noised_gen.
+    clean_frame0 = torch.full((1, 2, 1, 4, 4), 7.5)
+    noisy_video = torch.randn(1, 2, 3, 4, 4)
+    mask = torch.ones((1, 1, 3, 4, 4), dtype=torch.bool)
+    mask[:, :, :1] = False
+    anchor = LatentState(
+        {"video": torch.cat([clean_frame0, torch.zeros(1, 2, 2, 4, 4)], dim=2)},
+        active_masks={"video": mask},
+    )
+    preserved = _preserve_conditioned_coordinates(
+        LatentState({"video": noisy_video}, active_masks={"video": mask}), anchor
+    )
+    torch.testing.assert_close(
+        preserved.components["video"][:, :, :1], clean_frame0, atol=0.0, rtol=0.0
+    )
+    torch.testing.assert_close(
+        preserved.components["video"][:, :, 1:], noisy_video[:, :, 1:], atol=0.0, rtol=0.0
+    )
+
+    # 2. P0-5: Pure real-role MMD ignores teacher_guidance_scale in preprocess_guidance_scale;
+    #    fake_guidance_scale > 1.0 fails fast with GAN or fake-role MMD; single-pass tap kwargs
+    #    preserve Z-Image guidance_scale=0.0.
+    args_pure_mmd = SwDTrainingArguments(
+        dmd_loss_weight=0.0,
+        mmd_loss_weight=1.0,
+        gan_loss_weight=0.0,
+        mmd_feature_role="real",
+        mmd_taps=({"stream": "image", "depth": 0.5},),
+        guidance_scale=4.5,
+        scale_schedule=(
+            {"height": 64, "width": 64, "sigma_start": 1.0, "sigma_end": 0.5, "num_steps": 1},
+            {"height": 128, "width": 128, "sigma_start": 0.5, "sigma_end": 0.0, "num_steps": 1},
+        ),
+    )
+    assert args_pure_mmd.get_preprocess_guidance_scale() == 1.0
+
+    with pytest.raises(ValueError, match="fake_guidance_scale > 1.0"):
+        Arguments.from_dict(
+            {
+                "model": {"model_type": "sd3-5", "model_name_or_path": "/tmp/sd35"},
+                "data": {
+                    "datasets": [{"name": "d", "dataset_dir": "/tmp/ds", "train": {"weight": 1}}]
+                },
+                "train": {
+                    "trainer_type": "swd",
+                    "dmd_loss_weight": 0.0,
+                    "mmd_loss_weight": 0.0,
+                    "gan_loss_weight": 1.0,
+                    "gan_taps": [{"stream": "image", "depth": 0.5}],
+                    "fake_guidance_scale": 2.0,
+                },
+            }
+        )
+
+    z_trainer = object.__new__(SwDTrainer)
+    z_trainer.adapter = SimpleNamespace(offline_training_forward_overrides={"guidance_scale": 0.0})
+    assert z_trainer._single_pass_tap_kwargs() == {"guidance_scale": 0.0}
+
+    # 3. P0-6: _step_generator_ema passes zero-based completed update index (self.step - 1).
+    recorded_ema_steps: list[int] = []
+    ema_trainer = object.__new__(SwDTrainer)
+    ema_trainer.step = 1
+    ema_trainer.adapter = SimpleNamespace(
+        use_component_variant=lambda _name: contextmanager(lambda: (yield))(),
+        ema_step=lambda *, step: recorded_ema_steps.append(step),
+    )
+    ema_trainer._step_generator_ema()
+    ema_trainer.step = 2
+    ema_trainer._step_generator_ema()
+    assert recorded_ema_steps == [0, 1]
+
+    # 4. P0-7: OfflineMultiRoleScheduler generator overflow enters generator-pending state,
+    #    survives state_dict/load_state_dict roundtrip, skips extra fake steps, and rejects non-bool.
+    calls: list[str] = []
+    outcomes = iter([True, True, False, True])  # fake1=ok, fake2=ok, gen1=overflow, gen_retry=ok
+
+    def _mock_run_role_phase(_trainer, role, _window, _loss_fn, **_kw):
+        calls.append(role)
+        return next(outcomes)
+
+    monkeypatch.setattr(offline_multirole, "run_role_phase", _mock_run_role_phase)
+    monkeypatch.setattr(offline_multirole, "log_distillation_metrics", lambda _t: None)
+    sched = OfflineMultiRoleScheduler(
+        accumulation_steps=1, fake_update_frequency=2, uses_fake_role=True
+    )
+    assert sched.push_microbatch(
+        None, "w1", generator_loss_fn=lambda x: x, fake_loss_fn=lambda x: x
+    ) == (True, False)
+    assert sched.push_microbatch(
+        None, "w2", generator_loss_fn=lambda x: x, fake_loss_fn=lambda x: x
+    ) == (True, False)
+    # Generator overflowed -> generator-pending count == max_fake_steps == 2 is valid & checkpointable!
+    assert sched.state.fake_steps_since_generator == 2
+    snap = sched.state.state_dict()
+    reloaded = OfflineMultiRoleState(max_fake_steps=2)
+    reloaded.load_state_dict(snap)
+    assert reloaded.fake_steps_since_generator == 2
+    # Next microbatch skips fake and retries generator directly!
+    assert sched.push_microbatch(
+        None, "w3", generator_loss_fn=lambda x: x, fake_loss_fn=lambda x: x
+    ) == (False, True)
+    assert calls == ["fake", "fake", "generator", "generator"]
+    assert sched.state.fake_steps_since_generator == 0
+
+    monkeypatch.setattr(offline_multirole, "run_role_phase", lambda *_a, **_kw: None)
+    with pytest.raises(TypeError, match="must return bool"):
+        sched.push_microbatch(None, "w4", generator_loss_fn=lambda x: x, fake_loss_fn=lambda x: x)
+
+    # 5. P0-8 & P1: Reject stage-0 sigma_start!=1, mismatched height, non-unit gan_taps weight,
+    #    honor upsample_mode override on default schedule, guard nested no_sync & empty VJP.
+    with pytest.raises(ValueError, match="sigma_start == 1.0"):
+        SwDTrainingArguments(
+            scale_schedule=(
+                {"height": 64, "width": 64, "sigma_start": 0.7, "sigma_end": 0.3, "num_steps": 1},
+                {"height": 128, "width": 128, "sigma_start": 0.3, "sigma_end": 0.0, "num_steps": 1},
+            )
+        )
+    with pytest.raises(ValueError, match="train.height=96"):
+        SwDTrainingArguments(
+            height=96,
+            scale_schedule=(
+                {"height": 64, "width": 64, "sigma_start": 1.0, "sigma_end": 0.5, "num_steps": 1},
+                {"height": 128, "width": 128, "sigma_start": 0.5, "sigma_end": 0.0, "num_steps": 1},
+            ),
+        )
+    with pytest.raises(ValueError, match="non-unit weight"):
+        SwDTrainingArguments(
+            dmd_loss_weight=0.0,
+            gan_loss_weight=1.0,
+            gan_taps=({"stream": "image", "depth": 0.5, "weight": 2.0},),
+        )
+    swd_override = SwDTrainingArguments(upsample_mode="bilinear")
+    assert all(
+        st.clean_upsample_mode == "bilinear" for st in swd_override.resolved_scale_schedule.stages
+    )
+
+    no_sync_entered: list[bool] = []
+
+    @contextmanager
+    def _track_no_sync(_mod):
+        no_sync_entered.append(True)
+        yield
+
+    vjp_trainer = object.__new__(SwDTrainer)
+    vjp_trainer.model_bundle = object()
+    vjp_trainer.accelerator = SimpleNamespace(sync_gradients=False, no_sync=_track_no_sync)
+    leaf_in = torch.randn(1, 4, requires_grad=True)
+    vjp_trainer._compute_input_vjp_surrogate(
+        LatentState({"latent": leaf_in}),
+        weight_context=lambda: contextmanager(lambda: (yield))(),
+        build_leaf_loss=lambda st: (st.components["latent"] ** 2).sum(),
+    )
+    assert no_sync_entered == []  # Did not nest no_sync inside outer sync_gradients=False!
+
+    with pytest.raises(RuntimeError, match="None gradients"):
+        vjp_trainer._compute_input_vjp_surrogate(
+            LatentState({"latent": leaf_in}),
+            weight_context=lambda: contextmanager(lambda: (yield))(),
+            build_leaf_loss=lambda _st: torch.tensor(1.0, requires_grad=True),
+        )

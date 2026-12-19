@@ -24,8 +24,9 @@ All three objectives are independently toggleable and validated pre-load:
   (Gaussian kernel patch MMD^2), both respecting `valid_mask` with zero leakage.
 - When `gan_loss_weight > 0`, `FeatureDiscriminatorHead` is mounted inside the
   single `ModelBundle` root (`__aux__discriminator`) bound to the `fake` role,
-  replicated across TP/CP peers, included in `resume_type: state` checkpoints,
-  and excluded from `save_model_only: true` student weight exports.
+  replicated across TP/CP peers, included in `resume_type: state` and
+  `save_model_only: true` training checkpoints (`auxiliary/discriminator.pt`),
+  and excluded from `export_student_checkpoint()` inference-only student exports.
 
 ## Progressive Scale Schedule
 

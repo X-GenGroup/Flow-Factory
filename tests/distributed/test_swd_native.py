@@ -346,24 +346,27 @@ def _worker(rank, store_path, result_dir, options):
             )
             assert gen_changed, "generator LoRA weights did not update"
             assert disc_changed, "discriminator auxiliary head weights did not update"
-            # Verify generator EMA actually stepped on completed generator updates.
-            ema_holder = getattr(trainer.adapter, "_ema", None)
-            if ema_holder is not None:
-                assert getattr(ema_holder, "optimization_step", 0) > 0
+            # Verify generator EMA actually stepped on completed generator updates (real ema_wrapper).
+            ema_wrapper = getattr(trainer.adapter, "ema_wrapper", None)
+            assert ema_wrapper is not None, "expected real ema_wrapper when ema_decay=0.5"
+            assert (
+                getattr(ema_wrapper, "num_updates", 0) > 0
+            ), f"expected ema_wrapper.num_updates > 0, got {getattr(ema_wrapper, 'num_updates', 0)}"
             torch.save(final_snap, work_dir / f"base_final_rank_{rank}.pt")
 
-            # Verify save_model_only=True exports ONLY student LoRA without __aux__ keys.
+            # Verify save_checkpoint(save_model_only=True) saves auxiliary/discriminator.pt,
+            # while export_student_checkpoint() exports ONLY student weights (zero roles/aux).
+            model_only_dir = work_dir / "model_only_ckpt"
+            trainer.save_checkpoint(save_directory=str(model_only_dir), save_model_only=True)
             export_dir = work_dir / "student_export"
-            trainer.adapter.save_checkpoint(
-                save_directory=str(export_dir),
-                model_only=True,
-                save_ema=True,
-                include_training_roles=False,
-            )
+            trainer.export_student_checkpoint(save_directory=str(export_dir))
             trainer.accelerator.wait_for_everyone()
             if rank == 0:
                 from safetensors import safe_open
 
+                assert (model_only_dir / "auxiliary" / "discriminator.pt").is_file()
+                assert not (export_dir / "auxiliary").exists()
+                assert not (export_dir / "roles").exists()
                 sf_files = list(export_dir.rglob("*.safetensors"))
                 assert sf_files, "expected exported student safetensors"
                 for sf in sf_files:

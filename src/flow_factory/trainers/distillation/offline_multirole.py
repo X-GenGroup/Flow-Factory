@@ -53,9 +53,9 @@ class OfflineMultiRoleState:
             raise ValueError(
                 f"expected non-negative int fake_steps_since_generator, received {count!r}"
             )
-        if self.max_fake_steps is not None and count >= self.max_fake_steps:
+        if self.max_fake_steps is not None and count > self.max_fake_steps:
             raise ValueError(
-                f"fake_steps_since_generator={count} must be strictly less than "
+                f"fake_steps_since_generator={count} must be <= "
                 f"fake_update_frequency={self.max_fake_steps}"
             )
 
@@ -64,13 +64,25 @@ class OfflineMultiRoleState:
         self.fake_steps_since_generator = int(state["fake_steps_since_generator"])
 
 
+def _require_step_bool(value: Any, role_name: str) -> bool:
+    if type(value) is not bool:
+        raise TypeError(
+            f"run_role_phase({role_name!r}) must return bool, "
+            f"received {type(value).__name__}: {value!r}"
+        )
+    return value
+
+
 @dataclass
 class OfflineMultiRoleScheduler:
     """Buffer finite offline microbatches into GAS windows and dispatch role phases.
 
     Preserves finite epoch traversal semantics: incomplete trailing microbatches
     fewer than ``accumulation_steps`` are cleanly cleared at epoch boundaries so
-    no role phase is ever left open across checkpoint boundaries.
+    no role phase is ever left open across checkpoint boundaries. When a generator
+    step skips on FP16 grad-scaler overflow, ``fake_steps_since_generator`` stays
+    at ``fake_update_frequency`` (generator-pending) so the next window retries
+    the generator directly without running extra fake updates or corrupting state.
     """
 
     accumulation_steps: int
@@ -89,10 +101,10 @@ class OfflineMultiRoleScheduler:
                 f"expected fake_update_frequency >= 1, received {self.fake_update_frequency!r}"
             )
         self.state.max_fake_steps = self.fake_update_frequency
-        if self.state.fake_steps_since_generator >= self.fake_update_frequency:
+        if self.state.fake_steps_since_generator > self.fake_update_frequency:
             raise ValueError(
                 f"OfflineMultiRoleState.fake_steps_since_generator="
-                f"{self.state.fake_steps_since_generator} must be < "
+                f"{self.state.fake_steps_since_generator} must be <= "
                 f"fake_update_frequency={self.fake_update_frequency}"
             )
 
@@ -125,8 +137,10 @@ class OfflineMultiRoleScheduler:
         self._window.clear()
 
         if not self.uses_fake_role:
-            stepped = run_role_phase(trainer, "generator", window, generator_loss_fn)
-            gen_stepped = stepped is not False
+            gen_stepped = _require_step_bool(
+                run_role_phase(trainer, "generator", window, generator_loss_fn),
+                "generator",
+            )
             if gen_stepped and on_generator_step is not None:
                 on_generator_step()
             log_distillation_metrics(trainer)
@@ -136,21 +150,28 @@ class OfflineMultiRoleScheduler:
             raise ValueError(
                 "OfflineMultiRoleScheduler requires fake_loss_fn when uses_fake_role=True"
             )
-        fake_res = run_role_phase(trainer, "fake", window, fake_loss_fn)
-        fake_stepped = fake_res is not False
-        if fake_stepped:
-            self.state.fake_steps_since_generator += 1
+        fake_stepped = False
+        if self.state.fake_steps_since_generator < self.fake_update_frequency:
+            fake_stepped = _require_step_bool(
+                run_role_phase(trainer, "fake", window, fake_loss_fn),
+                "fake",
+            )
+            if fake_stepped:
+                self.state.fake_steps_since_generator += 1
 
         ran_generator = False
         if self.state.fake_steps_since_generator >= self.fake_update_frequency:
-            gen_res = run_role_phase(
-                trainer,
+            gen_stepped = _require_step_bool(
+                run_role_phase(
+                    trainer,
+                    "generator",
+                    window,
+                    generator_loss_fn,
+                    frozen_roles=("fake",),
+                ),
                 "generator",
-                window,
-                generator_loss_fn,
-                frozen_roles=("fake",),
             )
-            if gen_res is not False:
+            if gen_stepped:
                 self.state.fake_steps_since_generator = 0
                 ran_generator = True
                 if on_generator_step is not None:

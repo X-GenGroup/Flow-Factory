@@ -21,7 +21,6 @@ from dataclasses import dataclass
 from typing import Any, Callable, ClassVar, Dict, List, Literal, Mapping, Optional, Sequence, Tuple
 
 import torch
-import torch.nn as nn
 from torch.utils.data import DataLoader
 
 from ...contracts import OFFLINE_EXECUTION_CONTRACT
@@ -31,6 +30,7 @@ from ...hparams.optimizer_args import resolve_role_optimizer_args
 from ...models.backbone_features import ResolvedBackboneTap, resolve_backbone_taps
 from ...models.model_bundle import AuxiliaryModuleSpec, composed_forward
 from ...models.multiscale import (
+    GeneratorLike,
     MultiScaleSurface,
     ScaleGeometry,
     ScaleSchedule,
@@ -46,23 +46,22 @@ from ..common.backbone_taps import capture_backbone_features
 from ..common.context_parallel import ContextParallelTrainingCapability
 from ..common.group_noise import (
     STREAM_FORWARD_NOISE,
-    STREAM_OUTPUT_ENCODING,
     identity_timestep_generator,
     independent_batch_generator,
     record_noise_ids,
 )
-from ..common.offline_batch import bind_prepared_condition_output, resolve_offline_condition
+from ..common.offline_batch import resolve_offline_condition
+from ..common.offline_multiscale import (
+    as_stacked_batch,
+    has_dual_transformer,
+    prepare_multiscale_stage_targets,
+    synchronize_multiscale_stage,
+)
 from ..common.progressive_sampling import (
     progressive_sample_latents,
     run_progressive_sample_batch,
 )
 from ..forward_process import forward_velocity_state
-from ..offline.pyramid_flow import (
-    _as_stacked_batch,
-    _stage_prepared_condition,
-    resize_decoded_media_batch,
-    stage_output_geometry,
-)
 from .distillation_runtime import detach_state, record_distillation_metric
 from .distribution_matching import dmd_generator_loss, flow_matching_loss
 from .feature_matching import multi_tap_patch_mmd_loss
@@ -75,65 +74,11 @@ from .gan_head import (
 from .offline_multirole import OfflineMultiRoleScheduler, OfflineMultiRoleState
 
 
-def _infer_single_tap_channel_dim(adapter: Any, tap: ResolvedBackboneTap) -> int:
-    """Infer the hidden token dimension emitted by one ``ResolvedBackboneTap``."""
-    probe_sigma = 1.0 if tap.config.sigma is None else tap.config.sigma
-    blocks = tap.stack_spec.resolve_blocks(adapter, probe_sigma)
-    block = blocks[tap.block_index]
-    # Stream-specific projections (e.g. LTX-2 audio stream has a smaller width than video).
-    if tap.config.stream == "audio":
-        for attr in ("audio_attn1", "audio_ff", "audio_norm1"):
-            sub = getattr(block, attr, None)
-            if sub is None:
-                continue
-            for mod in sub.modules():
-                if isinstance(mod, nn.LayerNorm) and mod.normalized_shape:
-                    return int(mod.normalized_shape[-1])
-                if isinstance(mod, nn.Linear):
-                    return int(mod.in_features)
-    # Inspect the tapped block's own primary norm / linear width first so multi-component
-    # models (e.g. Wan transformer_2, H3 transformer_ref) infer from the exact tapped stack.
-    for attr in ("norm1", "attn", "attn1"):
-        sub = getattr(block, attr, None)
-        if sub is None:
-            continue
-        if isinstance(sub, nn.LayerNorm) and sub.normalized_shape:
-            return int(sub.normalized_shape[-1])
-        for mod in sub.modules():
-            if isinstance(mod, nn.LayerNorm) and mod.normalized_shape:
-                return int(mod.normalized_shape[-1])
-            if isinstance(mod, nn.Linear):
-                return int(mod.in_features)
-    for mod in block.modules():
-        if isinstance(mod, nn.LayerNorm) and mod.normalized_shape:
-            return int(mod.normalized_shape[-1])
-    for mod in block.modules():
-        if isinstance(mod, nn.Linear):
-            return int(mod.out_features)
-    # Final fallback: adapter transformer config.
-    if adapter.has_component("transformer"):
-        component = adapter.get_component("transformer")
-        root = adapter._unwrap(component) if hasattr(adapter, "_unwrap") else component
-        if hasattr(root, "get_base_model"):
-            root = root.get_base_model()
-        cfg = getattr(root, "config", None)
-        if cfg is not None:
-            if hasattr(cfg, "num_attention_heads") and hasattr(cfg, "attention_head_dim"):
-                return int(cfg.num_attention_heads) * int(cfg.attention_head_dim)
-            for attr in ("inner_dim", "hidden_size", "dim"):
-                val = getattr(cfg, attr, None)
-                if isinstance(val, int) and val > 0:
-                    return val
-    raise ValueError(
-        f"could not infer hidden channel dimension for {type(adapter).__name__} tap {tap.name!r}"
-    )
-
-
 def infer_tap_channel_dim(adapter: Any, taps: Sequence[ResolvedBackboneTap]) -> int:
-    """Infer and verify a consistent hidden token dimension across ``taps``."""
+    """Resolve and verify a consistent hidden token dimension across ``taps``."""
     if not taps:
         raise ValueError("infer_tap_channel_dim requires at least one resolved tap")
-    dims = {tap.name: _infer_single_tap_channel_dim(adapter, tap) for tap in taps}
+    dims = {tap.name: tap.resolve_channel_dim(adapter) for tap in taps}
     unique = set(dims.values())
     if len(unique) != 1:
         raise ValueError(
@@ -147,14 +92,39 @@ def infer_tap_channel_dim(adapter: Any, taps: Sequence[ResolvedBackboneTap]) -> 
 class _SwDWorkItem:
     """Pre-encoded, deterministic stage work item shared by fake and generator phases."""
 
-    stage_index: int
     stage_batch: StackedSampleBatch
-    clean_real: LatentState
+    conditioned_anchor: Optional[LatentState]
     student_input: LatentState
     student_times: ComponentTimes
     probe_times: ComponentTimes
     probe_noise: LatentState
     noised_real: LatentState
+
+
+def _has_inactive_coordinates(state: LatentState) -> bool:
+    if state.active_masks is None:
+        return False
+    return any(
+        not bool(mask.to(dtype=torch.bool).all().item()) for mask in state.active_masks.values()
+    )
+
+
+def _preserve_conditioned_coordinates(
+    state: LatentState,
+    anchor: Optional[LatentState],
+) -> LatentState:
+    """Restore clean conditioned coordinates wherever ``state.active_masks == False``."""
+    if anchor is None or state.active_masks is None:
+        return state
+    restored: dict[str, torch.Tensor] = {}
+    for comp, tensor in state.components.items():
+        if comp in state.active_masks and comp in anchor.components:
+            mask = state.active_masks[comp].to(device=tensor.device, dtype=torch.bool)
+            clean_val = anchor.components[comp].to(device=tensor.device, dtype=tensor.dtype)
+            restored[comp] = torch.where(mask, tensor, clean_val)
+        else:
+            restored[comp] = tensor
+    return LatentState(restored, active_masks=state.active_masks)
 
 
 def _align_noise_to_state(noise: LatentState, target: LatentState) -> LatentState:
@@ -298,6 +268,12 @@ class SwDTrainer(BaseTrainer):
             merged["guidance_scale"] = float(scale)
         return merged
 
+    def _single_pass_tap_kwargs(self) -> dict[str, Any]:
+        """Single-pass conditional kwargs for backbone taps (never overrides Z-Image gs=0)."""
+        merged = dict(getattr(self.adapter, "offline_training_forward_overrides", None) or {})
+        merged.setdefault("guidance_scale", 1.0)
+        return merged
+
     def _cp_size(self) -> int:
         return parallel_topology(self.accelerator).cp_size
 
@@ -337,57 +313,39 @@ class SwDTrainer(BaseTrainer):
         device = self.accelerator.device
 
         time_gen = identity_timestep_generator(self, identity)
-        stage_index = int(torch.randint(0, schedule.num_stages, (1,), generator=time_gen).item())
+        raw_stage_index = int(
+            torch.randint(0, schedule.num_stages, (1,), generator=time_gen).item()
+        )
+        lo, hi = self.training_args.perturbation_timestep_range
+        probe_u = torch.rand((batch_size,), generator=time_gen, dtype=torch.float32)
+        stage_index, synced_probe_u = synchronize_multiscale_stage(
+            self,
+            raw_stage_index,
+            shared_u=float(probe_u[0].item()) if has_dual_transformer(self.adapter) else None,
+        )
+        if synced_probe_u is not None:
+            probe_u = torch.full_like(probe_u, synced_probe_u)
         stage = schedule.stages[stage_index]
         assert isinstance(stage.sigma_start, float)
 
         # Encode target clean latent at stage k (and stage k-1 when k > 0).
+        clean_for_stage, clean_prev_encoded, model_batch = prepare_multiscale_stage_targets(
+            self,
+            prepared_condition,
+            output,
+            schedule,
+            stage_index,
+            identity,
+            need_prev_stage=True,
+        )
         if self.training_args.stage_encoding_mode == "pixel_encode":
-            media_k = (
-                output.target_media
-                if stage.geometry == schedule.target_geometry
-                else resize_decoded_media_batch(output.target_media, stage.geometry)
-            )
-            cond_k = _stage_prepared_condition(
-                prepared_condition,
-                stage.geometry,
-                adapter=self.adapter,
-                batch_size=batch_size,
-            )
-            with stage_output_geometry(self.adapter, stage.geometry):
-                encoded_k = self.adapter.encode_output_state(
-                    media_k,
-                    cond_k,
-                    generator=independent_batch_generator(
-                        self, identity, 0, STREAM_OUTPUT_ENCODING
-                    ),
-                )
-            clean_real = encoded_k.clean_state
-            model_batch = bind_prepared_condition_output(cond_k, encoded_k.forward_context)
+            clean_real = clean_for_stage
             if stage_index > 0:
+                assert clean_prev_encoded is not None
                 prev_geom = schedule.stages[stage_index - 1].geometry
-                media_prev = (
-                    output.target_media
-                    if prev_geom == schedule.target_geometry
-                    else resize_decoded_media_batch(output.target_media, prev_geom)
-                )
-                cond_prev = _stage_prepared_condition(
-                    prepared_condition,
-                    prev_geom,
-                    adapter=self.adapter,
-                    batch_size=batch_size,
-                )
-                with stage_output_geometry(self.adapter, prev_geom):
-                    encoded_prev = self.adapter.encode_output_state(
-                        media_prev,
-                        cond_prev,
-                        generator=independent_batch_generator(
-                            self, identity, 1, STREAM_OUTPUT_ENCODING
-                        ),
-                    )
                 coarse_upscaled = surface.apply_spatial_transform(
                     self.adapter,
-                    encoded_prev.clean_state,
+                    clean_prev_encoded,
                     prev_geom,
                     stage.geometry,
                     lambda grid, hw, m=stage.clean_upsample_mode: resample_spatial_grid(
@@ -397,15 +355,7 @@ class SwDTrainer(BaseTrainer):
             else:
                 coarse_upscaled = None
         else:
-            encoded_full = self.adapter.encode_output_state(
-                output.target_media,
-                prepared_condition,
-                generator=independent_batch_generator(self, identity, 0, STREAM_OUTPUT_ENCODING),
-            )
-            model_batch = bind_prepared_condition_output(
-                prepared_condition, encoded_full.forward_context
-            )
-            clean_full = encoded_full.clean_state
+            clean_full = clean_for_stage
             clean_real = (
                 clean_full
                 if stage.geometry == schedule.target_geometry
@@ -440,9 +390,10 @@ class SwDTrainer(BaseTrainer):
 
         stage_batch = surface.build_scale_forward_context(
             self.adapter,
-            _as_stacked_batch(model_batch, batch_size),
+            as_stacked_batch(model_batch, batch_size),
             stage.geometry,
         )
+        conditioned_anchor = clean_real if _has_inactive_coordinates(clean_real) else None
 
         # Build student input state at stage.sigma_start via adapter.apply_forward_process_noise
         # (preserving active_masks and non-spatial independent audio clock when enabled).
@@ -480,15 +431,15 @@ class SwDTrainer(BaseTrainer):
             active_masks=clean_real.active_masks,
         )
         anchor = coarse_upscaled if coarse_upscaled is not None else clean_real
-        student_input = self.adapter.apply_forward_process_noise(
-            anchor, student_times, _align_noise_to_state(student_noise, anchor)
-        ).state
+        student_input = _preserve_conditioned_coordinates(
+            self.adapter.apply_forward_process_noise(
+                anchor, student_times, _align_noise_to_state(student_noise, anchor)
+            ).state,
+            conditioned_anchor,
+        )
 
         # Build shared probe timestep & noise for DMD / MMD / GAN matching.
-        lo, hi = self.training_args.perturbation_timestep_range
-        probe_sigma = (
-            lo + (hi - lo) * torch.rand((batch_size,), generator=time_gen, dtype=torch.float32)
-        ).to(device)
+        probe_sigma = (lo + (hi - lo) * probe_u).to(device)
         audio_probe_sigma = (
             (
                 lo + (hi - lo) * torch.rand((batch_size,), generator=time_gen, dtype=torch.float32)
@@ -515,14 +466,16 @@ class SwDTrainer(BaseTrainer):
             },
             active_masks=clean_real.active_masks,
         )
-        noised_real = self.adapter.apply_forward_process_noise(
-            clean_real, probe_times, _align_noise_to_state(probe_noise, clean_real)
-        ).state
+        noised_real = _preserve_conditioned_coordinates(
+            self.adapter.apply_forward_process_noise(
+                clean_real, probe_times, _align_noise_to_state(probe_noise, clean_real)
+            ).state,
+            conditioned_anchor,
+        )
 
         return _SwDWorkItem(
-            stage_index=stage_index,
             stage_batch=stage_batch,
-            clean_real=clean_real,
+            conditioned_anchor=conditioned_anchor,
             student_input=student_input,
             student_times=student_times,
             probe_times=probe_times,
@@ -540,9 +493,10 @@ class SwDTrainer(BaseTrainer):
                 source="SwD generator",
                 **self.adapter.offline_training_forward_overrides,
             )
-        return self.adapter.project_velocity_to_clean_state(
+        projected = self.adapter.project_velocity_to_clean_state(
             item.student_input, item.student_times, velocity
         )
+        return _preserve_conditioned_coordinates(projected, item.conditioned_anchor)
 
     def _fake_loss(self, item: _SwDWorkItem) -> torch.Tensor:
         with torch.no_grad():
@@ -553,11 +507,17 @@ class SwDTrainer(BaseTrainer):
             item.probe_times,
             _align_noise_to_state(item.probe_noise, x0_gen_detached),
         )
-        noised_gen = noised_gen_obj.state
+        noised_gen = _preserve_conditioned_coordinates(
+            noised_gen_obj.state, item.conditioned_anchor
+        )
         v_target = noised_gen_obj.target_velocity
 
         args = self.training_args
-        fake_fwd_kwargs = self._guidance_forward_kwargs(args.fake_guidance_scale)
+        fake_fwd_kwargs = (
+            self._single_pass_tap_kwargs()
+            if args.fake_guidance_scale == 1.0
+            else self._guidance_forward_kwargs(args.fake_guidance_scale)
+        )
         cp_size = self._cp_size()
 
         if args.uses_gan_head:
@@ -639,10 +599,13 @@ class SwDTrainer(BaseTrainer):
         gradient leakage and immediately frees the intermediate backbone graph), and attaches
         the exact VJP surrogate back onto ``live_state``.
         """
+        # Only enter accelerator.no_sync when sync_gradients is currently True; nesting no_sync
+        # inside an outer GAS no_sync window causes Accelerate FSDP2 to re-enable sync on exit.
+        enter_no_sync = self.model_bundle is not None and bool(
+            getattr(self.accelerator, "sync_gradients", True)
+        )
         no_sync_ctx = (
-            self.accelerator.no_sync(self.model_bundle)
-            if self.model_bundle is not None
-            else nullcontext()
+            self.accelerator.no_sync(self.model_bundle) if enter_no_sync else nullcontext()
         )
         comp_names = tuple(live_state.component_names)
         leaves = {
@@ -655,6 +618,12 @@ class SwDTrainer(BaseTrainer):
         with weight_context(), no_sync_ctx:
             loss_leaf = build_leaf_loss(leaf_state)
             vjps = torch.autograd.grad(loss_leaf, leaf_list, allow_unused=True, only_inputs=True)
+
+        if all(grad is None for grad in vjps):
+            raise RuntimeError(
+                "SwD input-VJP surrogate received None gradients for every live latent "
+                f"component {comp_names!r}; verify backbone taps depend on the input state"
+            )
 
         surrogate = loss_leaf.detach()
         for comp, grad in zip(comp_names, vjps):
@@ -708,9 +677,9 @@ class SwDTrainer(BaseTrainer):
         noised_gen: LatentState,
     ) -> torch.Tensor:
         """Compute exact input-level VJP of ``L_MMD`` through frozen reference weights."""
-        # Feature-tap MMD extracts single-pass conditional hidden representations (no CFG doubling);
-        # CFG applies exclusively to teacher output velocities inside L_DMD.
-        mmd_kwargs = self._guidance_forward_kwargs(1.0)
+        # Feature-tap MMD extracts single-pass conditional hidden representations (no CFG doubling
+        # and preserving adapter single-pass overrides such as Z-Image guidance_scale=0.0).
+        mmd_kwargs = self._single_pass_tap_kwargs()
         return self._compute_input_vjp_surrogate(
             noised_gen,
             weight_context=self.adapter.use_ref_parameters,
@@ -786,11 +755,18 @@ class SwDTrainer(BaseTrainer):
         args = self.training_args
         cp_size = self._cp_size()
         x0_gen = self._predict_student_x0(item)
-        noised_gen = self.adapter.apply_forward_process_noise(
-            x0_gen, item.probe_times, _align_noise_to_state(item.probe_noise, x0_gen)
-        ).state
+        noised_gen = _preserve_conditioned_coordinates(
+            self.adapter.apply_forward_process_noise(
+                x0_gen, item.probe_times, _align_noise_to_state(item.probe_noise, x0_gen)
+            ).state,
+            item.conditioned_anchor,
+        )
         noised_gen_detached = detach_state(noised_gen)
-        fake_kwargs = self._guidance_forward_kwargs(args.fake_guidance_scale)
+        fake_kwargs = (
+            self._single_pass_tap_kwargs()
+            if args.fake_guidance_scale == 1.0
+            else self._guidance_forward_kwargs(args.fake_guidance_scale)
+        )
 
         losses: list[torch.Tensor] = []
 
@@ -854,9 +830,9 @@ class SwDTrainer(BaseTrainer):
         return torch.stack(losses).sum()
 
     def _step_generator_ema(self) -> None:
-        """Advance primary generator EMA weights after a completed generator optimizer step."""
+        """Advance primary generator EMA weights using 0-based completed update index."""
         with self.adapter.use_component_variant("generator"):
-            self.adapter.ema_step(step=self.step)
+            self.adapter.ema_step(step=max(self.step - 1, 0))
 
     def optimize_batch(self, batch: Any) -> None:
         """Buffer one offline demonstration microbatch and dispatch scheduled role phases."""
@@ -881,13 +857,13 @@ class SwDTrainer(BaseTrainer):
         initial_state: LatentState,
         *,
         initial_geometry: Optional[ScaleGeometry] = None,
-        generator: Optional[torch.Generator] = None,
+        generator: GeneratorLike = None,
         forward_kwargs: Optional[Dict[str, Any]] = None,
     ) -> LatentState:
         """Run progressive few-step evaluation with the generator variant installed."""
         self.adapter.eval()
         first_tensor = next(iter(initial_state.components.values()))
-        stacked = _as_stacked_batch(batch, int(first_tensor.shape[0]))
+        stacked = as_stacked_batch(batch, int(first_tensor.shape[0]))
         with self.adapter.use_component_variant("generator"):
             return progressive_sample_latents(
                 self.adapter,
