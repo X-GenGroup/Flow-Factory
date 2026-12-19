@@ -889,3 +889,96 @@ def test_pr3b_adapter_edge_contracts_sensenova_qwen21_kontext_edit_and_packed_ma
             g1,
         )
         assert bagel_ctx["image_shape"] == (64, 64) and bagel_ctx["generation_input"] is None
+
+
+def test_cross_paradigm_adapter_fixes_h3_aux_skip_and_flat_layout_and_qwen_offline_image_latents(
+    monkeypatch,
+):
+    """Verify H3 skips __aux__ members, syncs flat+nested layout/geometry, and Qwen accepts 3D refs."""
+    from flow_factory.models.minimax_h3.adapters import MiniMaxH3Ref2VAAdapter
+    from flow_factory.models.model_bundle import AUXILIARY_MEMBER_PREFIX
+    from flow_factory.models.qwen_image.qwen_image_edit_plus import QwenImageEditPlusAdapter
+
+    # 1. H3 FSDP2 in-forward checkpointing skips __aux__* trainer heads (e.g. SwD discriminator).
+    seen_components: list[torch.nn.Module] = []
+
+    def _fake_install(comp: torch.nn.Module) -> int:
+        seen_components.append(comp)
+        return 1
+
+    monkeypatch.setattr(
+        "flow_factory.models.minimax_h3.adapters.install_h3_in_forward_block_checkpointing",
+        _fake_install,
+    )
+    tx = torch.nn.Linear(4, 4)
+    aux = torch.nn.Linear(4, 1)
+    bundle = SimpleNamespace(
+        members=torch.nn.ModuleDict({"transformer_ref": tx, f"{AUXILIARY_MEMBER_PREFIX}disc": aux})
+    )
+    h3_adapter = object.__new__(MiniMaxH3Ref2VAAdapter)
+    assert h3_adapter.configure_fsdp2_in_forward_activation_checkpointing(bundle) == 1
+    assert seen_components == [tx]
+
+    # 2. H3 build_scale_forward_context syncs flat latent_height/width/indices + nested layout + geometry.
+    cond_rows = 2
+    target_rows_old = 4  # 1 frame * (4/2) * (4/2)
+    pos_ids = torch.zeros((cond_rows + target_rows_old, 3), dtype=torch.float64)
+    pos_ids[cond_rows:, 0] = 1.0
+    token_tags = torch.zeros((cond_rows + target_rows_old,), dtype=torch.long)
+    video_indices = torch.arange(cond_rows + target_rows_old, dtype=torch.long)
+    layout = {
+        "position_ids": pos_ids,
+        "token_tags": token_tags,
+        "video_indices": video_indices,
+        "num_condition_video_rows": cond_rows,
+    }
+    h3_stub = SimpleNamespace(
+        pipeline=SimpleNamespace(
+            vae_spatial_compression_ratio=16,
+            patch_size=(1, 2, 2),
+            video_tag=1,
+        )
+    )
+    batch = StackedSampleBatch([BaseSample(height=64, width=64)])
+    batch["layout"] = layout
+    batch["position_ids"] = pos_ids
+    batch["token_tags"] = token_tags
+    batch["video_indices"] = video_indices
+    batch["latent_height"] = 4
+    batch["latent_width"] = 4
+    batch["geometry"] = {"height": 64, "width": 64, "latent_height": 4, "latent_width": 4}
+    rebuilt = MiniMaxH3Ref2VAAdapter.multiscale_surface.build_scale_forward_context(
+        h3_stub, batch, ScaleGeometry(96, 128)
+    )
+    # New target rows: 1 * (6/2) * (8/2) = 12 -> total video_indices = 2 + 12 = 14
+    assert rebuilt["latent_height"] == 6 and rebuilt["latent_width"] == 8
+    assert rebuilt["video_indices"].shape == (14,)
+    assert rebuilt["layout"]["video_indices"].shape == (14,)
+    assert rebuilt["geometry"]["height"] == 96 and rebuilt["geometry"]["width"] == 128
+    assert rebuilt["geometry"]["latent_height"] == 6 and rebuilt["geometry"]["latent_width"] == 8
+
+    # 3. Qwen-Image-Edit-Plus forward accepts both online 2D and offline 3D (1, seq, C) image_latents.
+    qwen = object.__new__(QwenImageEditPlusAdapter)
+    seen_shapes: list[tuple[int, ...]] = []
+
+    def _fake_qwen_inner(**kwargs):
+        seen_shapes.append(tuple(kwargs["image_latents"].shape))
+        return SimpleNamespace(to_dict=lambda: {"velocity": kwargs["latents"]})
+
+    qwen._forward = _fake_qwen_inner
+    qwen._select_sample_time = lambda t, idx, bsz, name: t
+    t = torch.tensor([500.0])
+    lat = torch.zeros(1, 4, 8)
+    pe = torch.zeros(1, 2, 8)
+    pm = torch.ones(1, 2, dtype=torch.long)
+    shapes = [[(1, 2, 2), (1, 2, 2)]]
+    for img_lat in ([torch.zeros(6, 8)], [torch.zeros(1, 6, 8)]):
+        qwen.forward(
+            t=t,
+            latents=lat,
+            prompt_embeds=pe,
+            prompt_embeds_mask=pm,
+            img_shapes=shapes,
+            image_latents=img_lat,
+        )
+    assert seen_shapes == [(1, 6, 8), (1, 6, 8)]

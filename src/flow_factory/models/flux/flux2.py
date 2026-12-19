@@ -468,6 +468,7 @@ class Flux2Adapter(Flux2ParallelAdapterMixin, ConfiguredImageOutputAdapterMixin,
         ).to(latents.device, latents.dtype)
         latents = latents * latents_bn_std + latents_bn_mean
         latents = self.pipeline._unpatchify_latents(latents)
+        latents = latents.to(device=self.pipeline.vae.device, dtype=self.pipeline.vae.dtype)
 
         images = self.pipeline.vae.decode(latents, return_dict=False)[0]
         images = self.pipeline.image_processor.postprocess(images, output_type=output_type)
