@@ -369,6 +369,25 @@ class ScaleSchedule:
                         f"ScaleSchedule stages[{index}] with transition='corrected_noise' requires "
                         f"sigma_start strictly in (0, 1), received {curr.sigma_start!r}"
                     )
+                if (
+                    curr.sigma_start != "auto"
+                    and curr.geometry.height % prev.geometry.height == 0
+                    and curr.geometry.width % prev.geometry.width == 0
+                ):
+                    # For exact integer ratios, rho = sqrt(r_h * r_w) is scale-invariant across
+                    # every uniform spatial VAE stride, so infeasible jumps fail fast at parse time.
+                    r_h = curr.geometry.height // prev.geometry.height
+                    r_w = curr.geometry.width // prev.geometry.width
+                    rho = math.sqrt(float(r_h * r_w))
+                    e = float(prev.sigma_end)
+                    min_sigma = (rho * e) / (1.0 - e + rho * e)
+                    if float(curr.sigma_start) + 1e-9 * max(1.0, min_sigma) < min_sigma:
+                        raise ValueError(
+                            f"ScaleSchedule stages[{index}] infeasible corrected_noise jump: "
+                            f"sigma_start={float(curr.sigma_start):.6f} < minimum feasible "
+                            f"sigma_start={min_sigma:.6f} for exit_sigma={e:.6f} and "
+                            f"scale ratio {r_h}x{r_w}"
+                        )
 
     @property
     def num_stages(self) -> int:
@@ -386,28 +405,36 @@ class ScaleSchedule:
         default_transition: TransitionMode = "re_noise_x0",
         default_jump_spec: JumpOperatorSpec = JumpOperatorSpec(),
         default_clean_upsample_mode: CleanUpsampleMode = "bicubic",
+        require_initial_sigma_one: bool = False,
     ) -> "ScaleSchedule":
         if isinstance(raw, ScaleSchedule):
-            return raw
-        if isinstance(raw, (str, bytes)) or not isinstance(raw, Sequence) or not raw:
-            raise TypeError(
-                f"expected non-empty sequence of ScaleStage entries, "
-                f"received {type(raw).__name__}: {raw!r}"
-            )
-        parsed = tuple(
-            (
-                entry
-                if isinstance(entry, ScaleStage)
-                else ScaleStage.from_dict(
-                    entry,
-                    default_transition=default_transition,
-                    default_jump_spec=default_jump_spec,
-                    default_clean_upsample_mode=default_clean_upsample_mode,
+            schedule = raw
+        else:
+            if isinstance(raw, (str, bytes)) or not isinstance(raw, Sequence) or not raw:
+                raise TypeError(
+                    f"expected non-empty sequence of ScaleStage entries, "
+                    f"received {type(raw).__name__}: {raw!r}"
                 )
+            parsed = tuple(
+                (
+                    entry
+                    if isinstance(entry, ScaleStage)
+                    else ScaleStage.from_dict(
+                        entry,
+                        default_transition=default_transition,
+                        default_jump_spec=default_jump_spec,
+                        default_clean_upsample_mode=default_clean_upsample_mode,
+                    )
+                )
+                for entry in raw
             )
-            for entry in raw
-        )
-        return cls(parsed)
+            schedule = cls(parsed)
+        if require_initial_sigma_one and float(schedule.stages[0].sigma_start) != 1.0:
+            raise ValueError(
+                "Pure-noise multi-scale schedules require stages[0].sigma_start == 1.0, "
+                f"received {schedule.stages[0].sigma_start!r}"
+            )
+        return schedule
 
     def resolve_for_latent_grids(self, latent_grids: Sequence[Tuple[int, int]]) -> "ScaleSchedule":
         """Resolve ``'auto'`` ``sigma_start`` entries and validate Theorem 4.1 feasibility."""

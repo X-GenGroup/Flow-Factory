@@ -52,8 +52,26 @@ def test_jump_operator_spec_and_schedule_fail_fast_validation():
     with pytest.raises(ValueError, match="only valid when"):
         JumpOperatorSpec(upsample="tight_frame", beta=0.5)
 
-    # Infeasible corrected_noise rollback (sigma_start < sigma_start*) must fail fast.
-    bad_schedule = ScaleSchedule(
+    # Infeasible integer-ratio corrected_noise rollback fails fast right at construction.
+    with pytest.raises(ValueError, match="infeasible corrected_noise jump"):
+        ScaleSchedule(
+            (
+                ScaleStage(
+                    geometry=ScaleGeometry(64, 64),
+                    sigma_start=1.0,
+                    sigma_end=0.5,
+                    transition="corrected_noise",
+                ),
+                ScaleStage(
+                    geometry=ScaleGeometry(128, 128),
+                    sigma_start=0.55,  # optimal for 2x at exit=0.5 is 2*0.5 / (1 + 0.5) = 0.6667
+                    sigma_end=0.0,
+                    transition="corrected_noise",
+                ),
+            )
+        )
+    # Non-integer rational infeasible rollback fails fast in resolve_for_latent_grids.
+    bad_rational = ScaleSchedule(
         (
             ScaleStage(
                 geometry=ScaleGeometry(64, 64),
@@ -62,15 +80,15 @@ def test_jump_operator_spec_and_schedule_fail_fast_validation():
                 transition="corrected_noise",
             ),
             ScaleStage(
-                geometry=ScaleGeometry(128, 128),
-                sigma_start=0.55,  # optimal for 2x at exit=0.5 is 2*0.5 / (1 + 0.5) = 0.6667
+                geometry=ScaleGeometry(96, 96),
+                sigma_start=0.51,
                 sigma_end=0.0,
                 transition="corrected_noise",
             ),
         )
     )
     with pytest.raises(ValueError, match="infeasible corrected_noise jump"):
-        bad_schedule.resolve_for_latent_grids([(8, 8), (16, 16)])
+        bad_rational.resolve_for_latent_grids([(8, 8), (12, 12)])
 
     # Non-decreasing geometry enforced.
     with pytest.raises(ValueError, match="non-decreasing"):
@@ -982,3 +1000,69 @@ def test_cross_paradigm_adapter_fixes_h3_aux_skip_and_flat_layout_and_qwen_offli
             image_latents=img_lat,
         )
     assert seen_shapes == [(1, 6, 8), (1, 6, 8)]
+
+
+def test_multiscale_core_fp32_autocast_immunity_schedule_guards_and_anchor_failfast():
+    """Verify FP32 SeparableJump under BF16 autocast, strict schedule guards, and anchor restore."""
+    from flow_factory.models.multiscale import (
+        default_restore_conditioned_state,
+        randn_for_generator,
+    )
+
+    # 1. SeparableJump math stays exact FP32 even under outer BF16 autocast.
+    jump = get_separable_jump((6, 6), (9, 9), JumpOperatorSpec(upsample="tight_frame"))
+    x = torch.randn(2, 4, 6, 6, dtype=torch.float32)
+    y_fp32, s1 = jump.jump(x, exit_sigma=0.5, generator=torch.Generator().manual_seed(13))
+    with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
+        y_auto, s2 = jump.jump(x, exit_sigma=0.5, generator=torch.Generator().manual_seed(13))
+    assert s1 == s2
+    torch.testing.assert_close(y_fp32, y_auto, atol=0.0, rtol=0.0)
+
+    # 2. Per-sample generator list produces identical rows independent of batch ordering.
+    g_a = torch.Generator().manual_seed(101)
+    g_b = torch.Generator().manual_seed(202)
+    row_b_solo = randn_for_generator(
+        (1, 4, 6, 6),
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+        generator=[torch.Generator().manual_seed(202)],
+    )
+    rows_ab = randn_for_generator(
+        (2, 4, 6, 6), device=torch.device("cpu"), dtype=torch.float32, generator=[g_a, g_b]
+    )
+    torch.testing.assert_close(rows_ab[1:2], row_b_solo, atol=0.0, rtol=0.0)
+
+    # 3. Pure-noise schedules reject sigma_start != 1.0 and infeasible integer jumps at parse time.
+    with pytest.raises(ValueError, match="sigma_start == 1.0"):
+        ScaleSchedule.from_sequence(
+            [{"height": 64, "width": 64, "sigma_start": 0.8, "sigma_end": 0.0, "num_steps": 1}],
+            require_initial_sigma_one=True,
+        )
+    with pytest.raises(ValueError, match="infeasible corrected_noise jump"):
+        ScaleSchedule.from_sequence(
+            [
+                {"height": 256, "width": 256, "sigma_start": 1.0, "sigma_end": 0.5, "num_steps": 1},
+                {
+                    "height": 512,
+                    "width": 512,
+                    "sigma_start": 0.55,
+                    "sigma_end": 0.0,
+                    "num_steps": 1,
+                },
+            ],
+            default_transition="corrected_noise",
+        )
+
+    # 4. default_restore_conditioned_state restores anchor_state and fails fast when missing.
+    mask = torch.ones(1, 2, 4, dtype=torch.bool)
+    mask[:, 0, :] = False
+    noisy = LatentState({"video": torch.zeros(1, 2, 4)}, active_masks={"video": mask})
+    anchor = LatentState({"video": torch.full((1, 2, 4), 7.0)}, active_masks={"video": mask})
+    batch = StackedSampleBatch([BaseSample(height=64, width=64)])
+    restored = default_restore_conditioned_state(
+        None, noisy, batch, ScaleGeometry(64, 64), anchor_state=anchor
+    )
+    torch.testing.assert_close(restored.components["video"][:, 0, :], torch.full((1, 4), 7.0))
+    torch.testing.assert_close(restored.components["video"][:, 1, :], torch.zeros(1, 4))
+    with pytest.raises(ValueError, match="inactive conditioned coordinates"):
+        default_restore_conditioned_state(None, noisy, batch, ScaleGeometry(64, 64))

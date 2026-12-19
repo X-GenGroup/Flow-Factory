@@ -692,3 +692,162 @@ def test_capture_backbone_features_preserves_nonreentrant_checkpointing_and_fail
     assert cap_re_ok.captured[taps_re[0].name].tokens.requires_grad
     (gx_re,) = torch.autograd.grad(cap_re_ok.captured[taps_re[0].name].tokens.sum(), x_re)
     torch.testing.assert_close(gx_re, gx_paused, atol=0.0, rtol=0.0)
+
+
+def test_capture_backbone_features_post_predict_ops_avoid_nonreentrant_checkpoint_error():
+    """Differentiable tap ops (index_select + layer_norm projection) run outside checkpoint regions."""
+    from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
+        CheckpointImpl,
+        checkpoint_wrapper,
+    )
+
+    from flow_factory.models.backbone_features import (
+        BackboneFeatureSurface,
+        BackboneTapConfig,
+        BlockStackSpec,
+        CapturedTokens,
+        StreamSpec,
+        resolve_backbone_taps,
+    )
+    from flow_factory.trainers.common.backbone_taps import (
+        capture_backbone_features,
+        capture_projected_backbone_features,
+    )
+
+    class _InnerBlock(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.sub = nn.Linear(8, 8, bias=False)
+            self.out = nn.Linear(8, 8, bias=False)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.out(torch.relu(self.sub(x)))
+
+    torch.manual_seed(23)
+    inner = _InnerBlock()
+    wrapped = checkpoint_wrapper(inner, checkpoint_impl=CheckpointImpl.NO_REENTRANT)
+    select_idx = torch.tensor([0, 2, 3], dtype=torch.long)
+    surface = BackboneFeatureSurface(
+        stacks={
+            "blocks": BlockStackSpec(
+                resolve_blocks=lambda _adapter, _sigma: [inner.sub],
+                streams={
+                    "image": StreamSpec(
+                        spatial_rank=2,
+                        select_raw=lambda out: out,
+                        # index_select saves extra autograd tensors if executed inside the hook.
+                        build=lambda tokens, _ctx: CapturedTokens(
+                            tokens=tokens.index_select(1, select_idx),
+                            spatial_shape=(1, 3),
+                        ),
+                    )
+                },
+            )
+        },
+        default_stack="blocks",
+    )
+
+    class _Adapter:
+        backbone_feature_surface = surface
+        trajectory_component_order = ("latent",)
+
+        def forward_state(self, *, state, **_kw):
+            return SimpleNamespace(
+                velocity=LatentState({"latent": wrapped(state.components["latent"])})
+            )
+
+    adapter = _Adapter()
+    trainer = SimpleNamespace(
+        adapter=adapter,
+        accelerator=SimpleNamespace(
+            device=torch.device("cpu"),
+            state=SimpleNamespace(fsdp_plugin=None),
+            mixed_precision="no",
+        ),
+        model_bundle=None,
+    )
+    batch = StackedSampleBatch([BaseSample(height=16, width=16)])
+    times = ComponentTimes(
+        timestep={"latent": torch.tensor([500.0])},
+        next_timestep={"latent": torch.tensor([0.0])},
+        sigma={"latent": torch.tensor([0.5])},
+        next_sigma={"latent": torch.tensor([0.0])},
+    )
+    x0 = torch.randn(1, 4, 8)
+    taps = resolve_backbone_taps(
+        adapter, [BackboneTapConfig(stream="image", depth=0.0, layer_norm=True, pool="mean")]
+    )
+
+    # 1. capture_projected_backbone_features with index_select + layer_norm=True (previously CheckpointError!)
+    x_proj = x0.clone().detach().requires_grad_(True)
+    feats = capture_projected_backbone_features(
+        trainer, batch, LatentState({"latent": x_proj}), times, taps
+    )
+    (gx_proj,) = torch.autograd.grad(feats[taps[0].name].pow(2).sum(), x_proj)
+    x_proj_ref = x0.clone().detach().requires_grad_(True)
+    feats_ref = capture_projected_backbone_features(
+        trainer,
+        batch,
+        LatentState({"latent": x_proj_ref}),
+        times,
+        taps,
+        pause_gradient_checkpointing=True,
+    )
+    (gx_proj_ref,) = torch.autograd.grad(feats_ref[taps[0].name].pow(2).sum(), x_proj_ref)
+    torch.testing.assert_close(gx_proj, gx_proj_ref, atol=0.0, rtol=0.0)
+
+    # 2. capture_backbone_features with index_select also succeeds with bit-exact gradients.
+    x_raw = x0.clone().detach().requires_grad_(True)
+    cap_raw = capture_backbone_features(trainer, batch, LatentState({"latent": x_raw}), times, taps)
+    (gx_raw,) = torch.autograd.grad(cap_raw.captured[taps[0].name].tokens.pow(2).sum(), x_raw)
+    assert torch.count_nonzero(gx_raw) > 0
+
+
+def test_tiled_rbf_mmd_has_exact_gradients_and_linear_saved_memory():
+    """Chunked RBF MMD matches dense oracle on values/gradients while saving O(L*D) tensors."""
+    from flow_factory.trainers.distillation.feature_matching import patch_mmd_loss
+
+    torch.manual_seed(31)
+    saved_elements_by_len: dict[int, int] = {}
+    for seq_len in (64, 128):
+        x = torch.randn(2, seq_len, 8)
+        y_base = torch.randn(2, seq_len, 8)
+        y_dense = y_base.clone().detach().requires_grad_(True)
+        y_tiled = y_base.clone().detach().requires_grad_(True)
+
+        from flow_factory.models.backbone_features import CapturedTokens
+
+        loss_dense = patch_mmd_loss(
+            CapturedTokens(tokens=x),
+            CapturedTokens(tokens=y_dense),
+            kernel="rbf",
+            rbf_sigma=1.5,
+            chunk_size=None,
+        )
+        (g_dense,) = torch.autograd.grad(loss_dense, y_dense)
+
+        saved: list[int] = []
+
+        def _pack(t: torch.Tensor):
+            saved.append(t.numel())
+            return t
+
+        with torch.autograd.graph.saved_tensors_hooks(_pack, lambda t: t):
+            loss_tiled = patch_mmd_loss(
+                CapturedTokens(tokens=x),
+                CapturedTokens(tokens=y_tiled),
+                kernel="rbf",
+                rbf_sigma=1.5,
+                chunk_size=32,
+            )
+        (g_tiled,) = torch.autograd.grad(loss_tiled, y_tiled)
+
+        torch.testing.assert_close(loss_tiled, loss_dense, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(g_tiled, g_dense, atol=1e-5, rtol=1e-5)
+        saved_elements_by_len[seq_len] = sum(saved)
+
+    # Doubling sequence length must grow saved elements linearly (~2x), not quadratically (~4x).
+    ratio = saved_elements_by_len[128] / saved_elements_by_len[64]
+    assert (
+        ratio < 2.2
+    ), f"expected linear O(L) saved memory, got ratio={ratio:.2f} ({saved_elements_by_len})"

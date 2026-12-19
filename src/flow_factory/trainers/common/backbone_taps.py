@@ -450,8 +450,9 @@ def _run_tap_session(
     ctx_state = context_state if context_state is not None else state
 
     active_meshes = active_token_meshes(trainer)
-    captured_chunks: dict[str, list[Any]] = {tap.name: [] for tap in resolved_taps}
-    seen_counts: dict[str, int] = {tap.name: 0 for tap in resolved_taps}
+    raw_captures: dict[str, list[tuple[Any, Mapping[str, Any]]]] = {
+        tap.name: [] for tap in resolved_taps
+    }
     outer_grad_enabled = torch.is_grad_enabled()
     state_requires_grad = any(t.requires_grad for t in state.components.values())
 
@@ -466,70 +467,12 @@ def _run_tap_session(
                     "CheckpointImpl.REENTRANT or use_reentrant=True); use non-reentrant "
                     "checkpointing (use_reentrant=False) or pass pause_gradient_checkpointing=True."
                 )
-            raw = tap.stream_spec.select_raw(output)
-            if isinstance(raw, DTensor):
-                tokens = raw.full_tensor()
-            else:
-                tokens = raw
-                for axis in tap.stream_spec.sharded_meshes:
-                    axis_mesh = active_meshes.get(axis)
-                    if axis_mesh is not None:
-                        tokens = gather_replicated_tokens(
-                            tokens, axis_mesh, dim=tap.stream_spec.gather_dim
-                        )
-                cp_mesh = active_meshes.get("cp")
-                if cp_mesh is not None and "cp" not in tap.stream_spec.sharded_meshes:
-                    tokens = scale_backward_gradient(tokens, 1.0 / cp_mesh.size())
-            if outer_grad_enabled and state_requires_grad and not tokens.requires_grad:
-                raise RuntimeError(
-                    f"Backbone tap {tap.name!r} captured detached tokens (requires_grad=False) "
-                    "for an input state requiring gradients; verify activation checkpointing is "
-                    "non-reentrant (use_reentrant=False) or pass pause_gradient_checkpointing=True."
-                )
-            meta = current_backbone_tap_meta()
-            seen = seen_counts[tap.name]
-            if tap.stream_spec.gather_dim == 0:
-                batch_step = int(meta.get("batch_size", chunk_size - seen))
-            else:
-                batch_step = int(tokens.shape[0])
-            if batch_step < 1 or seen + batch_step > chunk_size:
-                raise RuntimeError(
-                    f"Backbone tap {tap.name!r} captured batch step {batch_step} at offset {seen}, "
-                    f"exceeding chunk_size={chunk_size}; verify CFG is disabled and auxiliary "
-                    "prefill passes use suspend_backbone_taps()"
-                )
-            sub_samples = batch.samples[seen : seen + batch_step]
-            sub_batch = _slice_stacked_batch(
-                batch,
-                seen,
-                seen + batch_step,
-                device,
-                upcast_to_fp32=upcast_sub_batch_to_fp32,
+            # Capture only the raw block output and immutable metadata inside the hook so all
+            # differentiable post-processing (gather, stream extraction, LayerNorm/projection)
+            # executes strictly outside non-reentrant activation-checkpoint regions.
+            raw_captures[tap.name].append(
+                (tap.stream_spec.select_raw(output), dict(current_backbone_tap_meta()))
             )
-            sub_state = slice_latent_state(ctx_state, seen, seen + batch_step)
-            if explicit_sigma is not None:
-                sub_sigma = float(explicit_sigma)
-            elif primary_sigmas.ndim >= 1 and primary_sigmas.shape[0] == chunk_size:
-                sub_sigma = float(primary_sigmas[seen : seen + batch_step].detach().mean().item())
-            else:
-                sub_sigma = float(primary_sigmas.detach().mean().item())
-
-            ctx = TapRuntimeContext(
-                adapter=adapter,
-                batch=sub_batch,
-                samples=sub_samples,
-                state=sub_state,
-                sigma=sub_sigma,
-                call_meta=meta,
-            )
-            captured = tap.stream_spec.build(tokens, ctx)
-            if captured.tokens.shape[0] != batch_step:
-                raise RuntimeError(
-                    f"Backbone tap {tap.name!r} built batch size {captured.tokens.shape[0]}, "
-                    f"expected {batch_step}"
-                )
-            captured_chunks[tap.name].append(on_captured(tap, captured))
-            seen_counts[tap.name] = seen + batch_step
 
         return hook
 
@@ -648,7 +591,73 @@ def _run_tap_session(
         else:
             forward_output = predict()
 
+    captured_chunks: dict[str, list[Any]] = {tap.name: [] for tap in resolved_taps}
+    seen_counts: dict[str, int] = {tap.name: 0 for tap in resolved_taps}
     for tap in resolved_taps:
+        for raw, meta in raw_captures[tap.name]:
+            if isinstance(raw, DTensor):
+                tokens = raw.full_tensor()
+            else:
+                tokens = raw
+                for axis in tap.stream_spec.sharded_meshes:
+                    axis_mesh = active_meshes.get(axis)
+                    if axis_mesh is not None:
+                        tokens = gather_replicated_tokens(
+                            tokens, axis_mesh, dim=tap.stream_spec.gather_dim
+                        )
+                cp_mesh = active_meshes.get("cp")
+                if cp_mesh is not None and "cp" not in tap.stream_spec.sharded_meshes:
+                    tokens = scale_backward_gradient(tokens, 1.0 / cp_mesh.size())
+            if outer_grad_enabled and state_requires_grad and not tokens.requires_grad:
+                raise RuntimeError(
+                    f"Backbone tap {tap.name!r} captured detached tokens (requires_grad=False) "
+                    "for an input state requiring gradients; verify activation checkpointing is "
+                    "non-reentrant (use_reentrant=False) or pass pause_gradient_checkpointing=True."
+                )
+            seen = seen_counts[tap.name]
+            if tap.stream_spec.gather_dim == 0:
+                batch_step = int(meta.get("batch_size", chunk_size - seen))
+            else:
+                batch_step = int(tokens.shape[0])
+            if batch_step < 1 or seen + batch_step > chunk_size:
+                raise RuntimeError(
+                    f"Backbone tap {tap.name!r} captured batch step {batch_step} at offset {seen}, "
+                    f"exceeding chunk_size={chunk_size}; verify CFG is disabled and auxiliary "
+                    "prefill passes use suspend_backbone_taps()"
+                )
+            sub_samples = batch.samples[seen : seen + batch_step]
+            sub_batch = _slice_stacked_batch(
+                batch,
+                seen,
+                seen + batch_step,
+                device,
+                upcast_to_fp32=upcast_sub_batch_to_fp32,
+            )
+            sub_state = slice_latent_state(ctx_state, seen, seen + batch_step)
+            if explicit_sigma is not None:
+                sub_sigma = float(explicit_sigma)
+            elif primary_sigmas.ndim >= 1 and primary_sigmas.shape[0] == chunk_size:
+                sub_sigma = float(primary_sigmas[seen : seen + batch_step].detach().mean().item())
+            else:
+                sub_sigma = float(primary_sigmas.detach().mean().item())
+
+            ctx = TapRuntimeContext(
+                adapter=adapter,
+                batch=sub_batch,
+                samples=sub_samples,
+                state=sub_state,
+                sigma=sub_sigma,
+                call_meta=meta,
+            )
+            captured = tap.stream_spec.build(tokens, ctx)
+            if captured.tokens.shape[0] != batch_step:
+                raise RuntimeError(
+                    f"Backbone tap {tap.name!r} built batch size {captured.tokens.shape[0]}, "
+                    f"expected {batch_step}"
+                )
+            captured_chunks[tap.name].append(on_captured(tap, captured))
+            seen_counts[tap.name] = seen + batch_step
+
         if seen_counts[tap.name] != chunk_size:
             raise RuntimeError(
                 f"Backbone tap {tap.name!r} captured {seen_counts[tap.name]} samples, "

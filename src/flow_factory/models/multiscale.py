@@ -34,9 +34,9 @@ from __future__ import annotations
 
 import functools
 import math
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Any, Optional, Tuple
+from typing import Any, Optional, Tuple, Union
 
 import torch
 import torch.nn.functional as F
@@ -61,16 +61,32 @@ from .parallelism.plan import sequence_parallel_enabled
 SpatialTransformFn = Callable[[torch.Tensor, Tuple[int, int]], torch.Tensor]
 
 
+GeneratorLike = Optional[Union[torch.Generator, Sequence[torch.Generator]]]
+
+
 def randn_for_generator(
     shape: Tuple[int, ...],
     *,
     device: torch.device,
     dtype: torch.dtype,
-    generator: Optional[torch.Generator],
+    generator: GeneratorLike,
 ) -> torch.Tensor:
-    """Draw standard normal noise safely whether ``generator`` lives on CPU or CUDA."""
+    """Draw standard normal noise safely for a single or per-sample sequence of generators."""
     if generator is None:
         return torch.randn(shape, device=device, dtype=dtype)
+    if isinstance(generator, (list, tuple)):
+        if not shape or len(generator) != shape[0]:
+            raise ValueError(
+                f"per-sample generator list length {len(generator)} must match batch size "
+                f"shape[0]={shape[0] if shape else None}"
+            )
+        return torch.stack(
+            [
+                randn_for_generator(shape[1:], device=device, dtype=dtype, generator=row_gen)
+                for row_gen in generator
+            ],
+            dim=0,
+        )
     gen_device = getattr(generator, "device", None)
     if gen_device is not None and gen_device.type != device.type:
         return torch.randn(shape, generator=generator, device=gen_device, dtype=torch.float32).to(
@@ -283,9 +299,10 @@ class SeparableJump:
                 out = out.repeat_interleave(self._block_w, dim=-1)
             return out
         assert self._up_h is not None and self._up_w is not None
-        up_h = self._up_h.to(device=latent.device)
-        up_w = self._up_w.to(device=latent.device)
-        return torch.einsum("Hh,...hw,Ww->...HW", up_h, latent.float(), up_w).to(latent.dtype)
+        with torch.amp.autocast(device_type=latent.device.type, enabled=False):
+            up_h = self._up_h.to(device=latent.device, dtype=torch.float32)
+            up_w = self._up_w.to(device=latent.device, dtype=torch.float32)
+            return torch.einsum("Hh,...hw,Ww->...HW", up_h, latent.float(), up_w).to(latent.dtype)
 
     def down(self, latent: torch.Tensor) -> torch.Tensor:
         """Downsample ``(..., H, W) -> (..., h, w)`` using exact area box averaging."""
@@ -294,19 +311,22 @@ class SeparableJump:
                 f"SeparableJump.down expected trailing spatial shape {self.target_hw}, "
                 f"received {tuple(latent.shape)}"
             )
-        if self.is_exact_integer_block_copy:
-            h, w = self.source_hw
-            prefix = latent.shape[:-2]
-            return (
-                latent.float()
-                .reshape(*prefix, h, self._block_h, w, self._block_w)
-                .mean(dim=(-3, -1))
-                .to(latent.dtype)
+        with torch.amp.autocast(device_type=latent.device.type, enabled=False):
+            if self.is_exact_integer_block_copy:
+                h, w = self.source_hw
+                prefix = latent.shape[:-2]
+                return (
+                    latent.float()
+                    .reshape(*prefix, h, self._block_h, w, self._block_w)
+                    .mean(dim=(-3, -1))
+                    .to(latent.dtype)
+                )
+            assert self._down_h is not None and self._down_w is not None
+            down_h = self._down_h.to(device=latent.device, dtype=torch.float32)
+            down_w = self._down_w.to(device=latent.device, dtype=torch.float32)
+            return torch.einsum("hH,...HW,wW->...hw", down_h, latent.float(), down_w).to(
+                latent.dtype
             )
-        assert self._down_h is not None and self._down_w is not None
-        down_h = self._down_h.to(device=latent.device)
-        down_w = self._down_w.to(device=latent.device)
-        return torch.einsum("hH,...HW,wW->...hw", down_h, latent.float(), down_w).to(latent.dtype)
 
     def corrective_noise(
         self,
@@ -316,7 +336,7 @@ class SeparableJump:
         exit_sigma: float,
         device: torch.device,
         dtype: torch.dtype,
-        generator: Optional[torch.Generator] = None,
+        generator: GeneratorLike = None,
     ) -> torch.Tensor:
         """Sample corrective Gaussian ``xi`` matching Theorem 4.1(b)/(c) covariance."""
         if len(shape) < 2 or tuple(shape[-2:]) != self.target_hw:
@@ -339,25 +359,26 @@ class SeparableJump:
         cov_ratio = (kappa * e / s) ** 2  # <= 1 / lambda_max
 
         raw = randn_for_generator(shape, device=device, dtype=torch.float32, generator=generator)
-        if self.is_exact_integer_block_copy:
-            block_mean = self.up(self.down(raw))
-            detail = raw - block_mean
-            mean_scale = math.sqrt(max(0.0, 1.0 - cov_ratio * self.lambda_max))
-            return (s * (mean_scale * block_mean + detail)).to(dtype)
+        with torch.amp.autocast(device_type=device.type, enabled=False):
+            if self.is_exact_integer_block_copy:
+                block_mean = self.up(self.down(raw))
+                detail = raw - block_mean
+                mean_scale = math.sqrt(max(0.0, 1.0 - cov_ratio * self.lambda_max))
+                return (s * (mean_scale * block_mean + detail)).to(dtype)
 
-        assert (
-            self._eig_h is not None
-            and self._eig_w is not None
-            and self._basis_h is not None
-            and self._basis_w is not None
-        )
-        eig_outer = torch.outer(self._eig_h, self._eig_w) * cov_ratio
-        noise_scale = (1.0 - eig_outer).clamp_min(0.0).sqrt().to(device=device)
-        basis_h = self._basis_h.to(device=device)
-        basis_w = self._basis_w.to(device=device)
-        coeff = torch.einsum("Hi,...HW,Wj->...ij", basis_h, raw, basis_w) * noise_scale
-        xi = s * torch.einsum("Hi,...ij,Wj->...HW", basis_h, coeff, basis_w)
-        return xi.to(dtype)
+            assert (
+                self._eig_h is not None
+                and self._eig_w is not None
+                and self._basis_h is not None
+                and self._basis_w is not None
+            )
+            eig_outer = torch.outer(self._eig_h, self._eig_w) * cov_ratio
+            noise_scale = (1.0 - eig_outer).clamp_min(0.0).sqrt().to(device=device)
+            basis_h = self._basis_h.to(device=device, dtype=torch.float32)
+            basis_w = self._basis_w.to(device=device, dtype=torch.float32)
+            coeff = torch.einsum("Hi,...HW,Wj->...ij", basis_h, raw, basis_w) * noise_scale
+            xi = s * torch.einsum("Hi,...ij,Wj->...HW", basis_h, coeff, basis_w)
+            return xi.to(dtype)
 
     def jump(
         self,
@@ -365,23 +386,24 @@ class SeparableJump:
         *,
         exit_sigma: float,
         start_sigma: Optional[float] = None,
-        generator: Optional[torch.Generator] = None,
+        generator: GeneratorLike = None,
     ) -> Tuple[torch.Tensor, float]:
         """Lift a coarse noisy state at ``exit_sigma`` to fine noisy state at ``start_sigma``."""
         resolved_start = (
             self.optimal_start_sigma(exit_sigma) if start_sigma is None else float(start_sigma)
         )
         kappa = (1.0 - resolved_start) / (1.0 - exit_sigma)
-        upsampled = self.up(coarse_latent)
-        xi = self.corrective_noise(
-            tuple(upsampled.shape),
-            start_sigma=resolved_start,
-            exit_sigma=exit_sigma,
-            device=upsampled.device,
-            dtype=upsampled.dtype,
-            generator=generator,
-        )
-        return (kappa * upsampled.float() + xi.float()).to(coarse_latent.dtype), resolved_start
+        with torch.amp.autocast(device_type=coarse_latent.device.type, enabled=False):
+            upsampled = self.up(coarse_latent.float())
+            xi = self.corrective_noise(
+                tuple(upsampled.shape),
+                start_sigma=resolved_start,
+                exit_sigma=exit_sigma,
+                device=upsampled.device,
+                dtype=torch.float32,
+                generator=generator,
+            )
+            return (kappa * upsampled + xi).to(coarse_latent.dtype), resolved_start
 
 
 @functools.lru_cache(maxsize=256)
@@ -420,9 +442,10 @@ def resample_spatial_grid(
     if (src_h, src_w) == (target_h, target_w):
         return tensor
     if mode == "area":
-        mat_h = area_matrix_1d(src_h, target_h).to(device=tensor.device, dtype=torch.float32)
-        mat_w = area_matrix_1d(src_w, target_w).to(device=tensor.device, dtype=torch.float32)
-        return torch.einsum("Hh,...hw,Ww->...HW", mat_h, tensor.float(), mat_w).to(tensor.dtype)
+        with torch.amp.autocast(device_type=tensor.device.type, enabled=False):
+            mat_h = area_matrix_1d(src_h, target_h).to(device=tensor.device, dtype=torch.float32)
+            mat_w = area_matrix_1d(src_w, target_w).to(device=tensor.device, dtype=torch.float32)
+            return torch.einsum("Hh,...hw,Ww->...HW", mat_h, tensor.float(), mat_w).to(tensor.dtype)
 
     prefix = tensor.shape[:-2]
     flat = tensor.reshape(-1, 1, src_h, src_w)
@@ -430,7 +453,8 @@ def resample_spatial_grid(
     kwargs: dict[str, Any] = {"size": (target_h, target_w), "mode": mode}
     if mode in ("bilinear", "bicubic"):
         kwargs["align_corners"] = False
-    resized = F.interpolate(flat.to(interp_dtype), **kwargs)
+    with torch.amp.autocast(device_type=tensor.device.type, enabled=False):
+        resized = F.interpolate(flat.to(interp_dtype), **kwargs)
     return resized.reshape(*prefix, target_h, target_w).to(tensor.dtype)
 
 
@@ -449,7 +473,7 @@ def renoise_upscaled_clean(
     *,
     sigma_next: float,
     mode: CleanUpsampleMode = "bicubic",
-    generator: Optional[torch.Generator] = None,
+    generator: GeneratorLike = None,
 ) -> torch.Tensor:
     """SwD-style stage jump: upscale clean ``x0_hat`` and re-noise with fresh i.i.d. Gaussian."""
     sigma = _require_finite_float(sigma_next, "sigma_next")
@@ -472,37 +496,51 @@ def default_restore_conditioned_state(
     state: LatentState,
     stage_batch: StackedSampleBatch,
     _geometry: ScaleGeometry,
+    *,
+    anchor_state: Optional[LatentState] = None,
 ) -> LatentState:
-    """Default restoration of fixed conditioned coordinates where ``active_masks == False``.
+    """Restore fixed conditioned coordinates where ``active_masks == False``.
 
-    Supports both full-shape ``latent_condition`` matching ``tensor.shape`` and
-    single-frame broadcast ``(B, C, 1, H, W)`` conditions (e.g. Wan2.2 expanded I2V).
+    Prefers ``anchor_state`` (captured from the initial conditioned state and resampled to
+    the current stage), falling back to ``stage_batch['latent_condition']`` (supporting both
+    full-shape and single-frame ``(B, C, 1, H, W)`` broadcast conditions). Raises ``ValueError``
+    when a component has inactive coordinates without any matching anchor or condition tensor.
     """
     if state.active_masks is None:
         return state
     condition = stage_batch.get("latent_condition")
-    if not isinstance(condition, torch.Tensor):
-        return state
     new_components = dict(state.components)
     for comp, mask in state.active_masks.items():
         tensor = new_components[comp]
+        bool_mask = mask.to(device=tensor.device, dtype=torch.bool)
+        if bool(bool_mask.all().item()):
+            continue
         cond_aligned: Optional[torch.Tensor] = None
-        if tuple(condition.shape) == tuple(tensor.shape):
-            cond_aligned = condition
-        elif (
-            condition.ndim == 5
-            and tensor.ndim == 5
-            and condition.shape[0] == tensor.shape[0]
-            and condition.shape[1] == tensor.shape[1]
-            and condition.shape[2] == 1
-            and condition.shape[3:] == tensor.shape[3:]
-        ):
-            cond_aligned = condition.expand_as(tensor)
-        if cond_aligned is not None:
-            bool_mask = mask.to(device=tensor.device, dtype=torch.bool)
-            new_components[comp] = torch.where(
-                bool_mask, tensor, cond_aligned.to(device=tensor.device, dtype=tensor.dtype)
+        if anchor_state is not None and comp in anchor_state.components:
+            cand = anchor_state.components[comp]
+            if tuple(cand.shape) == tuple(tensor.shape):
+                cond_aligned = cand
+        if cond_aligned is None and isinstance(condition, torch.Tensor):
+            if tuple(condition.shape) == tuple(tensor.shape):
+                cond_aligned = condition
+            elif (
+                condition.ndim == 5
+                and tensor.ndim == 5
+                and condition.shape[0] == tensor.shape[0]
+                and condition.shape[1] == tensor.shape[1]
+                and condition.shape[2] == 1
+                and condition.shape[3:] == tensor.shape[3:]
+            ):
+                cond_aligned = condition.expand_as(tensor)
+        if cond_aligned is None:
+            raise ValueError(
+                f"component {comp!r} has inactive conditioned coordinates "
+                f"(active_mask has False entries) but neither anchor_state nor "
+                f"stage_batch['latent_condition'] matches shape {tuple(tensor.shape)}"
             )
+        new_components[comp] = torch.where(
+            bool_mask, tensor, cond_aligned.to(device=tensor.device, dtype=tensor.dtype)
+        )
     return LatentState(new_components, active_masks=state.active_masks)
 
 
@@ -535,6 +573,8 @@ class MultiScaleSurface:
     restore_conditioned_state: Optional[
         Callable[[Any, LatentState, StackedSampleBatch, ScaleGeometry], LatentState]
     ] = None
+    prepare_stage_condition: Optional[Callable[[Any, Any, ScaleGeometry, int], Any]] = None
+    eval_init_at_target_geometry: bool = False
 
     def __post_init__(self) -> None:
         if not self.spatial_components:
@@ -552,7 +592,7 @@ def validate_multiscale_schedule_for_adapter_class(
     *,
     tp_size: int = 1,
     cp_size: int = 1,
-    sequence_parallel: bool = False,
+    sequence_parallel: Optional[bool] = None,
 ) -> None:
     """Validate every stage of ``schedule`` against an adapter class before loading weights."""
     surface = getattr(adapter_cls, "multiscale_surface", None)
@@ -563,12 +603,13 @@ def validate_multiscale_schedule_for_adapter_class(
         )
     _require_pos_int(tp_size, "tp_size")
     _require_pos_int(cp_size, "cp_size")
-    if type(sequence_parallel) is not bool:
+    if sequence_parallel is not None and type(sequence_parallel) is not bool:
         raise TypeError(
-            f"expected bool for sequence_parallel, received {type(sequence_parallel).__name__}"
+            "expected bool or None for sequence_parallel, received "
+            f"{type(sequence_parallel).__name__}"
         )
     # Only require token-axis divisibility by tp_size when sequence parallelism actually
-    # shards tokens across TP ranks for this adapter.
+    # shards tokens across TP ranks for this adapter (preserving None -> adapter default).
     token_tp_size = (
         tp_size if tp_size > 1 and sequence_parallel_enabled(adapter_cls, sequence_parallel) else 1
     )
