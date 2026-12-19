@@ -233,11 +233,10 @@ def _build_wan_i2v_multiscale_surface() -> MultiScaleSurface:
         state: LatentState,
         stage_batch: StackedSampleBatch,
         _geometry: ScaleGeometry,
+        *,
+        anchor_state: Optional[LatentState] = None,
     ) -> LatentState:
         """Restore Wan2.2 TI2V/I2V conditioned frames (full or expanded 1-frame broadcast)."""
-        cond = stage_batch.get("latent_condition")
-        if not isinstance(cond, torch.Tensor) or cond.ndim != 5:
-            return state
         latent = state.components["latent"]
         mask = (
             state.active_masks.get("latent")
@@ -246,22 +245,73 @@ def _build_wan_i2v_multiscale_surface() -> MultiScaleSurface:
         )
         if not isinstance(mask, torch.Tensor):
             return state
-        if tuple(cond.shape) == tuple(latent.shape):
-            cond_aligned = cond
-        elif (
-            cond.shape[0] == latent.shape[0]
-            and cond.shape[1] == latent.shape[1]
-            and cond.shape[2] == 1
-            and cond.shape[3:] == latent.shape[3:]
-        ):
-            cond_aligned = cond.expand_as(latent)
-        else:
-            return state
         bool_mask = mask.to(device=latent.device, dtype=torch.bool)
+        if bool(bool_mask.all().item()):
+            return state
+
+        cond_aligned: Optional[torch.Tensor] = None
+        if anchor_state is not None and "latent" in anchor_state.components:
+            cand = anchor_state.components["latent"]
+            if tuple(cand.shape) == tuple(latent.shape):
+                cond_aligned = cand
+        if cond_aligned is None:
+            cond = stage_batch.get("latent_condition")
+            if isinstance(cond, torch.Tensor) and cond.ndim == 5:
+                if tuple(cond.shape) == tuple(latent.shape):
+                    cond_aligned = cond
+                elif (
+                    cond.shape[0] == latent.shape[0]
+                    and cond.shape[1] == latent.shape[1]
+                    and cond.shape[2] == 1
+                    and cond.shape[3:] == latent.shape[3:]
+                ):
+                    cond_aligned = cond.expand_as(latent)
+        if cond_aligned is None:
+            raise ValueError(
+                "Wan2 I2V has inactive conditioned frames (first_frame_mask == 0), "
+                f"but neither anchor_state nor latent_condition matches shape {tuple(latent.shape)}"
+            )
         restored = torch.where(
             bool_mask, latent, cond_aligned.to(device=latent.device, dtype=latent.dtype)
         )
         return LatentState({"latent": restored}, active_masks=state.active_masks)
+
+    def prepare_stage_condition(
+        adapter: Any,
+        prepared_condition: Any,
+        geometry: ScaleGeometry,
+        _batch_size: int,
+    ) -> Any:
+        """Resample Wan2 I2V ``latent_condition`` and ``first_frame_mask`` to stage resolution."""
+        from ..condition_state import PreparedConditionState
+
+        target_hw = resolve_grid(adapter, geometry)
+
+        def _resample_mapping(mapping: Mapping[str, Any]) -> dict[str, Any]:
+            copied = dict(mapping)
+            cond = copied.get("latent_condition")
+            if (
+                isinstance(cond, torch.Tensor)
+                and cond.ndim == 5
+                and tuple(cond.shape[-2:]) != target_hw
+            ):
+                copied["latent_condition"] = resample_spatial_grid(cond, target_hw, mode="area")
+            mask = copied.get("first_frame_mask")
+            if (
+                isinstance(mask, torch.Tensor)
+                and mask.ndim == 5
+                and tuple(mask.shape[-2:]) != target_hw
+            ):
+                copied["first_frame_mask"] = resample_binary_mask(mask, target_hw)
+            return copied
+
+        if isinstance(prepared_condition, PreparedConditionState):
+            return PreparedConditionState(
+                condition=_resample_mapping(prepared_condition.condition),
+                forward_context=_resample_mapping(prepared_condition.forward_context),
+                output_context=_resample_mapping(prepared_condition.output_context),
+            )
+        return _resample_mapping(prepared_condition)
 
     return MultiScaleSurface(
         spatial_components=("latent",),
@@ -272,6 +322,8 @@ def _build_wan_i2v_multiscale_surface() -> MultiScaleSurface:
         ),
         resolve_latent_grid=resolve_grid,
         restore_conditioned_state=restore_condition,
+        prepare_stage_condition=prepare_stage_condition,
+        eval_init_at_target_geometry=True,
     )
 
 
@@ -315,6 +367,11 @@ class Wan2_I2V_Adapter(BaseAdapter):
     offline_training_forward_overrides = MappingProxyType(
         {"guidance_scale": 1.0, "guidance_scale_2": 1.0}
     )
+
+    def reference_guidance_kwargs(self, guidance_scale: float) -> Dict[str, object]:
+        """Propagate CFG symmetrically across single- and dual-transformer Wan checkpoints."""
+        return {"guidance_scale": guidance_scale, "guidance_scale_2": guidance_scale}
+
     # Wan2.2 trains both transformer and transformer_2 but uses only one per
     # timestep (boundary_ratio), so under DDP the other's trainable params get no
     # gradient in a given step. Ignored under DeepSpeed/FSDP.

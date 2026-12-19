@@ -1254,6 +1254,27 @@ def build_ltx2_backbone_surface() -> BackboneFeatureSurface:
             tokens = tokens[:, :target_len]
         return CapturedTokens(tokens=tokens, valid_mask=None, spatial_shape=None)
 
+    def _resolve_ltx2_audio_dim(adapter: Any, block: torch.nn.Module) -> int:
+        cfg = getattr(getattr(adapter, "pipeline", None), "transformer", None)
+        cfg = getattr(cfg, "config", None)
+        if cfg is not None:
+            heads = getattr(cfg, "audio_num_attention_heads", None)
+            head_dim = getattr(cfg, "audio_attention_head_dim", None)
+            if isinstance(heads, int) and isinstance(head_dim, int):
+                return heads * head_dim
+        for attr in ("audio_attn1", "audio_ff", "audio_norm1"):
+            sub = getattr(block, attr, None)
+            if sub is None:
+                continue
+            for mod in sub.modules():
+                if isinstance(mod, torch.nn.LayerNorm) and mod.normalized_shape:
+                    return int(mod.normalized_shape[-1])
+                if isinstance(mod, torch.nn.Linear):
+                    return int(mod.in_features)
+        raise ValueError(
+            f"Unable to resolve LTX-2 audio token channel dim from {type(block).__name__}"
+        )
+
     return BackboneFeatureSurface(
         stacks={
             "blocks": BlockStackSpec(
@@ -1268,6 +1289,7 @@ def build_ltx2_backbone_surface() -> BackboneFeatureSurface:
                         spatial_rank=0,
                         select_raw=select_output_tensor(1),
                         build=build_audio,
+                        channel_dim_resolver=_resolve_ltx2_audio_dim,
                     ),
                 },
             )
@@ -1462,14 +1484,11 @@ def build_ltx2_multiscale_surface(*, has_conditioning_mask: bool = False):
         state: LatentState,
         stage_batch: StackedSampleBatch,
         _geometry: ScaleGeometry,
+        *,
+        anchor_state: Optional[LatentState] = None,
     ) -> LatentState:
         """Restore packed LTX-2 I2AV conditioned video tokens where inactive."""
         if not has_conditioning_mask:
-            return state
-        cond = stage_batch.get("condition_latents")
-        if not isinstance(cond, torch.Tensor):
-            cond = stage_batch.get("latent_condition")
-        if not isinstance(cond, torch.Tensor):
             return state
         video = state.components["video"]
         mask = state.active_masks.get("video") if state.active_masks is not None else None
@@ -1478,16 +1497,70 @@ def build_ltx2_multiscale_surface(*, has_conditioning_mask: bool = False):
             if isinstance(cmask, torch.Tensor):
                 # conditioning_mask == 1 marks fixed conditioned tokens; active == ~cmask.
                 mask = ~cmask.to(dtype=torch.bool)
-        if not isinstance(mask, torch.Tensor) or tuple(cond.shape) != tuple(video.shape):
+        if not isinstance(mask, torch.Tensor):
             return state
         bool_mask = mask.to(device=video.device, dtype=torch.bool)
         if bool_mask.ndim == 2 and video.ndim == 3:
             bool_mask = bool_mask.unsqueeze(-1)
+        if bool(bool_mask.all().item()):
+            return state
+
+        cond: Optional[torch.Tensor] = None
+        if anchor_state is not None and "video" in anchor_state.components:
+            cand = anchor_state.components["video"]
+            if tuple(cand.shape) == tuple(video.shape):
+                cond = cand
+        if cond is None:
+            for key in ("condition_latents", "latent_condition"):
+                cand = stage_batch.get(key)
+                if isinstance(cand, torch.Tensor) and tuple(cand.shape) == tuple(video.shape):
+                    cond = cand
+                    break
+        if cond is None:
+            raise ValueError(
+                "LTX-2 I2AV has inactive conditioned video tokens (conditioning_mask == 1), "
+                f"but neither anchor_state nor stage_batch condition matches shape {tuple(video.shape)}"
+            )
         new_components = dict(state.components)
         new_components["video"] = torch.where(
             bool_mask, video, cond.to(device=video.device, dtype=video.dtype)
         )
         return LatentState(new_components, active_masks=state.active_masks)
+
+    def prepare_stage_condition(
+        adapter: Any,
+        prepared_condition: Any,
+        geometry: ScaleGeometry,
+        _batch_size: int,
+    ) -> Any:
+        """Resample LTX-2 I2AV ``condition_video_latents`` to stage latent resolution."""
+        if not has_conditioning_mask:
+            return prepared_condition
+        from ..condition_state import PreparedConditionState
+        from ..multiscale import resample_spatial_grid
+
+        target_hw = resolve_grid(adapter, geometry)
+
+        def _resample_mapping(mapping: Mapping[str, Any]) -> dict[str, Any]:
+            copied = dict(mapping)
+            video_cond = copied.get("condition_video_latents")
+            if (
+                isinstance(video_cond, torch.Tensor)
+                and video_cond.ndim == 5
+                and tuple(video_cond.shape[-2:]) != target_hw
+            ):
+                copied["condition_video_latents"] = resample_spatial_grid(
+                    video_cond, target_hw, mode="area"
+                )
+            return copied
+
+        if isinstance(prepared_condition, PreparedConditionState):
+            return PreparedConditionState(
+                condition=_resample_mapping(prepared_condition.condition),
+                forward_context=_resample_mapping(prepared_condition.forward_context),
+                output_context=_resample_mapping(prepared_condition.output_context),
+            )
+        return _resample_mapping(prepared_condition)
 
     return MultiScaleSurface(
         spatial_components=("video",),
@@ -1499,4 +1572,6 @@ def build_ltx2_multiscale_surface(*, has_conditioning_mask: bool = False):
         ),
         resolve_latent_grid=resolve_grid,
         restore_conditioned_state=restore_condition if has_conditioning_mask else None,
+        prepare_stage_condition=prepare_stage_condition if has_conditioning_mask else None,
+        eval_init_at_target_geometry=has_conditioning_mask,
     )

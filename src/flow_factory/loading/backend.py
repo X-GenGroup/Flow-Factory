@@ -93,7 +93,7 @@ class BackendLoadRuntime:
         ``requires_grad``, materialization) across every rank before broadcasting so
         rank-local RNG divergence never silently constructs mismatched heads.
         """
-        if not modules or self.accelerator.num_processes <= 1 or not dist.is_initialized():
+        if self.accelerator.num_processes <= 1 or not dist.is_initialized():
             return
         tensors: dict[int, tuple[str, torch.Tensor]] = {}
         for index, module in enumerate(modules):
@@ -120,6 +120,8 @@ class BackendLoadRuntime:
                 "auxiliary module rank-0 synchronization requires matching, materialized, "
                 "unsharded parameters and buffers on every rank"
             )
+        if not values:
+            return
         with torch.no_grad():
             for _, tensor in values:
                 original_device = tensor.device
