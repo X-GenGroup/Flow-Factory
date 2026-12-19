@@ -35,7 +35,7 @@ from flow_factory.trainers.common.backbone_taps import (
     BackboneTapCapture,
     capture_backbone_features,
 )
-from flow_factory.trainers.distillation.feature_matching import (
+from flow_factory.trainers.common.feature_matching import (
     multi_tap_patch_mmd_loss,
     patch_mmd_loss,
 )
@@ -805,7 +805,7 @@ def test_capture_backbone_features_post_predict_ops_avoid_nonreentrant_checkpoin
 
 def test_tiled_rbf_mmd_has_exact_gradients_and_linear_saved_memory():
     """Chunked RBF MMD matches dense oracle on values/gradients while saving O(L*D) tensors."""
-    from flow_factory.trainers.distillation.feature_matching import patch_mmd_loss
+    from flow_factory.trainers.common.feature_matching import patch_mmd_loss
 
     torch.manual_seed(31)
     saved_elements_by_len: dict[int, int] = {}

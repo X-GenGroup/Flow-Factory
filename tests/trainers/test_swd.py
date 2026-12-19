@@ -22,11 +22,11 @@ import torch
 import yaml
 
 from flow_factory.hparams import Arguments, BackboneTapConfig, SwDTrainingArguments
-from flow_factory.trainers.distillation.offline_multirole import (
+from flow_factory.trainers.distillation.swd import SwDTrainer
+from flow_factory.trainers.multirole.offline import (
     OfflineMultiRoleScheduler,
     OfflineMultiRoleState,
 )
-from flow_factory.trainers.distillation.swd import SwDTrainer
 from flow_factory.trainers.registry import get_trainer_class
 
 
@@ -157,11 +157,11 @@ def test_offline_multirole_scheduler_ttur_cadence_and_state_resume():
     )
     with (
         patch(
-            "flow_factory.trainers.distillation.offline_multirole.run_role_phase",
+            "flow_factory.trainers.multirole.offline.run_role_phase",
             fake_run_role_phase,
         ),
         patch(
-            "flow_factory.trainers.distillation.offline_multirole.log_distillation_metrics",
+            "flow_factory.trainers.multirole.offline.log_distillation_metrics",
             lambda _t: None,
         ),
     ):
@@ -282,11 +282,11 @@ def test_swd_first_principles_contracts_vjp_ema_optimizer_defaults_taps_and_vali
     )
     with (
         patch(
-            "flow_factory.trainers.distillation.offline_multirole.run_role_phase",
+            "flow_factory.trainers.multirole.offline.run_role_phase",
             lambda *_a, **_kw: True,
         ),
         patch(
-            "flow_factory.trainers.distillation.offline_multirole.log_distillation_metrics",
+            "flow_factory.trainers.multirole.offline.log_distillation_metrics",
             lambda _t: None,
         ),
     ):
@@ -692,8 +692,8 @@ def test_swd_p0_fixes_conditioned_coords_cfg_ema_ttur_overflow_nested_nosync_and
 
     from flow_factory.models.multiscale import ScaleGeometry, default_restore_conditioned_state
     from flow_factory.samples import BaseSample, LatentState, StackedSampleBatch
-    from flow_factory.trainers.distillation import offline_multirole
-    from flow_factory.trainers.distillation.offline_multirole import (
+    from flow_factory.trainers.multirole import offline as offline_multirole
+    from flow_factory.trainers.multirole.offline import (
         OfflineMultiRoleScheduler,
         OfflineMultiRoleState,
     )

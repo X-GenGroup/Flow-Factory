@@ -19339,7 +19339,7 @@ cases:
   owners:
   - src/flow_factory/hparams/training_args/_backbone_taps.py
   - src/flow_factory/trainers/common/backbone_taps.py
-  - src/flow_factory/trainers/distillation/feature_matching.py
+  - src/flow_factory/trainers/common/feature_matching.py
   command: [python3, -m, pytest, -q, tests/trainers/test_backbone_taps_and_mmd.py]
   fixture: Synthetic role-aware adapters, masked token clouds, tiled RBF MMD and activation checkpointing wrappers.
   fixture_kind: synthetic
@@ -19363,7 +19363,7 @@ cases:
   facets: [objective, parity, distributed, runtime_state]
   owners:
   - src/flow_factory/trainers/common/backbone_taps.py
-  - src/flow_factory/trainers/distillation/feature_matching.py
+  - src/flow_factory/trainers/common/feature_matching.py
   - src/flow_factory/models/parallelism/collectives.py
   command: [python3, -m, pytest, -q, -s, tests/distributed/test_backbone_taps_parity.py]
   fixture: Native SD3.5 LoRA under DP=2 vs FSDP2 TP=2 x SP x CP=2 x DP=2 with and without FSDP2 activation checkpointing.
@@ -19393,7 +19393,7 @@ cases:
   facets: [objective, distributed, runtime_state]
   owners:
   - src/flow_factory/models/model_bundle.py
-  - src/flow_factory/trainers/distillation/gan_head.py
+  - src/flow_factory/trainers/common/gan_head.py
   command: [python3, -m, pytest, -q, tests/trainers/test_auxiliary_bundle_head.py]
   fixture: Synthetic multi-role bundle with FeatureDiscriminatorHead, Muon AdamW-fallback routing, CP grad scaling, ZeRO-2 freeze simulation, and runtime identity tracking.
   fixture_kind: synthetic
@@ -19417,7 +19417,7 @@ cases:
   facets: [objective, distributed, checkpoint, runtime_state]
   owners:
   - src/flow_factory/models/model_bundle.py
-  - src/flow_factory/trainers/distillation/gan_head.py
+  - src/flow_factory/trainers/common/gan_head.py
   - src/flow_factory/loading/backend.py
   command:
   - python3
@@ -19451,7 +19451,7 @@ cases:
   facets: [objective, distributed, checkpoint, runtime_state]
   owners:
   - src/flow_factory/models/model_bundle.py
-  - src/flow_factory/trainers/distillation/gan_head.py
+  - src/flow_factory/trainers/common/gan_head.py
   - src/flow_factory/trainers/common/model_preparation.py
   command:
   - python3
@@ -19485,7 +19485,7 @@ cases:
   facets: [objective, distributed, checkpoint, runtime_state]
   owners:
   - src/flow_factory/models/model_bundle.py
-  - src/flow_factory/trainers/distillation/gan_head.py
+  - src/flow_factory/trainers/common/gan_head.py
   command:
   - python3
   - -m
@@ -19518,7 +19518,7 @@ cases:
   facets: [objective, parity, distributed, checkpoint, runtime_state]
   owners:
   - src/flow_factory/models/model_bundle.py
-  - src/flow_factory/trainers/distillation/gan_head.py
+  - src/flow_factory/trainers/common/gan_head.py
   - src/flow_factory/trainers/common/model_preparation.py
   command:
   - python3
@@ -19665,7 +19665,7 @@ cases:
   facets: [objective, runtime_state]
   owners:
   - src/flow_factory/hparams/training_args/swd.py
-  - src/flow_factory/trainers/distillation/offline_multirole.py
+  - src/flow_factory/trainers/multirole/offline.py
   - src/flow_factory/trainers/distillation/swd.py
   command: [python3, -m, pytest, -q, tests/trainers/test_swd.py]
   fixture: Synthetic three-mode SwD config tests, offline TTUR scheduler, full-weight real-teacher input-VJP oracle, stream-aware channel inference, and EMA step triggers.
@@ -19694,7 +19694,7 @@ cases:
   facets: [objective, parity, distributed, checkpoint, runtime_state]
   owners:
   - src/flow_factory/trainers/distillation/swd.py
-  - src/flow_factory/trainers/distillation/offline_multirole.py
+  - src/flow_factory/trainers/multirole/offline.py
   - tests/distributed/test_swd_native.py
   command:
   - python3

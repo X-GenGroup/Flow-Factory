@@ -20,7 +20,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, List, Optional
 
-from .distillation_runtime import log_distillation_metrics, run_role_phase
+from ..distillation.distillation_runtime import log_distillation_metrics, run_role_phase
 
 _STATE_VERSION = 1
 

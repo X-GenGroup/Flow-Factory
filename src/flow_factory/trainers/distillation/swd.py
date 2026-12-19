@@ -45,6 +45,13 @@ from ...utils.noise_schedule import TIMESTEP_MAX
 from ..abc import BaseTrainer
 from ..common.backbone_taps import capture_backbone_features
 from ..common.context_parallel import ContextParallelTrainingCapability
+from ..common.feature_matching import multi_tap_patch_mmd_loss
+from ..common.gan_head import (
+    FeatureDiscriminatorHead,
+    adversarial_discriminator_loss,
+    adversarial_generator_loss,
+    freeze_role_parameters,
+)
 from ..common.group_noise import (
     STREAM_FORWARD_NOISE,
     identity_timestep_generator,
@@ -65,16 +72,9 @@ from ..common.progressive_sampling import (
     run_progressive_sample_batch,
 )
 from ..forward_process import forward_velocity_state
+from ..multirole.offline import OfflineMultiRoleScheduler, OfflineMultiRoleState
 from .distillation_runtime import detach_state, record_distillation_metric
 from .distribution_matching import dmd_generator_loss, flow_matching_loss
-from .feature_matching import multi_tap_patch_mmd_loss
-from .gan_head import (
-    FeatureDiscriminatorHead,
-    adversarial_discriminator_loss,
-    adversarial_generator_loss,
-    freeze_role_parameters,
-)
-from .offline_multirole import OfflineMultiRoleScheduler, OfflineMultiRoleState
 
 
 def infer_tap_channel_dim(adapter: Any, taps: Sequence[ResolvedBackboneTap]) -> int:
