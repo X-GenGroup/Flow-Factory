@@ -329,26 +329,25 @@ def run_progressive_sample_batch(
     per-sample deterministic jump RNG and adapter-owned guidance kwargs, decodes final
     target-scale media onto ``base_samples``, and feeds ``reward_buffer`` when provided.
     """
-    # Start from unresolved training schedule so 'auto' sigma resolves cleanly on
-    # aspect-ratio-derived geometries (e.g. Qwen-Image-Edit with non-square references).
+    # Pass nominal stage geometry into init_samples_fn so adapters with auto_resize=True
+    # (e.g. Qwen-Image-Edit-Plus) apply calculate_dimensions exactly once, yielding the
+    # exact effective_schedule target geometry without double aspect-ratio rounding.
     unresolved_schedule = trainer.training_args.resolved_scale_schedule
-    schedule = resolve_effective_schedule_for_batch(trainer.adapter, unresolved_schedule, batch)
-    finest = schedule.target_geometry
     guidance_scale = extra_inference_kwargs.get("guidance_scale", trainer.eval_args.guidance_scale)
     eval_gen = extra_inference_kwargs.get("generator")
 
-    init_geom = eval_init_geometry(trainer.adapter, schedule, batch)
+    nominal_init_geom = eval_init_geometry(trainer.adapter, unresolved_schedule, batch)
     init_kwargs: dict[str, Any] = {
         **extra_inference_kwargs,
-        "height": init_geom.height,
-        "width": init_geom.width,
+        "height": nominal_init_geom.height,
+        "width": nominal_init_geom.width,
         "num_inference_steps": 1,
         "trajectory_indices": [0],
         "initial_state_only": True,
         "compute_log_prob": False,
     }
-    if init_geom.num_frames is not None:
-        init_kwargs["num_frames"] = init_geom.num_frames
+    if nominal_init_geom.num_frames is not None:
+        init_kwargs["num_frames"] = nominal_init_geom.num_frames
 
     base_samples = init_samples_fn(init_kwargs)
     stacked = BaseSample.stack(base_samples)
@@ -356,15 +355,19 @@ def run_progressive_sample_batch(
     move_stacked_batch_to_device(stacked, device)
     # Preserve input-batch reference size metadata (e.g. condition_image_sizes / condition_images)
     # that BaseSample.stack does not copy, so effective aspect-ratio schedule never reverts.
-    merged_meta = {**batch, **stacked}
-    effective_schedule = resolve_effective_schedule_for_batch(
-        trainer.adapter, unresolved_schedule, merged_meta
-    )
+    if extra_inference_kwargs.get("auto_resize") is False:
+        effective_schedule = trainer._resolved_schedule()
+    else:
+        merged_meta = {**batch, **stacked}
+        effective_schedule = resolve_effective_schedule_for_batch(
+            trainer.adapter, unresolved_schedule, merged_meta
+        )
     finest = effective_schedule.target_geometry
-    if init_geom == schedule.target_geometry:
-        init_geom = finest
-    elif init_geom == schedule.stages[0].geometry:
-        init_geom = effective_schedule.stages[0].geometry
+    init_geom = (
+        finest
+        if nominal_init_geom == unresolved_schedule.target_geometry
+        else effective_schedule.stages[0].geometry
+    )
     init_state = extract_initial_latent_state(trainer.adapter, stacked, base_samples, device=device)
 
     jump_generators = _build_per_sample_jump_generators(trainer, base_samples, eval_gen)
