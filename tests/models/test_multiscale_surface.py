@@ -1098,6 +1098,7 @@ def test_multiscale_core_fp32_autocast_immunity_schedule_guards_and_anchor_failf
     )
 
     ti2v_stub = SimpleNamespace(
+        sequence_parallel_by_default=False,
         multiscale_surface=make_grid_multiscale_surface(
             vae_scale_attr="vae_scale_factor_spatial",
             spatial_multiple=16,
@@ -1114,7 +1115,7 @@ def test_multiscale_core_fp32_autocast_immunity_schedule_guards_and_anchor_failf
             parallelism_args=SimpleNamespace(
                 effective_tensor_parallel_size=2,
                 effective_context_parallel_size=1,
-                sequence_parallel=None,
+                sequence_parallel=True,
             )
         ),
     )
@@ -1133,6 +1134,10 @@ def test_multiscale_core_fp32_autocast_immunity_schedule_guards_and_anchor_failf
     )
     with pytest.raises(ValueError, match="loaded token count 27"):
         resolve_schedule_for_adapter(ti2v_stub, sched_27)
+    # When adapter defaults SP off (SimpleNamespace lacks sequence_parallel_plan) and sp=None,
+    # TP=2 does NOT shard tokens so 27 tokens is accepted.
+    ti2v_stub.config.parallelism_args.sequence_parallel = None
+    assert resolve_schedule_for_adapter(ti2v_stub, sched_27).num_stages == 1
 
 
 def test_minimax_h3_fl2va_and_t2va_layout_rebuild_matches_official_diffusers_bit_for_bit():

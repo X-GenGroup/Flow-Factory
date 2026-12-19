@@ -639,7 +639,7 @@ def _validate_loaded_adapter_parallel_tokens(
     tp_size = int(getattr(par, "effective_tensor_parallel_size", 1) or 1)
     cp_size = int(getattr(par, "effective_context_parallel_size", 1) or 1)
     sp = getattr(par, "sequence_parallel", None)
-    token_tp = tp_size if (tp_size > 1 and sp is not False) else 1
+    token_tp = tp_size if (tp_size > 1 and sequence_parallel_enabled(adapter, sp)) else 1
     divisor = token_tp * cp_size
     if divisor <= 1:
         return
