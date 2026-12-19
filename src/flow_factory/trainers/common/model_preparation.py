@@ -185,8 +185,16 @@ class ModelPreparation:
             spec.module for spec in self._auxiliary_specs.values() if spec.sync_from_rank0
         )
         # Always enter synchronize_auxiliary_modules on every rank (including empty tuples) so
-        # cross-rank count-mismatch validation collectives never deadlock.
-        self.load_coordinator.synchronize_auxiliary_modules(aux_sync_modules)
+        # cross-rank count-mismatch validation collectives never deadlock; tolerate minimal
+        # test-double coordinators only when aux_sync_modules is empty.
+        sync_aux = getattr(self.load_coordinator, "synchronize_auxiliary_modules", None)
+        if callable(sync_aux):
+            sync_aux(aux_sync_modules)
+        elif aux_sync_modules:
+            raise AttributeError(
+                f"{type(self.load_coordinator).__name__} must implement "
+                "synchronize_auxiliary_modules when auxiliary modules require rank-0 sync"
+            )
         self.load_coordinator.synchronize_initial_state(registry.bundle_members().values())
         all_members = {**registry.bundle_members(), **self._auxiliary_bundle_members()}
         resolve_target_materialization(self.accelerator, type(self.adapter), self.parallelism)

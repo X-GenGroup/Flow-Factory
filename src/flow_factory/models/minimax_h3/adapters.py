@@ -476,17 +476,26 @@ def _build_h3_multiscale_surface():
                 else:
                     ref_spans.append((row, row + 1))
             for span_start, span_stop in ref_spans:
-                is_video_ref_soundtrack = (
-                    span_stop < target_start
-                    and int(token_tags[span_stop].item()) == video_tag
-                    and abs(
-                        float(pos_ids[span_stop, 0].item()) - float(pos_ids[span_start, 0].item())
-                    )
-                    < 1e-6
-                )
-                if is_video_ref_soundtrack:
-                    continue
+                # If a video reference block immediately follows span_stop, its paired soundtrack
+                # rows are precisely the rows in [span_start, span_stop) with rotary_time >=
+                # pos_ids[span_stop, 0]; any earlier rows in the same contiguous span belong to
+                # preceding pure-audio references (e.g. [audio, video+audio] ordering).
+                vid_rotary_cutoff: Optional[float] = None
+                if span_stop < target_start and int(token_tags[span_stop].item()) == video_tag:
+                    vid_t = float(pos_ids[span_stop, 0].item())
+                    # Video-ref soundtrack shares vid_t (whereas an image ref after pure audio has
+                    # vid_t strictly greater than every audio row's start time).
+                    if any(
+                        abs(float(pos_ids[r, 0].item()) - vid_t) < 1e-6
+                        for r in range(span_start, span_stop)
+                    ):
+                        vid_rotary_cutoff = vid_t
                 for row in range(span_start, span_stop):
+                    if (
+                        vid_rotary_cutoff is not None
+                        and float(pos_ids[row, 0].item()) >= vid_rotary_cutoff - 1e-6
+                    ):
+                        continue
                     old_x = float(prefix_pos[row, 2].item())
                     if abs(old_x - old_w_first) < 1e-6:
                         prefix_pos[row, 2] = width_first
