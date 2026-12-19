@@ -268,38 +268,74 @@ def _build_qwen_edit_multiscale_surface():
 
         from ...hparams.training_args._multiscale import ScaleSchedule
 
-        sizes_raw = None
-        for container in (
-            batch,
-            getattr(batch, "output_context", None),
-            getattr(batch, "forward_context", None),
-            getattr(batch, "condition", None),
-        ):
-            if not isinstance(container, Mapping):
-                continue
+        containers = [
+            c
+            for c in (
+                batch,
+                getattr(batch, "output_context", None),
+                getattr(batch, "forward_context", None),
+                getattr(batch, "condition", None),
+            )
+            if isinstance(c, Mapping)
+        ]
+
+        ref_w: Optional[float] = None
+        ref_h: Optional[float] = None
+        for container in containers:
             for key in ("condition_image_sizes", "vae_image_sizes"):
                 val = container.get(key)
-                if val is not None:
-                    sizes_raw = val
-                    break
-            if sizes_raw is not None:
+                if val is None:
+                    continue
+                if isinstance(val, torch.Tensor):
+                    val = val.detach().cpu().tolist()
+                if isinstance(val, (list, tuple)) and len(val) > 0:
+                    # Support [(w, h), ...], [[(w, h), ...]], and flat (w, h).
+                    entry = val[0]
+                    if (
+                        isinstance(entry, (list, tuple))
+                        and len(entry) > 0
+                        and isinstance(entry[0], (list, tuple))
+                    ):
+                        sample_sizes = entry
+                    elif isinstance(entry, (list, tuple)):
+                        sample_sizes = val
+                    elif len(val) == 2 and all(isinstance(x, (int, float)) for x in val):
+                        sample_sizes = [val]
+                    else:
+                        sample_sizes = []
+                    if len(sample_sizes) > 0 and len(sample_sizes[-1]) == 2:
+                        ref_w, ref_h = float(sample_sizes[-1][0]), float(sample_sizes[-1][1])
+                        break
+            if ref_w is not None:
                 break
-        if sizes_raw is None:
-            return schedule
-        # Support both single-sample [(w, h), ...] and batched [[(w, h), ...]].
-        sample_sizes = (
-            sizes_raw[0]
-            if isinstance(sizes_raw, (list, tuple))
-            and sizes_raw
-            and isinstance(sizes_raw[0], (list, tuple))
-            and sizes_raw[0]
-            and isinstance(sizes_raw[0][0], (list, tuple))
-            else sizes_raw
-        )
-        if not sample_sizes:
-            return schedule
-        ref_w, ref_h = sample_sizes[-1]
-        if ref_w <= 0 or ref_h <= 0:
+
+        if ref_w is None:
+            from PIL import Image
+
+            for container in containers:
+                imgs = container.get("condition_images")
+                if isinstance(imgs, (list, tuple)) and len(imgs) > 0:
+                    first = imgs[0]
+                    if isinstance(first, (list, tuple)) and len(first) > 0:
+                        cand = first[-1]
+                    else:
+                        cand = imgs[-1]
+                    if isinstance(cand, Image.Image):
+                        ref_w, ref_h = float(cand.size[0]), float(cand.size[1])
+                        break
+                shapes = container.get("img_shapes")
+                if (
+                    isinstance(shapes, (list, tuple))
+                    and len(shapes) > 0
+                    and isinstance(shapes[0], (list, tuple))
+                    and len(shapes[0]) >= 2
+                ):
+                    ref_shape = shapes[0][-1]
+                    if isinstance(ref_shape, (list, tuple)) and len(ref_shape) == 3:
+                        ref_h, ref_w = float(ref_shape[1]), float(ref_shape[2])
+                        break
+
+        if ref_w is None or ref_h is None or ref_w <= 0 or ref_h <= 0:
             return schedule
         multiple = int(adapter.pipeline.vae_scale_factor) * 2
         effective_stages = []

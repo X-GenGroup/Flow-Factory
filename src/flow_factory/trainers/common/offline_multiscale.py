@@ -268,6 +268,7 @@ def prepare_multiscale_stage_targets(
     identity: Tuple[int, ...],
     *,
     need_prev_stage: bool = False,
+    nominal_schedule: Optional[ScaleSchedule] = None,
 ) -> Tuple[LatentState, Optional[LatentState], dict[str, Any]]:
     """Encode offline demonstration targets for ``stage_index`` under ``stage_encoding_mode``.
 
@@ -281,6 +282,7 @@ def prepare_multiscale_stage_targets(
           ``clean_prev_state`` is ``None``, and ``model_batch`` is bound at target resolution.
     """
     stage = schedule.stages[stage_index]
+    nominal_stage = nominal_schedule.stages[stage_index] if nominal_schedule is not None else stage
     if trainer.training_args.stage_encoding_mode == "pixel_encode":
         media_k = (
             output.target_media
@@ -293,7 +295,7 @@ def prepare_multiscale_stage_targets(
             adapter=trainer.adapter,
             batch_size=len(output.target_media),
         )
-        with stage_output_geometry(trainer.adapter, stage.geometry):
+        with stage_output_geometry(trainer.adapter, nominal_stage.geometry):
             encoded_k = trainer.adapter.encode_output_state(
                 media_k,
                 cond_k,
@@ -302,6 +304,11 @@ def prepare_multiscale_stage_targets(
         clean_prev_state: Optional[LatentState] = None
         if need_prev_stage and stage_index > 0:
             prev_geom = schedule.stages[stage_index - 1].geometry
+            nominal_prev_geom = (
+                nominal_schedule.stages[stage_index - 1].geometry
+                if nominal_schedule is not None
+                else prev_geom
+            )
             media_prev = (
                 output.target_media
                 if prev_geom == schedule.target_geometry
@@ -313,7 +320,7 @@ def prepare_multiscale_stage_targets(
                 adapter=trainer.adapter,
                 batch_size=len(output.target_media),
             )
-            with stage_output_geometry(trainer.adapter, prev_geom):
+            with stage_output_geometry(trainer.adapter, nominal_prev_geom):
                 encoded_prev = trainer.adapter.encode_output_state(
                     media_prev,
                     cond_prev,
