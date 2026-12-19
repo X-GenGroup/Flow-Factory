@@ -387,25 +387,51 @@ def _build_h3_multiscale_surface():
         if target_geometry.num_frames is not None:
             updates["num_frames"] = target_geometry.num_frames
         raw_layout = batch.get("layout")
+        rebuilt_for_flat: Optional[Mapping[str, Any]] = None
         if isinstance(raw_layout, list) and raw_layout:
-            updates["layout"] = [
+            rebuilt_list = [
                 _rebuild_layout_dict(adapter, entry, dst_h_lat, dst_w_lat) for entry in raw_layout
             ]
+            updates["layout"] = rebuilt_list
+            rebuilt_for_flat = rebuilt_list[0]
         elif isinstance(raw_layout, Mapping):
-            updates["layout"] = _rebuild_layout_dict(adapter, raw_layout, dst_h_lat, dst_w_lat)
+            rebuilt_single = _rebuild_layout_dict(adapter, raw_layout, dst_h_lat, dst_w_lat)
+            updates["layout"] = rebuilt_single
+            rebuilt_for_flat = rebuilt_single
         elif "position_ids" in batch and "video_indices" in batch:
-            rebuilt = _rebuild_layout_dict(adapter, batch, dst_h_lat, dst_w_lat)
-            for key in (
-                "position_ids",
-                "token_tags",
-                "video_indices",
-                "latent_height",
-                "latent_width",
-            ):
-                if key in rebuilt:
-                    updates[key] = rebuilt[key]
-            # Keep nested layout dict synchronized for both forward and backbone taps.
-            updates["layout"] = rebuilt
+            rebuilt_single = _rebuild_layout_dict(adapter, batch, dst_h_lat, dst_w_lat)
+            updates["layout"] = rebuilt_single
+            rebuilt_for_flat = rebuilt_single
+
+        if rebuilt_for_flat is not None:
+            for key in ("position_ids", "token_tags", "video_indices"):
+                if key in batch and key in rebuilt_for_flat:
+                    updates[key] = rebuilt_for_flat[key]
+        if "latent_height" in batch:
+            updates["latent_height"] = dst_h_lat
+        if "latent_width" in batch:
+            updates["latent_width"] = dst_w_lat
+
+        raw_geom = batch.get("geometry")
+        if isinstance(raw_geom, list) and raw_geom:
+            updates["geometry"] = [
+                {
+                    **entry,
+                    "height": target_geometry.height,
+                    "width": target_geometry.width,
+                    "latent_height": dst_h_lat,
+                    "latent_width": dst_w_lat,
+                }
+                for entry in raw_geom
+            ]
+        elif isinstance(raw_geom, Mapping):
+            updates["geometry"] = {
+                **raw_geom,
+                "height": target_geometry.height,
+                "width": target_geometry.width,
+                "latent_height": dst_h_lat,
+                "latent_width": dst_w_lat,
+            }
         return clone_batch_with_updates(batch, updates)
 
     return MultiScaleSurface(
@@ -704,9 +730,13 @@ class _MiniMaxH3WorkflowAdapter:
                 "MiniMax H3 FSDP2 checkpointing expected a ModelBundle ModuleDict, "
                 f"received {type(members).__name__}"
             )
+        from ..model_bundle import AUXILIARY_MEMBER_PREFIX
+
         configured = 0
         seen = set()
-        for component in members.values():
+        for member_name, component in members.items():
+            if member_name.startswith(AUXILIARY_MEMBER_PREFIX):
+                continue
             if id(component) in seen:
                 continue
             seen.add(id(component))
