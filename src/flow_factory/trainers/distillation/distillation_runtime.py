@@ -20,7 +20,7 @@ import inspect
 import math
 import random
 import zlib
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from numbers import Real
 from typing import (
     TYPE_CHECKING,
@@ -835,7 +835,9 @@ def run_role_phase(
     role_name: str,
     work_items: Sequence[RoleWorkItem],
     loss_fn: Callable[[RoleWorkItem], torch.Tensor],
-) -> None:
+    *,
+    frozen_roles: Sequence[str] = (),
+) -> bool:
     """Run one exclusive role phase over same-role auto-GAS work items.
 
     Args:
@@ -843,9 +845,17 @@ def run_role_phase(
         role_name: Active trainable role for this phase.
         work_items: Same-role accumulation window; one item per backward.
         loss_fn: Maps one work item to one scalar loss.
+        frozen_roles: Optional sibling roles whose authoritative parameters and
+            auxiliary head views must stay frozen across forward and backward.
     """
     if not work_items:
         raise ValueError(f"{role_name} phase expected at least one work item, received none")
+    from .gan_head import freeze_role_parameters
+
+    role_state = trainer.role_optimization.roles[role_name]
+    prev_step = getattr(role_state, "step", 0)
+    stepped = False
+
     # Keep the role routed for the complete forward/backward window. Activation
     # checkpointing recomputes the forward during backward; if the inner loss
     # context has already restored another variant, FSDP1 observes a different
@@ -864,19 +874,24 @@ def run_role_phase(
             disable=not trainer.show_progress_bar or len(work_items) < 2,
         ):
             with trainer.role_optimization.microbatch():
-                loss = loss_fn(work_item)
-                record_distillation_metric(trainer, f"train/{role_name}_loss", loss)
-                # Nested score/reference contexts can change PEFT's active
-                # adapter without changing the registry's logical role. Re-enter
-                # immediately before backward so activation-checkpoint
-                # recomputation sees exactly the adapter used by the live forward.
-                with trainer.adapter.use_component_variant(role_name):
-                    trainer._backward_full_output_loss(loss, role=True)
-                trainer._finish_role_microbatch()
+                with ExitStack() as freeze_stack:
+                    for frozen_role in frozen_roles:
+                        freeze_stack.enter_context(freeze_role_parameters(trainer, frozen_role))
+                    loss = loss_fn(work_item)
+                    record_distillation_metric(trainer, f"train/{role_name}_loss", loss)
+                    # Nested score/reference contexts can change PEFT's active
+                    # adapter without changing the registry's logical role. Re-enter
+                    # immediately before backward so activation-checkpoint
+                    # recomputation sees exactly the adapter used by the live forward.
+                    with trainer.adapter.use_component_variant(role_name):
+                        trainer._backward_full_output_loss(loss, role=True)
+                if trainer._finish_role_microbatch():
+                    stepped = True
 
-    grad_norm = trainer.role_optimization.roles[role_name].last_grad_norm
+    grad_norm = role_state.last_grad_norm
     if grad_norm is not None:
         record_distillation_metric(trainer, f"train/{role_name}_grad_norm", grad_norm)
+    return stepped or getattr(role_state, "step", prev_step) > prev_step
 
 
 def resolve_rollout_accumulation_steps(training_args: Any) -> int:

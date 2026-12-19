@@ -78,6 +78,7 @@ was never published as tags and is superseded by this sequence; preserve the act
 | [v0.5.x](milestones/v0.5x-v0.6.md#p18) | P18 | DiffusionART with bounded sampler/trajectory semantics |
 | [v0.6.0](milestones/v0.5x-v0.6.md#v06-release-gate) | P19–P22 | ReFL, DRaFT-K and DRTune with differentiable rewards and component distribution |
 | [v0.6.x](milestones/v0.6x-sft.md#p23) | P23 | Model- and task-specific SFT conditioning dropout with cached and on-demand input encoding |
+| [v0.6.x](milestones/v0.6x-multiscale-distillation.md) | P24–P26 | Shared differentiable backbone taps, `ModelBundle` auxiliary GAN heads, all-19 `MultiScaleSurface`, `PyramidFlowTrainer`, and `SwDTrainer` |
 | [v0.7.0](milestones/v0.6-v0.7.md#p15) | P15 | One real MoE model with a correct NCCL EP implementation |
 | [v0.8.0](milestones/v0.6-v0.7.md#p16) | P16 | Optional DeepEP transport with a validated NCCL fallback |
 | [v1.0.0-rc.1](milestones/v1.0.md#p17), then [v1.0.0](milestones/v1.0.md#release-records) | P17, after P00-P16 and P18-P23 | Qualified complete scope, documented compatibility guarantees, maintainable ownership and final integration evidence |

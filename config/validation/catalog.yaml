@@ -19660,3 +19660,101 @@ cases:
     packages: [pytest, torch, accelerate, diffusers, transformers, peft, numpy, tokenizers, Pillow]
     environment: {OMP_NUM_THREADS: '1', TOKENIZERS_PARALLELISM: 'false'}
     model_paths: []
+- id: swd-contracts
+  covers: [algorithm.swd.contracts]
+  facets: [objective, runtime_state]
+  owners:
+  - src/flow_factory/hparams/training_args/swd.py
+  - src/flow_factory/trainers/distillation/offline_multirole.py
+  - src/flow_factory/trainers/distillation/swd.py
+  command: [python3, -m, pytest, -q, tests/trainers/test_swd.py]
+  fixture: Synthetic three-mode SwD config tests, offline TTUR scheduler, full-weight real-teacher input-VJP oracle, stream-aware channel inference, and EMA step triggers.
+  fixture_kind: synthetic
+  qa: Q0
+  backend: cpu
+  topology: {nodes: 1, ranks_per_node: 1, dp_replicate: 1, dp_shard: 1, tp: 1, cp: 1, ep: 1}
+  oracle:
+    kind: numerical
+    reward: none
+    description: Verify all 4 SwD example YAMLs, 3 loss modes, TTUR state validation and resume, generator EMA trigger, full-weight real-teacher input-VJP exact oracle parity, and stream-aware tap dim inference.
+  artifacts:
+  - examples/swd/lora/flux1/default.yaml
+  - examples/swd/lora/sd3_5/default_4step.yaml
+  - examples/swd/lora/sd3_5/default_6step.yaml
+  - examples/swd/lora/wan2_t2v/default.yaml
+  - tests/trainers/test_swd.py
+  cost_seconds: 25
+  resources:
+    gpus: 0
+    packages: [pytest, torch, accelerate, diffusers, transformers, peft, numpy, Pillow]
+    environment: {OMP_NUM_THREADS: '1', TOKENIZERS_PARALLELISM: 'false'}
+    model_paths: []
+- id: swd-fsdp2-tp-cp
+  covers: [algorithm.swd.fsdp2_tp_cp]
+  facets: [objective, parity, distributed, checkpoint, runtime_state]
+  owners:
+  - src/flow_factory/trainers/distillation/swd.py
+  - src/flow_factory/trainers/distillation/offline_multirole.py
+  - tests/distributed/test_swd_native.py
+  command:
+  - python3
+  - -m
+  - pytest
+  - -q
+  - -s
+  - tests/distributed/test_swd_native.py::test_cuda_swd_fsdp2_tp_cp_full_objectives_exact_resume_and_pure_export
+  fixture: Native SD3.5 offline demonstration dataset under 8-GPU FSDP2 TP=2 x SP x CP=2 x DP=2 SwD (L_MMD + L_DMD + L_GAN, pixel_encode, EMA, TTUR=2), exact resume, pure student export, and progressive eval.
+  fixture_kind: model_structure
+  qa: Q2
+  backend: fsdp2
+  execution_scope: model_probe
+  execution_capability: sd35-tp-ulysses-fp32-probe-v1
+  topology: {nodes: 1, ranks_per_node: 8, dp_replicate: 1, dp_shard: 2, tp: 2, cp: 2, ep: 1}
+  oracle:
+    kind: numerical
+    reward: none
+    description: Verify 8-GPU FSDP2 TP2xSPxCP2xDP2 full SwD updates across generator LoRA, fake LoRA, discriminator head, and EMA weights, pure save_model_only export, exact checkpoint-1 resume, and progressive 2-step eval.
+  artifacts:
+  - tests/distributed/conftest.py
+  - tests/distributed/sd35_cp_fixture.py
+  - tests/distributed/test_model_preparation.py
+  - tests/distributed/test_swd_native.py
+  cost_seconds: 240
+  resources:
+    gpus: 8
+    packages: [pytest, torch, accelerate, diffusers, transformers, peft, numpy, tokenizers, Pillow, safetensors]
+    environment: {OMP_NUM_THREADS: '1', TOKENIZERS_PARALLELISM: 'false'}
+    model_paths: []
+- id: swd-fullweight-ddp
+  covers: [algorithm.swd.fullweight_ddp]
+  facets: [objective, distributed, runtime_state]
+  owners:
+  - src/flow_factory/trainers/distillation/swd.py
+  - tests/distributed/test_swd_native.py
+  command:
+  - python3
+  - -m
+  - pytest
+  - -q
+  - -s
+  - tests/distributed/test_swd_native.py::test_cuda_swd_fullweight_real_mmd_vjp_ddp
+  fixture: Native SD3.5 full-weight pure L_MMD (mmd_feature_role=real, EMA=0.5) on 2-GPU DDP.
+  fixture_kind: model_structure
+  qa: Q2
+  backend: ddp
+  topology: {nodes: 1, ranks_per_node: 2, dp_replicate: 2, dp_shard: 1, tp: 1, cp: 1, ep: 1}
+  oracle:
+    kind: numerical
+    reward: none
+    description: Verify full-weight real-teacher input-VJP updates generator parameters cleanly with nonzero gradient norms and zero teacher gradient leakage on DDP.
+  artifacts:
+  - tests/distributed/conftest.py
+  - tests/distributed/sd35_cp_fixture.py
+  - tests/distributed/test_model_preparation.py
+  - tests/distributed/test_swd_native.py
+  cost_seconds: 120
+  resources:
+    gpus: 2
+    packages: [pytest, torch, accelerate, diffusers, transformers, peft, numpy, tokenizers, Pillow]
+    environment: {OMP_NUM_THREADS: '1', TOKENIZERS_PARALLELISM: 'false'}
+    model_paths: []
