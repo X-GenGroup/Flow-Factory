@@ -501,10 +501,11 @@ def default_restore_conditioned_state(
 ) -> LatentState:
     """Restore fixed conditioned coordinates where ``active_masks == False``.
 
-    Prefers ``anchor_state`` (captured from the initial conditioned state and resampled to
-    the current stage), falling back to ``stage_batch['latent_condition']`` (supporting both
-    full-shape and single-frame ``(B, C, 1, H, W)`` broadcast conditions). Raises ``ValueError``
-    when a component has inactive coordinates without any matching anchor or condition tensor.
+    Prefers explicit ``stage_batch['latent_condition']`` when present (supporting both
+    full-shape and single-frame ``(B, C, 1, H, W)`` broadcast conditions), falling back to
+    ``anchor_state`` (captured from the initial conditioned state and resampled to the
+    current stage). Raises ``ValueError`` when a component has inactive coordinates without
+    any matching condition or anchor tensor.
     """
     if state.active_masks is None:
         return state
@@ -516,11 +517,7 @@ def default_restore_conditioned_state(
         if bool(bool_mask.all().item()):
             continue
         cond_aligned: Optional[torch.Tensor] = None
-        if anchor_state is not None and comp in anchor_state.components:
-            cand = anchor_state.components[comp]
-            if tuple(cand.shape) == tuple(tensor.shape):
-                cond_aligned = cand
-        if cond_aligned is None and isinstance(condition, torch.Tensor):
+        if isinstance(condition, torch.Tensor):
             if tuple(condition.shape) == tuple(tensor.shape):
                 cond_aligned = condition
             elif (
@@ -532,6 +529,10 @@ def default_restore_conditioned_state(
                 and condition.shape[3:] == tensor.shape[3:]
             ):
                 cond_aligned = condition.expand_as(tensor)
+        if cond_aligned is None and anchor_state is not None and comp in anchor_state.components:
+            cand = anchor_state.components[comp]
+            if tuple(cand.shape) == tuple(tensor.shape):
+                cond_aligned = cand
         if cond_aligned is None:
             raise ValueError(
                 f"component {comp!r} has inactive conditioned coordinates "
@@ -574,6 +575,9 @@ class MultiScaleSurface:
         Callable[[Any, LatentState, StackedSampleBatch, ScaleGeometry], LatentState]
     ] = None
     prepare_stage_condition: Optional[Callable[[Any, Any, ScaleGeometry, int], Any]] = None
+    resolve_effective_schedule: Optional[
+        Callable[[Any, ScaleSchedule, Mapping[str, Any]], ScaleSchedule]
+    ] = None
     eval_init_at_target_geometry: bool = False
 
     def __post_init__(self) -> None:
@@ -622,6 +626,56 @@ def validate_multiscale_schedule_for_adapter_class(
             ) from exc
 
 
+def _validate_loaded_adapter_parallel_tokens(
+    adapter: Any,
+    schedule: ScaleSchedule,
+    latent_grids: Sequence[Tuple[int, int]],
+) -> None:
+    """Re-verify TP/CP token divisibility against loaded patch and temporal strides."""
+    config = getattr(adapter, "config", None)
+    par = getattr(config, "parallelism_args", None)
+    if par is None:
+        return
+    tp_size = int(getattr(par, "effective_tensor_parallel_size", 1) or 1)
+    cp_size = int(getattr(par, "effective_context_parallel_size", 1) or 1)
+    sp = getattr(par, "sequence_parallel", None)
+    token_tp = tp_size if (tp_size > 1 and sp is not False) else 1
+    divisor = token_tp * cp_size
+    if divisor <= 1:
+        return
+    pipeline = getattr(adapter, "pipeline", None)
+    tx = getattr(pipeline, "transformer", None)
+    patch = getattr(getattr(tx, "config", None), "patch_size", None)
+    if isinstance(patch, int) and patch > 0:
+        ph, pw, pt = patch, patch, 1
+    elif isinstance(patch, (tuple, list)) and len(patch) >= 2:
+        ph, pw = int(patch[-2]), int(patch[-1])
+        pt = int(patch[-3]) if len(patch) >= 3 else 1
+    else:
+        return
+    t_scale = getattr(pipeline, "vae_scale_factor_temporal", None)
+    for idx, (stage, (h_lat, w_lat)) in enumerate(zip(schedule.stages, latent_grids)):
+        if h_lat % ph != 0 or w_lat % pw != 0:
+            raise ValueError(
+                f"scale_schedule[{idx}] latent grid {(h_lat, w_lat)} not divisible by loaded "
+                f"patch_size={(ph, pw)} for {type(adapter).__name__}"
+            )
+        h_tok, w_tok = h_lat // ph, w_lat // pw
+        if stage.geometry.num_frames is not None and isinstance(t_scale, int) and t_scale > 0:
+            f_lat = (stage.geometry.num_frames - 1) // t_scale + 1
+            f_tok = max(1, f_lat // max(pt, 1))
+        else:
+            f_tok = 1
+        total = f_tok * h_tok * w_tok
+        if total % divisor != 0:
+            raise ValueError(
+                f"scale_schedule[{idx}] loaded token count {total} "
+                f"(grid={(f_tok, h_tok, w_tok)}) is not divisible by "
+                f"effective token parallel divisor {divisor} (tp={tp_size}, sp={sp!r}, "
+                f"cp={cp_size}) for {type(adapter).__name__}"
+            )
+
+
 def resolve_schedule_for_adapter(adapter: Any, schedule: ScaleSchedule) -> ScaleSchedule:
     """Resolve ``'auto'`` stage sigmas using ``adapter.multiscale_surface.resolve_latent_grid``."""
     surface = getattr(adapter, "multiscale_surface", None)
@@ -630,7 +684,21 @@ def resolve_schedule_for_adapter(adapter: Any, schedule: ScaleSchedule) -> Scale
     latent_grids = [
         surface.resolve_latent_grid(adapter, stage.geometry) for stage in schedule.stages
     ]
+    _validate_loaded_adapter_parallel_tokens(adapter, schedule, latent_grids)
     return schedule.resolve_for_latent_grids(latent_grids)
+
+
+def resolve_effective_schedule_for_batch(
+    adapter: Any,
+    schedule: ScaleSchedule,
+    batch: Mapping[str, Any],
+) -> ScaleSchedule:
+    """Resolve per-batch effective stage geometries when an adapter derives aspect ratio."""
+    surface = getattr(adapter, "multiscale_surface", None)
+    if isinstance(surface, MultiScaleSurface) and surface.resolve_effective_schedule is not None:
+        effective = surface.resolve_effective_schedule(adapter, schedule, batch)
+        return resolve_schedule_for_adapter(adapter, effective)
+    return schedule
 
 
 # ---------------------------------------------------------------------------

@@ -470,3 +470,66 @@ class ScaleSchedule:
 
     def to_identity_dict(self) -> list[dict[str, Any]]:
         return [stage.to_identity_dict() for stage in self.stages]
+
+
+def validate_and_sync_multiscale_target_geometry(
+    training_args: Any,
+    schedule: ScaleSchedule,
+) -> None:
+    """Ensure explicit resolution/height/width/num_frames agree with target stage."""
+    finest = schedule.target_geometry
+    target_res = (finest.height, finest.width)
+    raw_res = training_args.resolution
+    if raw_res is not None:
+        if type(raw_res) is int:
+            dim = require_pos_int(raw_res, "train.resolution")
+            parsed_res = (dim, dim)
+        elif isinstance(raw_res, (list, tuple)):
+            if len(raw_res) == 1:
+                dim = require_pos_int(raw_res[0], "train.resolution[0]")
+                parsed_res = (dim, dim)
+            elif len(raw_res) == 2:
+                parsed_res = (
+                    require_pos_int(raw_res[0], "train.resolution[0]"),
+                    require_pos_int(raw_res[1], "train.resolution[1]"),
+                )
+            else:
+                raise ValueError(
+                    "expected train.resolution as int or 1/2-element sequence, "
+                    f"received {raw_res!r}"
+                )
+        else:
+            raise TypeError(
+                "expected int or sequence of positive ints for train.resolution, "
+                f"received {type(raw_res).__name__}: {raw_res!r}"
+            )
+        if parsed_res != target_res:
+            raise ValueError(
+                f"train.resolution={parsed_res} disagrees with scale_schedule[-1]="
+                f"{target_res}; omit train.resolution or match scale_schedule[-1]"
+            )
+    if training_args.height is not None:
+        h_val = require_pos_int(training_args.height, "train.height")
+        if h_val != finest.height:
+            raise ValueError(
+                f"train.height={h_val} disagrees with scale_schedule[-1].height="
+                f"{finest.height}; omit train.height or match scale_schedule[-1]"
+            )
+    if training_args.width is not None:
+        w_val = require_pos_int(training_args.width, "train.width")
+        if w_val != finest.width:
+            raise ValueError(
+                f"train.width={w_val} disagrees with scale_schedule[-1].width="
+                f"{finest.width}; omit train.width or match scale_schedule[-1]"
+            )
+    if training_args.num_frames is not None:
+        nf_val = require_pos_int(training_args.num_frames, "train.num_frames")
+        if finest.num_frames is not None and nf_val != finest.num_frames:
+            raise ValueError(
+                f"train.num_frames={nf_val} disagrees with "
+                f"scale_schedule[-1].num_frames={finest.num_frames}; omit train.num_frames or "
+                "match scale_schedule[-1]"
+            )
+    training_args.resolution = target_res
+    if finest.num_frames is not None:
+        training_args.num_frames = finest.num_frames
