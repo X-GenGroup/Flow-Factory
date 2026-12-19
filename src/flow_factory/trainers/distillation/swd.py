@@ -285,10 +285,14 @@ class SwDTrainer(BaseTrainer):
         condition = resolve_offline_condition(dict(batch.condition), self)
         prepared_condition = self.adapter.prepare_condition_state(condition)
         identity = record_noise_ids(batch.record_ids)
-        schedule = resolve_effective_schedule_for_batch(
-            self.adapter, self._resolved_schedule(), prepared_condition
-        )
+        nominal_schedule = self.training_args.resolved_scale_schedule
         surface: MultiScaleSurface = self.adapter.multiscale_surface
+        if surface.resolve_effective_schedule is not None:
+            schedule = resolve_effective_schedule_for_batch(
+                self.adapter, nominal_schedule, prepared_condition
+            )
+        else:
+            schedule = self._resolved_schedule()
         batch_size = len(output.target_media)
         device = self.accelerator.device
 
@@ -317,6 +321,7 @@ class SwDTrainer(BaseTrainer):
             stage_index,
             identity,
             need_prev_stage=True,
+            nominal_schedule=nominal_schedule,
         )
         if self.training_args.stage_encoding_mode == "pixel_encode":
             clean_real = clean_for_stage
@@ -864,6 +869,7 @@ class SwDTrainer(BaseTrainer):
         initial_geometry: Optional[ScaleGeometry] = None,
         generator: GeneratorLike = None,
         forward_kwargs: Optional[Dict[str, Any]] = None,
+        schedule: Optional[ScaleSchedule] = None,
     ) -> LatentState:
         """Run progressive few-step evaluation with the generator variant installed."""
         self.adapter.eval()
@@ -873,7 +879,7 @@ class SwDTrainer(BaseTrainer):
             return progressive_sample_latents(
                 self.adapter,
                 stacked,
-                self._resolved_schedule(),
+                schedule if schedule is not None else self._resolved_schedule(),
                 initial_state=initial_state,
                 initial_geometry=initial_geometry,
                 generator=generator,

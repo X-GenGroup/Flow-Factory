@@ -434,7 +434,7 @@ class SwDTrainingArguments(TrainingArguments):
         scales = [min(1.0, float(self.guidance_scale))]
         if self.dmd_loss_weight > 0.0:
             scales.append(self.get_teacher_guidance_scale())
-        if self.uses_fake_role:
+        if self.uses_fake_role and self.fake_guidance_scale > 1.0:
             scales.append(self.fake_guidance_scale)
         return max(scales)
 
