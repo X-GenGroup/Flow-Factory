@@ -23,7 +23,7 @@ same stateless stage driver and adapter ``MultiScaleSurface``.
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from numbers import Real
 from typing import Any, Literal, Optional
 
@@ -39,10 +39,70 @@ from ...models.multiscale import (
     renoise_upscaled_clean,
     resolve_schedule_for_adapter,
 )
-from ...samples import ComponentTimes, LatentState, StackedSampleBatch
+from ...samples import (
+    BaseSample,
+    ComponentTimes,
+    I2AVSample,
+    I2VSample,
+    LatentState,
+    Ref2AVSample,
+    StackedSampleBatch,
+    T2AVSample,
+    T2VSample,
+    V2VSample,
+)
+from ...utils.base import standardize_video_batch
+from ...utils.media import pixels_to_unit
 from ...utils.noise_schedule import TIMESTEP_MAX
 
 AudioClockMode = Literal["auto", "independent", "shared"]
+
+_VIDEO_SAMPLE_TYPES = (
+    T2VSample,
+    I2VSample,
+    V2VSample,
+    T2AVSample,
+    I2AVSample,
+    Ref2AVSample,
+)
+
+
+def assign_progressive_decoded_outputs(
+    base_samples: Sequence[BaseSample],
+    decoded: Any,
+    *,
+    geometry: ScaleGeometry,
+    final_latent: torch.Tensor,
+) -> None:
+    """Assign progressively decoded media onto ``base_samples`` in canonical format.
+
+    Video generations (5D spatial latent, ``geometry.num_frames`` set, or video sample
+    subclasses) populate ``sample.video`` as a canonical CPU ``(T, C, H, W)`` float tensor
+    in ``[0, 1]`` and clear ``sample.image`` so downstream video reward models and loggers
+    never see stale Stage-0 clips or dual image+video fields. Image generations populate
+    ``sample.image`` and clear ``sample.video``.
+    """
+    is_video = (
+        final_latent.ndim == 5
+        or geometry.num_frames is not None
+        or any(isinstance(sample, _VIDEO_SAMPLE_TYPES) for sample in base_samples)
+    )
+    for idx, sample in enumerate(base_samples):
+        sample.height = geometry.height
+        sample.width = geometry.width
+        item = decoded[idx]
+        if isinstance(item, torch.Tensor):
+            item = item.detach().cpu()
+        if is_video:
+            sample.video = pixels_to_unit(
+                standardize_video_batch(item, "pt")[0],
+                source=f"{type(sample).__name__}.video",
+            )
+            sample.image = None
+        else:
+            sample.image = item
+            sample.video = None
+        sample.all_latents = None
 
 
 def _validate_time_shift(time_shift: float) -> float:
