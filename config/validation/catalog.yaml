@@ -19583,7 +19583,7 @@ cases:
   - src/flow_factory/trainers/common/progressive_sampling.py
   - tests/distributed/test_multiscale_models.py
   command: [python3, -m, pytest, -q, -s, tests/distributed/test_multiscale_models.py]
-  fixture: Native tiny fixtures for 6 representative model families (SD3.5, FLUX.1, Qwen-Image, Wan2 T2V, Wan2 I2V, LTX-2 T2AV) at B=2 across area, tight_frame, and re_noise_x0 jumps on CUDA.
+  fixture: Native tiny fixtures for all 19 registered model adapters across area, tight_frame, and re_noise_x0 jumps on CUDA.
   fixture_kind: model_structure
   qa: Q1
   backend: cuda
@@ -19591,7 +19591,7 @@ cases:
   oracle:
     kind: numerical
     reward: none
-    description: Execute B=2 end-to-end progressive sampling with CPU-generator CUDA safety across all 6 representative models and 3 jump modes, verifying finite outputs and geometry closure.
+    description: Execute end-to-end progressive sampling with CPU-generator CUDA safety across all 19 registered models (B=2 where supported) and 3 jump modes, verifying finite outputs and geometry closure.
   artifacts:
   - tests/distributed/test_multiscale_models.py
   - tests/distributed/test_flowrdm_backbone_models.py

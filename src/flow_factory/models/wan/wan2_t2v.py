@@ -163,6 +163,11 @@ class Wan2_T2V_Adapter(BaseAdapter):
     offline_training_forward_overrides = MappingProxyType(
         {"guidance_scale": 1.0, "guidance_scale_2": 1.0}
     )
+
+    def reference_guidance_kwargs(self, guidance_scale: float) -> Dict[str, object]:
+        """Propagate CFG symmetrically across single- and dual-transformer Wan checkpoints."""
+        return {"guidance_scale": guidance_scale, "guidance_scale_2": guidance_scale}
+
     # Wan2.2 trains both transformer and transformer_2 but uses only one per
     # timestep (boundary_ratio), so under DDP the other's trainable params get no
     # gradient in a given step. Ignored under DeepSpeed/FSDP.

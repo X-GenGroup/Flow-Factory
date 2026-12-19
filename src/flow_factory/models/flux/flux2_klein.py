@@ -65,7 +65,11 @@ from ..configured_image_output import (
 from ..pipeline_contracts import image_output_contract
 from ..sft_dropout import SEPARABLE_CAPTION_DROPOUT
 from ._flux2_parallel import Flux2ParallelAdapterMixin
-from ._output import encode_flux2_output_images, prepare_flux2_condition_latents
+from ._output import (
+    build_flux2_multiscale_surface,
+    encode_flux2_output_images,
+    prepare_flux2_condition_latents,
+)
 from .flux2 import MAX_SINGLE_BLOCKS
 
 logger = setup_logger(__name__)
@@ -91,6 +95,7 @@ CONDITION_IMAGE_SIZE = (1024, 1024)
 class Flux2KleinAdapter(Flux2ParallelAdapterMixin, ConfiguredImageOutputAdapterMixin, BaseAdapter):
 
     backbone_feature_surface = flux2_backbone_surface()
+    multiscale_surface = build_flux2_multiscale_surface()
     sft_condition_dropout_policy = SEPARABLE_CAPTION_DROPOUT
     differentiable_decode_fields = ("image",)
     _flux2_guidance_embeds = False
@@ -459,6 +464,7 @@ class Flux2KleinAdapter(Flux2ParallelAdapterMixin, ConfiguredImageOutputAdapterM
         ).to(latents.device, latents.dtype)
         latents = latents * latents_bn_std + latents_bn_mean
         latents = self.pipeline._unpatchify_latents(latents)
+        latents = latents.to(device=self.pipeline.vae.device, dtype=self.pipeline.vae.dtype)
 
         images = self.pipeline.vae.decode(latents, return_dict=False)[0]
         images = self.pipeline.image_processor.postprocess(images, output_type=output_type)

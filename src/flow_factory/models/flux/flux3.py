@@ -104,6 +104,7 @@ from ._flux3_parallel import (
     flux3_tensor_parallel_plan,
 )
 from ._output import (
+    build_flux3_multiscale_surface,
     encode_flux3_output_images,
     pack_flux3_latents,
     prepare_flux3_condition_latents,
@@ -185,6 +186,7 @@ class Flux3Adapter(Flux3ParallelAdapterMixin, ConfiguredImageOutputAdapterMixin,
         },
         default_stack="single",
     )
+    multiscale_surface = build_flux3_multiscale_surface(image_rope_scale=IMAGE_ROPE_SCALE)
 
     sft_condition_dropout_policy = SEPARABLE_CAPTION_DROPOUT
     differentiable_decode_fields = ("image",)

@@ -270,9 +270,57 @@ def test_preload_validation_for_supported_and_unsupported_adapters():
     )
     validate_multiscale_schedule_for_adapter_class(LTX2_T2AV_Adapter, schedule_ltx)
 
-    # Adapter without multiscale_surface fails fast pre-load in PR 3a.
+    # Adapter without multiscale_surface fails fast pre-load.
+    class _UnsupportedAdapter:
+        multiscale_surface = None
+
     with pytest.raises(ValueError, match="does not declare a multiscale_surface"):
-        validate_multiscale_schedule_for_adapter_class(Flux2Adapter, schedule_2d)
+        validate_multiscale_schedule_for_adapter_class(_UnsupportedAdapter, schedule_2d)
+
+    # Every one of the 19 registered model adapters declares a valid MultiScaleSurface.
+    import ast
+    from pathlib import Path
+
+    from flow_factory.models.multiscale import MultiScaleSurface
+    from flow_factory.models.registry import get_model_adapter_class, list_registered_models
+
+    models = list_registered_models()
+    assert len(models) >= 19
+    for model_key in models:
+        try:
+            adapter_cls = get_model_adapter_class(model_key)
+        except ImportError as exc:
+            if model_key == "bagel" and "flash-attn" in str(exc):
+                path = (
+                    Path(__file__).resolve().parents[2] / "src/flow_factory/models/bagel/bagel.py"
+                )
+                cls_node = next(
+                    node
+                    for node in ast.parse(path.read_text(encoding="utf-8")).body
+                    if isinstance(node, ast.ClassDef) and node.name == "BagelAdapter"
+                )
+                assigned = {
+                    target.id
+                    for stmt in cls_node.body
+                    if isinstance(stmt, ast.Assign)
+                    for target in stmt.targets
+                    if isinstance(target, ast.Name)
+                }
+                assert "multiscale_surface" in assigned
+                continue
+            raise
+        assert isinstance(
+            adapter_cls.multiscale_surface, MultiScaleSurface
+        ), f"{model_key} missing multiscale_surface"
+        validate_multiscale_schedule_for_adapter_class(
+            adapter_cls,
+            ScaleSchedule(
+                (
+                    ScaleStage(geometry=ScaleGeometry(64, 64), sigma_start=1.0, sigma_end=0.5),
+                    ScaleStage(geometry=ScaleGeometry(128, 128), sigma_start=0.8, sigma_end=0.0),
+                )
+            ),
+        )
 
 
 def test_six_representative_surfaces_transform_context_and_progressive_sampling():
@@ -776,6 +824,184 @@ def test_progressive_sampling_preserves_initial_noise_variance_broadcast_cond_an
     torch.testing.assert_close(ltx_out.components["audio"], torch.full((1, 5, 8), 8.0))
 
 
+def test_pr3b_adapter_edge_contracts_sensenova_qwen21_kontext_edit_and_packed_masks():
+    from flow_factory.models.flux.flux1_kontext import Flux1KontextAdapter
+    from flow_factory.models.qwen_image.qwen_image_edit_plus import QwenImageEditPlusAdapter
+    from flow_factory.models.qwen_image_21.qwen_image_21 import QwenImage21Adapter
+    from flow_factory.models.sensenova.sensenova import SenseNovaAdapter
+
+    # 1. SenseNova uses _base_model() (PEFT-safe) and allows U1.0 patch=14, merge=2 -> divisor=28.
+    u10_sched = ScaleSchedule((ScaleStage(ScaleGeometry(56, 56), sigma_start=1.0, sigma_end=0.0),))
+    validate_multiscale_schedule_for_adapter_class(SenseNovaAdapter, u10_sched)
+    u10_stub = SimpleNamespace(
+        _base_model=lambda: SimpleNamespace(patch_size=14, downsample_ratio=0.5)
+    )
+    assert SenseNovaAdapter.multiscale_surface.resolve_latent_grid(
+        u10_stub, ScaleGeometry(56, 56)
+    ) == (56, 56)
+    with pytest.raises(ValueError, match="divisible by 28"):
+        SenseNovaAdapter.multiscale_surface.resolve_latent_grid(u10_stub, ScaleGeometry(64, 64))
+
+    # 2. Qwen-Image 2.1 enforces spatial_multiple=32 (vae_scale_factor=16 * 2).
+    bad_qwen21 = ScaleSchedule((ScaleStage(ScaleGeometry(48, 48), sigma_start=1.0, sigma_end=0.0),))
+    with pytest.raises(ValueError, match="spatial_multiple=32"):
+        validate_multiscale_schedule_for_adapter_class(QwenImage21Adapter, bad_qwen21)
+
+    # 3. Flux1Kontext rejects mismatched cross-sample reference latent_ids in B > 1 batches.
+    kontext_batch = StackedSampleBatch([BaseSample(height=64, width=64) for _ in range(2)])
+    ids0 = torch.tensor([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
+    ids1 = torch.tensor([[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]])
+    kontext_batch["latent_ids"] = torch.stack([ids0, ids1], dim=0)
+    kontext_stub = SimpleNamespace(
+        device=torch.device("cpu"),
+        pipeline=SimpleNamespace(vae_scale_factor=8),
+    )
+    with pytest.raises(ValueError, match="identical reference latent_ids"):
+        Flux1KontextAdapter.multiscale_surface.build_scale_forward_context(
+            kontext_stub, kontext_batch, ScaleGeometry(32, 32)
+        )
+
+    # 4. QwenImageEditPlus rejects missing img_shapes when reference latents are present.
+    edit_batch = StackedSampleBatch([BaseSample(height=64, width=64)])
+    edit_batch["image_latents"] = torch.zeros(1, 4, 16)
+    edit_stub = SimpleNamespace(pipeline=SimpleNamespace(vae_scale_factor=8))
+    with pytest.raises(ValueError, match="requires per-sample img_shapes"):
+        QwenImageEditPlusAdapter.multiscale_surface.build_scale_forward_context(
+            edit_stub, edit_batch, ScaleGeometry(32, 32)
+        )
+
+    # 5. Bagel packed layout transform, seq_len mismatch guard, and generation_input invalidation.
+    import importlib.util
+
+    if importlib.util.find_spec("flash_attn") is not None:
+        from flow_factory.models.bagel.bagel import BagelAdapter
+
+        bagel_stub = SimpleNamespace(
+            pipeline=SimpleNamespace(
+                bagel=SimpleNamespace(latent_downsample=16, latent_patch_size=2, latent_channel=4)
+            )
+        )
+        bagel_surface = BagelAdapter.multiscale_surface
+        # 32x32 -> 2x2 tokens (4 tokens), each token = 2*2*4 = 16 dims -> 64x64 -> 4x4 tokens (16 tokens)
+        g0, g1 = ScaleGeometry(32, 32), ScaleGeometry(64, 64)
+        st_out = bagel_surface.apply_spatial_transform(
+            bagel_stub,
+            LatentState({"latent": torch.ones(2, 4, 16)}),
+            g0,
+            g1,
+            lambda grid, hw: resample_spatial_grid(grid, hw, mode="area"),
+        )
+        assert st_out.components["latent"].shape == (2, 16, 16)
+        torch.testing.assert_close(st_out.components["latent"], torch.ones(2, 16, 16))
+        with pytest.raises(ValueError, match="disagrees with source geometry"):
+            bagel_surface.apply_spatial_transform(
+                bagel_stub,
+                LatentState({"latent": torch.ones(2, 9, 16)}),
+                g0,
+                g1,
+                lambda grid, hw: resample_spatial_grid(grid, hw, mode="area"),
+            )
+        bagel_ctx = bagel_surface.build_scale_forward_context(
+            bagel_stub,
+            StackedSampleBatch([BaseSample(height=32, width=32)]),
+            g1,
+        )
+        assert bagel_ctx["image_shape"] == (64, 64) and bagel_ctx["generation_input"] is None
+
+
+def test_cross_paradigm_adapter_fixes_h3_aux_skip_and_flat_layout_and_qwen_offline_image_latents(
+    monkeypatch,
+):
+    """Verify H3 skips __aux__ members, syncs flat+nested layout/geometry, and Qwen accepts 3D refs."""
+    from flow_factory.models.minimax_h3.adapters import MiniMaxH3Ref2VAAdapter
+    from flow_factory.models.model_bundle import AUXILIARY_MEMBER_PREFIX
+    from flow_factory.models.qwen_image.qwen_image_edit_plus import QwenImageEditPlusAdapter
+
+    # 1. H3 FSDP2 in-forward checkpointing skips __aux__* trainer heads (e.g. SwD discriminator).
+    seen_components: list[torch.nn.Module] = []
+
+    def _fake_install(comp: torch.nn.Module) -> int:
+        seen_components.append(comp)
+        return 1
+
+    monkeypatch.setattr(
+        "flow_factory.models.minimax_h3.adapters.install_h3_in_forward_block_checkpointing",
+        _fake_install,
+    )
+    tx = torch.nn.Linear(4, 4)
+    aux = torch.nn.Linear(4, 1)
+    bundle = SimpleNamespace(
+        members=torch.nn.ModuleDict({"transformer_ref": tx, f"{AUXILIARY_MEMBER_PREFIX}disc": aux})
+    )
+    h3_adapter = object.__new__(MiniMaxH3Ref2VAAdapter)
+    assert h3_adapter.configure_fsdp2_in_forward_activation_checkpointing(bundle) == 1
+    assert seen_components == [tx]
+
+    # 2. H3 build_scale_forward_context syncs flat latent_height/width/indices + nested layout + geometry.
+    cond_rows = 2
+    target_rows_old = 4  # 1 frame * (4/2) * (4/2)
+    pos_ids = torch.zeros((cond_rows + target_rows_old, 3), dtype=torch.float64)
+    pos_ids[cond_rows:, 0] = 1.0
+    token_tags = torch.zeros((cond_rows + target_rows_old,), dtype=torch.long)
+    video_indices = torch.arange(cond_rows + target_rows_old, dtype=torch.long)
+    layout = {
+        "position_ids": pos_ids,
+        "token_tags": token_tags,
+        "video_indices": video_indices,
+        "num_condition_video_rows": cond_rows,
+    }
+    h3_stub = SimpleNamespace(
+        pipeline=SimpleNamespace(
+            vae_spatial_compression_ratio=16,
+            patch_size=(1, 2, 2),
+            video_tag=1,
+        )
+    )
+    batch = StackedSampleBatch([BaseSample(height=64, width=64)])
+    batch["layout"] = layout
+    batch["position_ids"] = pos_ids
+    batch["token_tags"] = token_tags
+    batch["video_indices"] = video_indices
+    batch["latent_height"] = 4
+    batch["latent_width"] = 4
+    batch["geometry"] = {"height": 64, "width": 64, "latent_height": 4, "latent_width": 4}
+    rebuilt = MiniMaxH3Ref2VAAdapter.multiscale_surface.build_scale_forward_context(
+        h3_stub, batch, ScaleGeometry(96, 128)
+    )
+    # New target rows: 1 * (6/2) * (8/2) = 12 -> total video_indices = 2 + 12 = 14
+    assert rebuilt["latent_height"] == 6 and rebuilt["latent_width"] == 8
+    assert rebuilt["video_indices"].shape == (14,)
+    assert rebuilt["layout"]["video_indices"].shape == (14,)
+    assert rebuilt["geometry"]["height"] == 96 and rebuilt["geometry"]["width"] == 128
+    assert rebuilt["geometry"]["latent_height"] == 6 and rebuilt["geometry"]["latent_width"] == 8
+
+    # 3. Qwen-Image-Edit-Plus forward accepts both online 2D and offline 3D (1, seq, C) image_latents.
+    qwen = object.__new__(QwenImageEditPlusAdapter)
+    seen_shapes: list[tuple[int, ...]] = []
+
+    def _fake_qwen_inner(**kwargs):
+        seen_shapes.append(tuple(kwargs["image_latents"].shape))
+        return SimpleNamespace(to_dict=lambda: {"velocity": kwargs["latents"]})
+
+    qwen._forward = _fake_qwen_inner
+    qwen._select_sample_time = lambda t, idx, bsz, name: t
+    t = torch.tensor([500.0])
+    lat = torch.zeros(1, 4, 8)
+    pe = torch.zeros(1, 2, 8)
+    pm = torch.ones(1, 2, dtype=torch.long)
+    shapes = [[(1, 2, 2), (1, 2, 2)]]
+    for img_lat in ([torch.zeros(6, 8)], [torch.zeros(1, 6, 8)]):
+        qwen.forward(
+            t=t,
+            latents=lat,
+            prompt_embeds=pe,
+            prompt_embeds_mask=pm,
+            img_shapes=shapes,
+            image_latents=img_lat,
+        )
+    assert seen_shapes == [(1, 6, 8), (1, 6, 8)]
+
+
 def test_multiscale_core_fp32_autocast_immunity_schedule_guards_and_anchor_failfast():
     """Verify FP32 SeparableJump under BF16 autocast, strict schedule guards, and anchor restore."""
     from flow_factory.models.multiscale import (
@@ -912,3 +1138,275 @@ def test_multiscale_core_fp32_autocast_immunity_schedule_guards_and_anchor_failf
     # TP=2 does NOT shard tokens so 27 tokens is accepted.
     ti2v_stub.config.parallelism_args.sequence_parallel = None
     assert resolve_schedule_for_adapter(ti2v_stub, sched_27).num_stages == 1
+
+
+def test_minimax_h3_fl2va_and_t2va_layout_rebuild_matches_official_diffusers_bit_for_bit():
+    """H3 multi-scale context rebuild matches PrepareLayoutStep on audio width RoPE & FL2VA keyframes."""
+    from diffusers.modular_pipelines.minimax_h3.before_denoise import MiniMaxH3PrepareLayoutStep
+
+    from flow_factory.models.minimax_h3.adapters import MiniMaxH3FL2VAAdapter
+
+    text_tags = torch.ones((5,), dtype=torch.long)
+    patch_size = (1, 2, 2)
+    # Build official FL2VA layout at 256x256 (16x16 latents -> 8x8 = 64 rows/frame) with 1 first keyframe.
+    pos_256, tags_256, vid_256, aud_256, txt_256, cv_256, ca_256 = (
+        MiniMaxH3PrepareLayoutStep.build_packed_sequence(
+            text_token_tags=text_tags,
+            num_latent_frames=4,
+            latent_height=16,
+            latent_width=16,
+            num_audio_latents=6,
+            patch_size=patch_size,
+            audio_channels=2,
+            audio_tag=2,
+            video_tag=0,
+            keyframe_anchors=("first",),
+        )
+    )
+    # Official ground truth at 128x128 (8x8 latents -> 4x4 = 16 rows/frame).
+    pos_128, tags_128, vid_128, aud_128, txt_128, cv_128, ca_128 = (
+        MiniMaxH3PrepareLayoutStep.build_packed_sequence(
+            text_token_tags=text_tags,
+            num_latent_frames=4,
+            latent_height=8,
+            latent_width=8,
+            num_audio_latents=6,
+            patch_size=patch_size,
+            audio_channels=2,
+            audio_tag=2,
+            video_tag=0,
+            keyframe_anchors=("first",),
+        )
+    )
+    assert cv_256 == 64 and cv_128 == 16
+
+    fl2va_stub = SimpleNamespace(
+        workflow="fl2va",
+        pipeline=SimpleNamespace(
+            vae_spatial_compression_ratio=16,
+            patch_size=patch_size,
+            audio_channels=2,
+            audio_tag=2,
+            video_tag=0,
+        ),
+    )
+    batch = StackedSampleBatch([BaseSample(height=256, width=256)])
+    batch["num_frames"] = 124
+    batch["layout"] = {
+        "position_ids": pos_256,
+        "token_tags": tags_256,
+        "video_indices": vid_256,
+        "audio_indices": aud_256,
+        "text_indices": txt_256,
+        "num_condition_video_rows": cv_256,
+        "num_condition_audio_rows": ca_256,
+    }
+    batch["condition_prefixes"] = {
+        "video": torch.full((1, 64, 96), 3.0),
+        "audio": torch.zeros((1, 0, 8)),
+    }
+
+    rebuilt = MiniMaxH3FL2VAAdapter.multiscale_surface.build_scale_forward_context(
+        fl2va_stub, batch, ScaleGeometry(128, 128, num_frames=120)
+    )
+    # 1. Exact bit-for-bit match on position_ids (incl. audio width RoPE!), tags, indices, cond_video=16.
+    torch.testing.assert_close(rebuilt["layout"]["position_ids"], pos_128, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(rebuilt["layout"]["token_tags"], tags_128, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(rebuilt["layout"]["video_indices"], vid_128, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(rebuilt["layout"]["audio_indices"], aud_128, atol=0.0, rtol=0.0)
+    assert rebuilt["layout"]["num_condition_video_rows"] == cv_128 == 16
+    # 2. FL2VA keyframe condition_prefixes['video'] resampled from 64 -> 16 rows preserving constant value.
+    assert rebuilt["condition_prefixes"]["video"].shape == (1, 16, 96)
+    torch.testing.assert_close(rebuilt["condition_prefixes"]["video"], torch.full((1, 16, 96), 3.0))
+    # 3. Already-VAE-aligned num_frames=124 on batch is preserved rather than overwritten by raw 120.
+    assert rebuilt["num_frames"] == 124
+
+    # 4. Ref2VA bit-for-bit parity with official MiniMaxH3Ref2VAPrepareLayoutStep when video ref
+    #    has the SAME 16x16 latent width as the original target and target shrinks to 8x8!
+    from diffusers.modular_pipelines.minimax_h3.before_denoise import (
+        MiniMaxH3Ref2VAPrepareLayoutStep,
+    )
+
+    from flow_factory.models.minimax_h3.adapters import MiniMaxH3Ref2VAAdapter
+    from flow_factory.models.model_bundle import ModelBundle, auxiliary_member_key
+
+    refs = [
+        SimpleNamespace(kind="video", has_audio=True),
+        SimpleNamespace(kind="audio", has_audio=True),
+    ]
+    ref_cond_latents = [torch.zeros(1, 24, 2, 16, 16)]
+    ref_aud_latents = [torch.zeros(8, 8), torch.zeros(6, 8)]
+    r_pos_256, r_tags_256, r_vid_256, r_aud_256, r_txt_256, r_cv_256, r_ca_256 = (
+        MiniMaxH3Ref2VAPrepareLayoutStep.build_ref2va_packed_sequence(
+            text_token_tags=text_tags,
+            references=refs,
+            condition_latents=ref_cond_latents,
+            audio_condition_latents=ref_aud_latents,
+            num_latent_frames=4,
+            latent_height=16,
+            latent_width=16,
+            num_audio_latents=6,
+            patch_size=patch_size,
+            audio_channels=2,
+            audio_tag=2,
+            video_tag=0,
+        )
+    )
+    r_pos_128, r_tags_128, r_vid_128, r_aud_128, r_txt_128, r_cv_128, r_ca_128 = (
+        MiniMaxH3Ref2VAPrepareLayoutStep.build_ref2va_packed_sequence(
+            text_token_tags=text_tags,
+            references=refs,
+            condition_latents=ref_cond_latents,
+            audio_condition_latents=ref_aud_latents,
+            num_latent_frames=4,
+            latent_height=8,
+            latent_width=8,
+            num_audio_latents=6,
+            patch_size=patch_size,
+            audio_channels=2,
+            audio_tag=2,
+            video_tag=0,
+        )
+    )
+    ref_stub = SimpleNamespace(
+        workflow="ref2va",
+        pipeline=SimpleNamespace(
+            vae_spatial_compression_ratio=16,
+            patch_size=patch_size,
+            audio_channels=2,
+            audio_tag=2,
+            video_tag=0,
+        ),
+    )
+    ref_batch = StackedSampleBatch([BaseSample(height=256, width=256)])
+    ref_batch["layout"] = {
+        "position_ids": r_pos_256,
+        "token_tags": r_tags_256,
+        "video_indices": r_vid_256,
+        "audio_indices": r_aud_256,
+        "text_indices": r_txt_256,
+        "num_condition_video_rows": r_cv_256,
+        "num_condition_audio_rows": r_ca_256,
+    }
+    rebuilt_ref = MiniMaxH3Ref2VAAdapter.multiscale_surface.build_scale_forward_context(
+        ref_stub, ref_batch, ScaleGeometry(128, 128)
+    )
+    torch.testing.assert_close(rebuilt_ref["layout"]["position_ids"], r_pos_128, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(rebuilt_ref["layout"]["token_tags"], r_tags_128, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(
+        rebuilt_ref["layout"]["video_indices"], r_vid_128, atol=0.0, rtol=0.0
+    )
+    torch.testing.assert_close(
+        rebuilt_ref["layout"]["audio_indices"], r_aud_128, atol=0.0, rtol=0.0
+    )
+
+    # 4b. Reversed Ref2VA order [audio, video_with_audio] (adjacent ref audio spans) matches bit-exact.
+    rev_refs = [
+        SimpleNamespace(kind="audio", has_audio=True),
+        SimpleNamespace(kind="video", has_audio=True),
+    ]
+    rev_aud_latents = [torch.zeros(6, 8), torch.zeros(8, 8)]
+    rev_p256, rev_t256, rev_v256, rev_a256, rev_x256, rev_cv256, rev_ca256 = (
+        MiniMaxH3Ref2VAPrepareLayoutStep.build_ref2va_packed_sequence(
+            text_token_tags=text_tags,
+            references=rev_refs,
+            condition_latents=ref_cond_latents,
+            audio_condition_latents=rev_aud_latents,
+            num_latent_frames=4,
+            latent_height=16,
+            latent_width=16,
+            num_audio_latents=6,
+            patch_size=patch_size,
+            audio_channels=2,
+            audio_tag=2,
+            video_tag=0,
+        )
+    )
+    rev_p128, rev_t128, rev_v128, rev_a128, _, _, _ = (
+        MiniMaxH3Ref2VAPrepareLayoutStep.build_ref2va_packed_sequence(
+            text_token_tags=text_tags,
+            references=rev_refs,
+            condition_latents=ref_cond_latents,
+            audio_condition_latents=rev_aud_latents,
+            num_latent_frames=4,
+            latent_height=8,
+            latent_width=8,
+            num_audio_latents=6,
+            patch_size=patch_size,
+            audio_channels=2,
+            audio_tag=2,
+            video_tag=0,
+        )
+    )
+    rev_batch = StackedSampleBatch([BaseSample(height=256, width=256)])
+    rev_batch["layout"] = {
+        "position_ids": rev_p256,
+        "token_tags": rev_t256,
+        "video_indices": rev_v256,
+        "audio_indices": rev_a256,
+        "text_indices": rev_x256,
+        "num_condition_video_rows": rev_cv256,
+        "num_condition_audio_rows": rev_ca256,
+    }
+    rebuilt_rev = MiniMaxH3Ref2VAAdapter.multiscale_surface.build_scale_forward_context(
+        ref_stub, rev_batch, ScaleGeometry(128, 128)
+    )
+    torch.testing.assert_close(rebuilt_rev["layout"]["position_ids"], rev_p128, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(rebuilt_rev["layout"]["token_tags"], rev_t128, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(rebuilt_rev["layout"]["video_indices"], rev_v128, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(rebuilt_rev["layout"]["audio_indices"], rev_a128, atol=0.0, rtol=0.0)
+
+    # 5. Real ModelBundle primary_members() works with H3 FSDP2 checkpointing.
+    real_bundle = ModelBundle(
+        {
+            "transformer_ref": torch.nn.Linear(4, 4),
+            auxiliary_member_key("disc"): torch.nn.Linear(4, 1),
+        }
+    )
+    assert list(real_bundle.primary_members().keys()) == ["transformer_ref"]
+
+    # 6. LTX-2 I2AV restore_condition prefers explicit stage_batch condition over anchor_state.
+    from flow_factory.models.ltx2.ltx2_i2av import LTX2_I2AV_Adapter
+
+    ltx_mask = torch.ones((1, 4, 1), dtype=torch.bool)
+    ltx_mask[:, 0, :] = False
+    ltx_state = LatentState({"video": torch.zeros(1, 4, 8)}, active_masks={"video": ltx_mask})
+    ltx_anchor = LatentState(
+        {"video": torch.full((1, 4, 8), 3.0)}, active_masks={"video": ltx_mask}
+    )
+    ltx_batch = StackedSampleBatch([BaseSample(height=64, width=64)])
+    ltx_batch["latent_condition"] = torch.full((1, 4, 8), 7.0)
+    ltx_out = LTX2_I2AV_Adapter.multiscale_surface.restore_conditioned_state(
+        None, ltx_state, ltx_batch, ScaleGeometry(64, 64), anchor_state=ltx_anchor
+    )
+    torch.testing.assert_close(ltx_out.components["video"][:, 0], torch.full((1, 8), 7.0))
+
+    # 7. Qwen-Image-Edit-Plus resolves non-square reference aspect ratio to exact packed token grid.
+    from flow_factory.models.multiscale import resolve_effective_schedule_for_batch
+    from flow_factory.models.qwen_image.qwen_image_edit_plus import QwenImageEditPlusAdapter
+
+    qwen_stub = SimpleNamespace(
+        multiscale_surface=QwenImageEditPlusAdapter.multiscale_surface,
+        pipeline=SimpleNamespace(vae_scale_factor=8),
+    )
+    q_sched = ScaleSchedule.from_sequence(
+        [
+            {"height": 256, "width": 256, "sigma_start": 1.0, "sigma_end": 0.5, "num_steps": 1},
+            {"height": 512, "width": 512, "sigma_start": 0.5, "sigma_end": 0.0, "num_steps": 1},
+        ],
+        default_transition="re_noise_x0",
+    )
+    eff = resolve_effective_schedule_for_batch(
+        qwen_stub, q_sched, {"condition_image_sizes": [[(1024, 512)]]}
+    )
+    assert (eff.stages[0].geometry.height, eff.stages[0].geometry.width) == (192, 352)
+    assert (eff.stages[1].geometry.height, eff.stages[1].geometry.width) == (352, 736)
+    # Also handles tensor-backed sizes and img_shapes-only stacked eval batches cleanly.
+    eff_t = resolve_effective_schedule_for_batch(
+        qwen_stub, q_sched, {"condition_image_sizes": torch.tensor([[[1024, 512]]])}
+    )
+    assert (eff_t.stages[1].geometry.height, eff_t.stages[1].geometry.width) == (352, 736)
+    eff_s = resolve_effective_schedule_for_batch(
+        qwen_stub, q_sched, {"img_shapes": [[(1, 22, 46), (1, 32, 64)]]}
+    )
+    assert (eff_s.stages[1].geometry.height, eff_s.stages[1].geometry.width) == (352, 736)

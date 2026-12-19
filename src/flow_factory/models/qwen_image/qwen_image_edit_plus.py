@@ -41,7 +41,7 @@ from ...contracts import (
     NegativePromptPolicy,
 )
 from ...hparams import *
-from ...samples import I2ISample, LatentState
+from ...samples import I2ISample, LatentState, StackedSampleBatch
 from ...scheduler import (
     FlowMatchEulerDiscreteSDEScheduler,
     FlowMatchEulerDiscreteSDESchedulerOutput,
@@ -204,6 +204,200 @@ def _qwen_edit_image_grid(ctx: TapRuntimeContext) -> Tuple[int, int]:
     return packed_image_grid_from_context(ctx)
 
 
+def _build_qwen_edit_multiscale_surface():
+    from ..multiscale import (
+        MultiScaleSurface,
+        ScaleGeometry,
+        SpatialTransformFn,
+        clone_batch_with_updates,
+        make_divisibility_validator,
+    )
+
+    def resolve_grid(adapter: Any, geometry: ScaleGeometry) -> Tuple[int, int]:
+        scale = int(adapter.pipeline.vae_scale_factor)
+        if geometry.height % (2 * scale) != 0 or geometry.width % (2 * scale) != 0:
+            raise ValueError(
+                f"QwenImageEditPlus geometry {(geometry.height, geometry.width)} must be divisible by {2 * scale}"
+            )
+        return geometry.height // scale, geometry.width // scale
+
+    def apply_transform(
+        adapter: Any,
+        state: LatentState,
+        source_geometry: ScaleGeometry,
+        target_geometry: ScaleGeometry,
+        transform_fn: SpatialTransformFn,
+    ) -> LatentState:
+        vae_scale = int(adapter.pipeline.vae_scale_factor)
+        src_h_lat, src_w_lat = resolve_grid(adapter, source_geometry)
+        expected_tokens = (src_h_lat // 2) * (src_w_lat // 2)
+        packed = state.components["latent"]
+        if int(packed.shape[1]) != expected_tokens:
+            raise ValueError(
+                f"QwenImageEditPlus packed latent has {packed.shape[1]} tokens, expected "
+                f"{expected_tokens} for source_geometry={(source_geometry.height, source_geometry.width)}; "
+                "resolve aspect-ratio-derived stage geometries via resolve_effective_schedule_for_batch"
+            )
+        grid = adapter.pipeline._unpack_latents(
+            packed, source_geometry.height, source_geometry.width, vae_scale
+        )
+        resized = transform_fn(grid, resolve_grid(adapter, target_geometry))
+        b, c = int(resized.shape[0]), int(resized.shape[1])
+        h_lat, w_lat = int(resized.shape[-2]), int(resized.shape[-1])
+        repacked = adapter.pipeline._pack_latents(resized, b, c, h_lat, w_lat)
+        if (
+            state.active_masks is not None
+            and "latent" in state.active_masks
+            and state.active_masks["latent"].shape
+            != repacked.shape[: state.active_masks["latent"].ndim]
+        ):
+            raise ValueError(
+                "QwenImageEditPlusAdapter packed multi-scale transform does not support resizing "
+                f"spatial active_masks from {tuple(state.active_masks['latent'].shape)} to "
+                f"seq_len={repacked.shape[1]}"
+            )
+        return LatentState({"latent": repacked}, active_masks=state.active_masks)
+
+    def resolve_effective_schedule(
+        adapter: Any,
+        schedule: Any,
+        batch: Mapping[str, Any],
+    ) -> Any:
+        """Derive per-stage aspect-preserving geometries matching Qwen-Edit's output codec."""
+        from dataclasses import replace as dc_replace
+
+        from ...hparams.training_args._multiscale import ScaleSchedule
+
+        containers = [
+            c
+            for c in (
+                batch,
+                getattr(batch, "output_context", None),
+                getattr(batch, "forward_context", None),
+                getattr(batch, "condition", None),
+            )
+            if isinstance(c, Mapping)
+        ]
+
+        ref_w: Optional[float] = None
+        ref_h: Optional[float] = None
+        for container in containers:
+            for key in ("condition_image_sizes", "vae_image_sizes"):
+                val = container.get(key)
+                if val is None:
+                    continue
+                if isinstance(val, torch.Tensor):
+                    val = val.detach().cpu().tolist()
+                if isinstance(val, (list, tuple)) and len(val) > 0:
+                    # Support [(w, h), ...], [[(w, h), ...]], and flat (w, h).
+                    entry = val[0]
+                    if (
+                        isinstance(entry, (list, tuple))
+                        and len(entry) > 0
+                        and isinstance(entry[0], (list, tuple))
+                    ):
+                        sample_sizes = entry
+                    elif isinstance(entry, (list, tuple)):
+                        sample_sizes = val
+                    elif len(val) == 2 and all(isinstance(x, (int, float)) for x in val):
+                        sample_sizes = [val]
+                    else:
+                        sample_sizes = []
+                    if len(sample_sizes) > 0 and len(sample_sizes[-1]) == 2:
+                        ref_w, ref_h = float(sample_sizes[-1][0]), float(sample_sizes[-1][1])
+                        break
+            if ref_w is not None:
+                break
+
+        if ref_w is None:
+            from PIL import Image
+
+            for container in containers:
+                imgs = container.get("condition_images")
+                if isinstance(imgs, (list, tuple)) and len(imgs) > 0:
+                    first = imgs[0]
+                    if isinstance(first, (list, tuple)) and len(first) > 0:
+                        cand = first[-1]
+                    else:
+                        cand = imgs[-1]
+                    if isinstance(cand, Image.Image):
+                        ref_w, ref_h = float(cand.size[0]), float(cand.size[1])
+                        break
+                shapes = container.get("img_shapes")
+                if (
+                    isinstance(shapes, (list, tuple))
+                    and len(shapes) > 0
+                    and isinstance(shapes[0], (list, tuple))
+                    and len(shapes[0]) >= 2
+                ):
+                    ref_shape = shapes[0][-1]
+                    if isinstance(ref_shape, (list, tuple)) and len(ref_shape) == 3:
+                        ref_h, ref_w = float(ref_shape[1]), float(ref_shape[2])
+                        break
+
+        if ref_w is None or ref_h is None or ref_w <= 0 or ref_h <= 0:
+            return schedule
+        multiple = int(adapter.pipeline.vae_scale_factor) * 2
+        effective_stages = []
+        for stage in schedule.stages:
+            eff_w, eff_h = calculate_dimensions(
+                stage.geometry.height * stage.geometry.width,
+                ref_h / ref_w,
+            )
+            eff_w = max(multiple, (int(eff_w) // multiple) * multiple)
+            eff_h = max(multiple, (int(eff_h) // multiple) * multiple)
+            effective_stages.append(
+                dc_replace(
+                    stage,
+                    geometry=ScaleGeometry(eff_h, eff_w, num_frames=stage.geometry.num_frames),
+                )
+            )
+        return ScaleSchedule(tuple(effective_stages))
+
+    def build_context(
+        adapter: Any,
+        batch: StackedSampleBatch,
+        target_geometry: ScaleGeometry,
+    ) -> StackedSampleBatch:
+        dst_h_lat, dst_w_lat = resolve_grid(adapter, target_geometry)
+        target_shape = (1, dst_h_lat // 2, dst_w_lat // 2)
+        existing = batch.get("img_shapes")
+        has_refs = (
+            batch.get("image_latents") is not None or batch.get("condition_latents") is not None
+        )
+        new_shapes = []
+        for idx in range(len(batch.samples)):
+            if isinstance(existing, list) and idx < len(existing) and existing[idx]:
+                # Keep all reference image shapes intact; update only target entry [0].
+                ref_tail = list(existing[idx][1:])
+                new_shapes.append([target_shape, *ref_tail])
+            elif has_refs:
+                raise ValueError(
+                    f"QwenImageEditPlusAdapter requires per-sample img_shapes when reference "
+                    f"latents are present (missing entry at index {idx})"
+                )
+            else:
+                new_shapes.append([target_shape])
+        return clone_batch_with_updates(
+            batch,
+            {
+                "img_shapes": new_shapes,
+                "height": target_geometry.height,
+                "width": target_geometry.width,
+            },
+        )
+
+    return MultiScaleSurface(
+        spatial_components=("latent",),
+        apply_spatial_transform=apply_transform,
+        build_scale_forward_context=build_context,
+        validate_scale_geometry=make_divisibility_validator(spatial_multiple=16, token_stride=16),
+        resolve_latent_grid=resolve_grid,
+        resolve_effective_schedule=resolve_effective_schedule,
+        eval_init_at_target_geometry=True,
+    )
+
+
 class QwenImageEditPlusAdapter(BaseAdapter):
     """Adapter for Qwen-Image-Edit Plus image editing models."""
 
@@ -217,6 +411,7 @@ class QwenImageEditPlusAdapter(BaseAdapter):
         default_stack="blocks",
         max_forward_batch_size=1,
     )
+    multiscale_surface = _build_qwen_edit_multiscale_surface()
 
     sft_condition_dropout_policy = CAPTION_DROPOUT
     differentiable_decode_fields = ("image",)
@@ -1904,9 +2099,19 @@ class QwenImageEditPlusAdapter(BaseAdapter):
             )
 
             single_img_shapes = [img_shapes[idx]] if img_shapes is not None else None
-            single_image_latents = (
-                image_latents[idx].unsqueeze(0) if image_latents[idx] is not None else None
-            )
+            raw_image_latents = image_latents[idx]
+            if raw_image_latents is None:
+                single_image_latents = None
+            elif raw_image_latents.ndim == 2:
+                single_image_latents = raw_image_latents.unsqueeze(0)
+            elif raw_image_latents.ndim == 3 and raw_image_latents.shape[0] == 1:
+                single_image_latents = raw_image_latents
+            else:
+                raise ValueError(
+                    "QwenImageEditPlusAdapter.forward expected per-sample image_latents with "
+                    "shape (seq_len, C) or (1, seq_len, C), received "
+                    f"{tuple(raw_image_latents.shape)}"
+                )
             single_next_latents = (
                 next_latents[idx].unsqueeze(0) if next_latents is not None else None
             )

@@ -34,7 +34,7 @@ from ...contracts import (
     InputMediaOrder,
     NegativePromptPolicy,
 )
-from ...samples import I2ISample, T2ISample
+from ...samples import I2ISample, LatentState, StackedSampleBatch, T2ISample
 from ...scheduler import (
     FlowMatchEulerDiscreteSDEScheduler,
     FlowMatchEulerDiscreteSDESchedulerOutput,
@@ -262,6 +262,87 @@ def _build_sensenova_backbone_surface() -> BackboneFeatureSurface:
     )
 
 
+def _build_sensenova_multiscale_surface():
+    from ..multiscale import (
+        MultiScaleSurface,
+        ScaleGeometry,
+        SpatialTransformFn,
+        clone_batch_with_updates,
+        make_divisibility_validator,
+        resample_binary_mask,
+    )
+
+    def resolve_grid(adapter: Any, geometry: ScaleGeometry) -> Tuple[int, int]:
+        model = adapter._base_model()
+        divisor = int(model.patch_size) * int(1 / model.downsample_ratio)
+        if geometry.height % divisor != 0 or geometry.width % divisor != 0:
+            raise ValueError(
+                f"SenseNova geometry {(geometry.height, geometry.width)} must be divisible by {divisor}"
+            )
+        # SenseNova is a pixel-space flow model: latent spatial grid == pixel (H, W).
+        return geometry.height, geometry.width
+
+    def validate_geometry(
+        adapter_cls: type, geometry: ScaleGeometry, tp_size: int, cp_size: int
+    ) -> None:
+        # SenseNova checkpoints span U1.0 (patch=14, merge=2 -> divisor=28), U1.5 (divisor=32),
+        # and tiny fixtures (divisor=16). Enforce basic positivity statically and exact
+        # checkpoint divisor in resolve_grid once the model config is loaded.
+        if (
+            geometry.height < 16
+            or geometry.width < 16
+            or geometry.height % 2 != 0
+            or geometry.width % 2 != 0
+        ):
+            raise ValueError(
+                f"geometry {(geometry.height, geometry.width)} must be even and >= 16 for "
+                f"{adapter_cls.__name__}"
+            )
+        del tp_size, cp_size
+
+    def apply_transform(
+        adapter: Any,
+        state: LatentState,
+        source_geometry: ScaleGeometry,
+        target_geometry: ScaleGeometry,
+        transform_fn: SpatialTransformFn,
+    ) -> LatentState:
+        del source_geometry
+        target_hw = resolve_grid(adapter, target_geometry)
+        new_components = {"latent": transform_fn(state.components["latent"], target_hw)}
+        new_masks = None
+        if state.active_masks is not None:
+            new_masks = {
+                k: (resample_binary_mask(v, target_hw) if k == "latent" else v)
+                for k, v in state.active_masks.items()
+            }
+        return LatentState(new_components, active_masks=new_masks)
+
+    def build_context(
+        adapter: Any,
+        batch: StackedSampleBatch,
+        target_geometry: ScaleGeometry,
+    ) -> StackedSampleBatch:
+        del adapter
+        return clone_batch_with_updates(
+            batch,
+            {
+                "height": target_geometry.height,
+                "width": target_geometry.width,
+                "image_shape": (target_geometry.height, target_geometry.width),
+            },
+        )
+
+    return MultiScaleSurface(
+        spatial_components=("latent",),
+        apply_spatial_transform=apply_transform,
+        build_scale_forward_context=build_context,
+        validate_scale_geometry=validate_geometry,
+        resolve_latent_grid=resolve_grid,
+        eval_init_at_target_geometry=True,
+    )
+
+
 class SenseNovaAdapter(BaseAdapter):
     """Adapter for SenseNova-U1 1.0/1.5 T2I and ordered multi-reference I2I.
 
@@ -284,6 +365,7 @@ class SenseNovaAdapter(BaseAdapter):
     """
 
     backbone_feature_surface = _build_sensenova_backbone_surface()
+    multiscale_surface = _build_sensenova_multiscale_surface()
     differentiable_decode_fields = ("image",)
     differentiable_decode_modules = ()
 

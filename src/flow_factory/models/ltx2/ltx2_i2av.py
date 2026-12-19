@@ -77,6 +77,7 @@ from ._common import (
     build_ltx2_full_component_schedule,
     build_ltx2_joint_forward_kwargs,
     build_ltx2_legacy_callback_view,
+    build_ltx2_multiscale_surface,
     build_ltx2_rollout_log_probs,
     build_ltx2_structured_trajectories,
     build_ltx2_training_component_times,
@@ -163,6 +164,7 @@ class LTX2_I2AV_Adapter(BaseAdapter):
     """
 
     backbone_feature_surface = build_ltx2_backbone_surface()
+    multiscale_surface = build_ltx2_multiscale_surface(has_conditioning_mask=True)
     differentiable_decode_fields = ("video", "audio")
     differentiable_decode_modules = ("vae", "audio_vae", "vocoder")
 
@@ -673,6 +675,10 @@ class LTX2_I2AV_Adapter(BaseAdapter):
 
     def _decode_differentiable_state(self, state, *, batch):
         return decode_ltx2_differentiable_state(self, state, batch=batch)
+
+    def reference_guidance_kwargs(self, guidance_scale: float) -> Dict[str, object]:
+        """Propagate CFG symmetrically to both video and audio streams."""
+        return {"guidance_scale": guidance_scale, "audio_guidance_scale": guidance_scale}
 
     def decode_latents(
         self,

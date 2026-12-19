@@ -73,7 +73,7 @@ from ...contracts import (
     NegativePromptPolicy,
 )
 from ...hparams import Arguments
-from ...samples import I2ISample, T2ISample
+from ...samples import I2ISample, LatentState, StackedSampleBatch, T2ISample
 from ...scheduler import (
     FlowMatchEulerDiscreteSDEScheduler,
     SDESchedulerOutput,
@@ -290,6 +290,97 @@ def _build_bagel_backbone_surface() -> BackboneFeatureSurface:
     )
 
 
+def _build_bagel_multiscale_surface():
+    from ..multiscale import (
+        MultiScaleSurface,
+        ScaleGeometry,
+        SpatialTransformFn,
+        clone_batch_with_updates,
+        make_divisibility_validator,
+    )
+
+    def resolve_grid(adapter: Any, geometry: ScaleGeometry) -> Tuple[int, int]:
+        bagel = adapter.pipeline.bagel
+        ds = int(bagel.latent_downsample)
+        p = int(bagel.latent_patch_size)
+        if geometry.height % ds != 0 or geometry.width % ds != 0:
+            raise ValueError(
+                f"Bagel geometry {(geometry.height, geometry.width)} must be divisible by {ds}"
+            )
+        return (geometry.height // ds) * p, (geometry.width // ds) * p
+
+    def apply_transform(
+        adapter: Any,
+        state: LatentState,
+        source_geometry: ScaleGeometry,
+        target_geometry: ScaleGeometry,
+        transform_fn: SpatialTransformFn,
+    ) -> LatentState:
+        bagel = adapter.pipeline.bagel
+        p = int(bagel.latent_patch_size)
+        ch = int(bagel.latent_channel)
+        ds = int(bagel.latent_downsample)
+        h_tok_src = source_geometry.height // ds
+        w_tok_src = source_geometry.width // ds
+        packed = state.components["latent"]
+        bsz = int(packed.shape[0])
+        if int(packed.shape[1]) != h_tok_src * w_tok_src:
+            raise ValueError(
+                f"Bagel packed seq_len={packed.shape[1]} disagrees with source geometry "
+                f"{(source_geometry.height, source_geometry.width)} (expected {h_tok_src * w_tok_src})"
+            )
+        grid = (
+            packed.reshape(bsz, h_tok_src, w_tok_src, p, p, ch)
+            .permute(0, 5, 1, 3, 2, 4)
+            .reshape(bsz, ch, h_tok_src * p, w_tok_src * p)
+        )
+        dst_h_lat, dst_w_lat = resolve_grid(adapter, target_geometry)
+        resized = transform_fn(grid, (dst_h_lat, dst_w_lat))
+        h_tok_dst, w_tok_dst = dst_h_lat // p, dst_w_lat // p
+        repacked = (
+            resized.reshape(bsz, ch, h_tok_dst, p, w_tok_dst, p)
+            .permute(0, 2, 4, 3, 5, 1)
+            .reshape(bsz, h_tok_dst * w_tok_dst, p * p * ch)
+        )
+        if (
+            state.active_masks is not None
+            and "latent" in state.active_masks
+            and state.active_masks["latent"].shape
+            != repacked.shape[: state.active_masks["latent"].ndim]
+        ):
+            raise ValueError(
+                "BagelAdapter packed multi-scale transform does not support resizing "
+                f"spatial active_masks from {tuple(state.active_masks['latent'].shape)} to "
+                f"seq_len={repacked.shape[1]}"
+            )
+        return LatentState({"latent": repacked}, active_masks=state.active_masks)
+
+    def build_context(
+        adapter: Any,
+        batch: StackedSampleBatch,
+        target_geometry: ScaleGeometry,
+    ) -> StackedSampleBatch:
+        del adapter
+        updates: dict[str, Any] = {
+            "height": target_geometry.height,
+            "width": target_geometry.width,
+            "image_shape": (target_geometry.height, target_geometry.width),
+            "generation_input": None,
+            "cfg_text_generation_input": None,
+            "cfg_img_generation_input": None,
+        }
+        return clone_batch_with_updates(batch, updates)
+
+    return MultiScaleSurface(
+        spatial_components=("latent",),
+        apply_spatial_transform=apply_transform,
+        build_scale_forward_context=build_context,
+        validate_scale_geometry=make_divisibility_validator(spatial_multiple=16, token_stride=16),
+        resolve_latent_grid=resolve_grid,
+        eval_init_at_target_geometry=True,
+    )
+
+
 class BagelAdapter(BaseAdapter):
     """Flow-Factory adapter for Bagel multimodal models.
 
@@ -302,6 +393,7 @@ class BagelAdapter(BaseAdapter):
     """
 
     backbone_feature_surface = _build_bagel_backbone_surface()
+    multiscale_surface = _build_bagel_multiscale_surface()
     differentiable_decode_fields = ("image",)
 
     supports_sharded_target_materialization = True
