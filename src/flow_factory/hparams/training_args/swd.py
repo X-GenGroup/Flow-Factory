@@ -434,10 +434,7 @@ class SwDTrainingArguments(TrainingArguments):
         )
 
     def get_preprocess_guidance_scale(self) -> float:
-        scales = [self.guidance_scale, self.fake_guidance_scale]
-        if self.teacher_guidance_scale is not None:
-            scales.append(self.teacher_guidance_scale)
-        return max(scales)
+        return max(self.get_teacher_guidance_scale(), self.fake_guidance_scale)
 
     def get_teacher_guidance_scale(self) -> float:
         if self.teacher_guidance_scale is None:

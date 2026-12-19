@@ -619,35 +619,60 @@ def test_swd_sample_batch_assigns_canonical_video_field_and_clears_image(monkeyp
     assert float(sample.video.mean().item()) == pytest.approx(0.6)
 
 
-def test_swd_pause_checkpointing_for_taps_preserves_nonreentrant_and_pauses_reentrant():
-    """SwD preserves non-reentrant activation checkpointing and only pauses reentrant wrappers."""
+def test_swd_input_vjp_surrogate_and_no_cfg_preprocess_guidance():
+    """Verify _compute_input_vjp_surrogate exact parity, zero weight-grad leak, and no-CFG guidance."""
+    from contextlib import contextmanager
     from types import SimpleNamespace
 
-    from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
-        CheckpointImpl,
-        checkpoint_wrapper,
+    from flow_factory.samples import LatentState
+
+    # Explicit teacher_guidance_scale=1.0 + fake_guidance_scale=1.0 yields neutral 1.0 (no-CFG safe).
+    args_nocfg = SwDTrainingArguments(
+        teacher_guidance_scale=1.0,
+        fake_guidance_scale=1.0,
+        scale_schedule=(
+            {"height": 64, "width": 64, "sigma_start": 1.0, "sigma_end": 0.5, "num_steps": 1},
+            {"height": 128, "width": 128, "sigma_start": 0.5, "sigma_end": 0.0, "num_steps": 1},
+        ),
     )
+    assert args_nocfg.get_preprocess_guidance_scale() == 1.0
+
+    # _compute_input_vjp_surrogate matches direct chain rule bit-for-bit without leaking into frozen weights.
+    torch.manual_seed(19)
+    gen_layer = torch.nn.Linear(6, 6, bias=False)
+    frozen_layer = torch.nn.Linear(6, 6, bias=False)
+    entered: list[str] = []
+
+    @contextmanager
+    def _weight_ctx():
+        entered.append("enter")
+        try:
+            yield
+        finally:
+            entered.append("exit")
 
     trainer = object.__new__(SwDTrainer)
-    trainer.adapter = SimpleNamespace()
     trainer.model_bundle = None
+    trainer.accelerator = SimpleNamespace()
 
-    def _tap(blocks):
-        return SimpleNamespace(
-            config=SimpleNamespace(sigma=None),
-            stack_spec=SimpleNamespace(resolve_blocks=lambda _adapter, _sigma: blocks),
-        )
+    x = torch.randn(2, 6)
+    # Direct oracle
+    gen_oracle = torch.nn.Linear(6, 6, bias=False)
+    gen_oracle.load_state_dict(gen_layer.state_dict())
+    oracle_loss = (frozen_layer(gen_oracle(x)) ** 2).mean()
+    oracle_loss.backward()
+    expected_grad = gen_oracle.weight.grad.detach().clone()
+    frozen_layer.zero_grad(set_to_none=True)
 
-    # Plain Diffusers / PyTorch non-reentrant blocks do NOT pause activation checkpointing.
-    plain = torch.nn.Linear(8, 8)
-    no_re = checkpoint_wrapper(torch.nn.Linear(8, 8), checkpoint_impl=CheckpointImpl.NO_REENTRANT)
-    assert trainer._pause_checkpointing_for_taps([_tap([plain, no_re])]) is False
-
-    # Reentrant CheckpointWrapper requires pausing so forward hooks retain autograd links.
-    re_wrap = checkpoint_wrapper(torch.nn.Linear(8, 8), checkpoint_impl=CheckpointImpl.REENTRANT)
-    assert trainer._pause_checkpointing_for_taps([_tap([plain, re_wrap])]) is True
-
-    # Custom in-forward checkpointing (e.g. MiniMax-H3) also requires pausing.
-    custom = torch.nn.Linear(8, 8)
-    custom.__dict__["flow_factory_uncheckpointed_forward"] = lambda self, x: x
-    assert trainer._pause_checkpointing_for_taps([_tap([custom])]) is True
+    # Surrogate path
+    gen_out = gen_layer(x)
+    surrogate = trainer._compute_input_vjp_surrogate(
+        LatentState({"latent": gen_out}),
+        weight_context=_weight_ctx,
+        build_leaf_loss=lambda leaf: (frozen_layer(leaf.components["latent"]) ** 2).mean(),
+    )
+    surrogate.backward()
+    assert entered == ["enter", "exit"]
+    assert frozen_layer.weight.grad is None
+    torch.testing.assert_close(surrogate.detach(), oracle_loss.detach(), atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(gen_layer.weight.grad, expected_grad, atol=1e-6, rtol=1e-6)

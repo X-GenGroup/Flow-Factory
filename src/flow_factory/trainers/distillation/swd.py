@@ -16,9 +16,9 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
+from contextlib import AbstractContextManager, ExitStack, nullcontext
 from dataclasses import dataclass
-from typing import Any, ClassVar, Dict, List, Literal, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, ClassVar, Dict, List, Literal, Mapping, Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
@@ -53,8 +53,8 @@ from ..common.group_noise import (
 )
 from ..common.offline_batch import bind_prepared_condition_output, resolve_offline_condition
 from ..common.progressive_sampling import (
-    assign_progressive_decoded_outputs,
     progressive_sample_latents,
+    run_progressive_sample_batch,
 )
 from ..forward_process import forward_velocity_state
 from ..offline.pyramid_flow import (
@@ -348,7 +348,12 @@ class SwDTrainer(BaseTrainer):
                 if stage.geometry == schedule.target_geometry
                 else resize_decoded_media_batch(output.target_media, stage.geometry)
             )
-            cond_k = _stage_prepared_condition(prepared_condition, stage.geometry)
+            cond_k = _stage_prepared_condition(
+                prepared_condition,
+                stage.geometry,
+                adapter=self.adapter,
+                batch_size=batch_size,
+            )
             with stage_output_geometry(self.adapter, stage.geometry):
                 encoded_k = self.adapter.encode_output_state(
                     media_k,
@@ -366,7 +371,12 @@ class SwDTrainer(BaseTrainer):
                     if prev_geom == schedule.target_geometry
                     else resize_decoded_media_batch(output.target_media, prev_geom)
                 )
-                cond_prev = _stage_prepared_condition(prepared_condition, prev_geom)
+                cond_prev = _stage_prepared_condition(
+                    prepared_condition,
+                    prev_geom,
+                    adapter=self.adapter,
+                    batch_size=batch_size,
+                )
                 with stage_output_geometry(self.adapter, prev_geom):
                     encoded_prev = self.adapter.encode_output_state(
                         media_prev,
@@ -534,43 +544,6 @@ class SwDTrainer(BaseTrainer):
             item.student_input, item.student_times, velocity
         )
 
-    def _pause_checkpointing_for_taps(self, taps: Sequence[ResolvedBackboneTap]) -> bool:
-        """Return whether backbone tap capture must pause activation checkpointing.
-
-        Non-reentrant activation checkpointing (Diffusers ``enable_gradient_checkpointing``
-        on PyTorch >= 1.11 and FSDP2 ``CheckpointImpl.NO_REENTRANT``) keeps autograd active
-        inside block forward hooks with bit-exact gradients while reducing video DiT peak
-        VRAM by 5-10x. Only reentrant wrappers (``CheckpointImpl.REENTRANT``) or custom
-        in-forward checkpointing (``flow_factory_uncheckpointed_forward``) execute hooks
-        under ``no_grad`` and require pausing.
-        """
-        from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
-            CheckpointImpl,
-            CheckpointWrapper,
-        )
-
-        roots: list[nn.Module] = []
-        if getattr(self, "model_bundle", None) is not None:
-            roots.append(self.model_bundle)
-        for tap in taps:
-            probe_sigma = 1.0 if tap.config.sigma is None else tap.config.sigma
-            for block in tap.stack_spec.resolve_blocks(self.adapter, probe_sigma):
-                roots.append(block)
-        seen: set[int] = set()
-        for root in roots:
-            for mod in root.modules():
-                if id(mod) in seen:
-                    continue
-                seen.add(id(mod))
-                if (
-                    isinstance(mod, CheckpointWrapper)
-                    and getattr(mod, "checkpoint_impl", None) == CheckpointImpl.REENTRANT
-                ):
-                    return True
-                if "flow_factory_uncheckpointed_forward" in mod.__dict__:
-                    return True
-        return False
-
     def _fake_loss(self, item: _SwDWorkItem) -> torch.Tensor:
         with torch.no_grad():
             with self.adapter.use_component_variant("generator"):
@@ -589,7 +562,6 @@ class SwDTrainer(BaseTrainer):
 
         if args.uses_gan_head:
             disc_proxy = self.get_auxiliary_module("discriminator")
-            pause_ckpt = self._pause_checkpointing_for_taps(self._resolved_gan_taps)
 
             def _composed_fake_step() -> torch.Tensor:
                 # Single prepared-root invocation across both captures and the auxiliary head
@@ -601,7 +573,6 @@ class SwDTrainer(BaseTrainer):
                     item.probe_times,
                     self._resolved_gan_taps,
                     forward_kwargs=fake_fwd_kwargs,
-                    pause_gradient_checkpointing=pause_ckpt,
                 )
                 real_cap = capture_backbone_features(
                     self,
@@ -610,7 +581,6 @@ class SwDTrainer(BaseTrainer):
                     item.probe_times,
                     self._resolved_gan_taps,
                     forward_kwargs=fake_fwd_kwargs,
-                    pause_gradient_checkpointing=pause_ckpt,
                 )
                 real_logits = disc_proxy(
                     [real_cap.captured[t.name] for t in self._resolved_gan_taps],
@@ -653,14 +623,39 @@ class SwDTrainer(BaseTrainer):
         record_distillation_metric(self, "train/fake_fm_loss", fm_loss)
         return fm_loss
 
-    @staticmethod
-    def _attach_input_vjp_surrogate(
-        loss_leaf: torch.Tensor,
+    def _compute_input_vjp_surrogate(
+        self,
         live_state: LatentState,
-        comp_names: Sequence[str],
-        vjps: Sequence[Optional[torch.Tensor]],
+        *,
+        weight_context: Callable[[], AbstractContextManager[Any]],
+        build_leaf_loss: Callable[[LatentState], torch.Tensor],
     ) -> torch.Tensor:
-        """Attach exact input-level VJP back onto ``live_state`` without altering scalar value."""
+        """Compute exact ``d(loss)/d(live_state)`` inside a temporary frozen weight view.
+
+        Evaluates ``build_leaf_loss`` on detached float32 leaves inside ``weight_context()``
+        and ``accelerator.no_sync(model_bundle)``, computes ``torch.autograd.grad`` with
+        ``only_inputs=True`` while that exact weight view is active (so non-reentrant
+        activation checkpointing recomputes under the matching weights with zero parameter
+        gradient leakage and immediately frees the intermediate backbone graph), and attaches
+        the exact VJP surrogate back onto ``live_state``.
+        """
+        no_sync_ctx = (
+            self.accelerator.no_sync(self.model_bundle)
+            if self.model_bundle is not None
+            else nullcontext()
+        )
+        comp_names = tuple(live_state.component_names)
+        leaves = {
+            comp: live_state.components[comp].detach().float().requires_grad_(True)
+            for comp in comp_names
+        }
+        leaf_list = [leaves[comp] for comp in comp_names]
+        leaf_state = LatentState(leaves, active_masks=live_state.active_masks)
+
+        with weight_context(), no_sync_ctx:
+            loss_leaf = build_leaf_loss(leaf_state)
+            vjps = torch.autograd.grad(loss_leaf, leaf_list, allow_unused=True, only_inputs=True)
+
         surrogate = loss_leaf.detach()
         for comp, grad in zip(comp_names, vjps):
             if grad is None:
@@ -670,78 +665,59 @@ class SwDTrainer(BaseTrainer):
             surrogate = surrogate + ((live - live.detach()) * vjp).sum()
         return surrogate
 
-    @staticmethod
-    def _make_detached_leaf_state(
-        live_state: LatentState,
-    ) -> Tuple[Tuple[str, ...], List[torch.Tensor], LatentState]:
-        comp_names = tuple(live_state.component_names)
-        leaves = {
-            comp: live_state.components[comp].detach().float().requires_grad_(True)
-            for comp in comp_names
-        }
-        leaf_list = [leaves[comp] for comp in comp_names]
-        return comp_names, leaf_list, LatentState(leaves, active_masks=live_state.active_masks)
+    def _compute_tapped_mmd_leaf(
+        self,
+        item: _SwDWorkItem,
+        leaf_state: LatentState,
+        *,
+        forward_kwargs: Mapping[str, Any],
+    ) -> Tuple[torch.Tensor, Any]:
+        """Capture real (no-grad) and generated features for ``L_MMD`` inside active weights."""
+        args = self.training_args
+        with torch.no_grad():
+            real_cap = capture_backbone_features(
+                self,
+                item.stage_batch,
+                item.noised_real,
+                item.probe_times,
+                self._resolved_mmd_taps,
+                forward_kwargs=forward_kwargs,
+            )
+        gen_cap = capture_backbone_features(
+            self,
+            item.stage_batch,
+            leaf_state,
+            item.probe_times,
+            self._resolved_mmd_taps,
+            forward_kwargs=forward_kwargs,
+        )
+        mmd_loss = multi_tap_patch_mmd_loss(
+            real_cap.captured,
+            gen_cap.captured,
+            self._resolved_mmd_taps,
+            kernel=args.mmd_kernel,
+            huber_c=args.mmd_huber_c,
+            rbf_sigma=args.mmd_rbf_sigma,
+            batch_level=args.mmd_batch_level,
+        )
+        return mmd_loss, gen_cap
 
     def _compute_real_role_mmd_vjp_surrogate(
         self,
         item: _SwDWorkItem,
         noised_gen: LatentState,
     ) -> torch.Tensor:
-        """Compute exact input-level VJP of ``L_MMD`` through frozen reference weights.
-
-        Under full-weight finetuning, ``use_ref_parameters()`` temporarily swaps reference
-        weights into the live generator parameters and restores generator weights on exit.
-        Computing ``d(L_MMD)/d(noised_gen)`` via ``torch.autograd.grad`` on detached leaves
-        inside ``use_ref_parameters()`` (under ``no_sync``) prevents any gradient leakage
-        into teacher weights, keeps activation-checkpoint recomputation under the exact
-        reference weights, and guarantees exact dense-vs-frozen-teacher parity for both
-        LoRA and full-weight finetuning across DP, TP, SP, and CP.
-        """
-        args = self.training_args
+        """Compute exact input-level VJP of ``L_MMD`` through frozen reference weights."""
         # Feature-tap MMD extracts single-pass conditional hidden representations (no CFG doubling);
         # CFG applies exclusively to teacher output velocities inside L_DMD.
         mmd_kwargs = self._guidance_forward_kwargs(1.0)
-        no_sync_ctx = (
-            self.accelerator.no_sync(self.model_bundle)
-            if self.model_bundle is not None
-            else nullcontext()
+        return self._compute_input_vjp_surrogate(
+            noised_gen,
+            weight_context=self.adapter.use_ref_parameters,
+            build_leaf_loss=lambda leaf_state: self._compute_tapped_mmd_leaf(
+                item, leaf_state, forward_kwargs=mmd_kwargs
+            )[0],
         )
-        pause_mmd_ckpt = self._pause_checkpointing_for_taps(self._resolved_mmd_taps)
-        with self.adapter.use_ref_parameters(), no_sync_ctx:
-            with torch.no_grad():
-                real_cap = capture_backbone_features(
-                    self,
-                    item.stage_batch,
-                    item.noised_real,
-                    item.probe_times,
-                    self._resolved_mmd_taps,
-                    forward_kwargs=mmd_kwargs,
-                    pause_gradient_checkpointing=False,
-                )
-            comp_names, leaf_list, leaf_state = self._make_detached_leaf_state(noised_gen)
-            gen_cap = capture_backbone_features(
-                self,
-                item.stage_batch,
-                leaf_state,
-                item.probe_times,
-                self._resolved_mmd_taps,
-                forward_kwargs=mmd_kwargs,
-                pause_gradient_checkpointing=pause_mmd_ckpt,
-            )
-            mmd_loss_leaf = multi_tap_patch_mmd_loss(
-                real_cap.captured,
-                gen_cap.captured,
-                self._resolved_mmd_taps,
-                kernel=args.mmd_kernel,
-                huber_c=args.mmd_huber_c,
-                rbf_sigma=args.mmd_rbf_sigma,
-                batch_level=args.mmd_batch_level,
-            )
-            vjps = torch.autograd.grad(
-                mmd_loss_leaf, leaf_list, allow_unused=True, only_inputs=True
-            )
-
-        return self._attach_input_vjp_surrogate(mmd_loss_leaf, noised_gen, comp_names, vjps)
 
     def _compute_fake_role_tapped_vjp_surrogate(
         self,
@@ -753,58 +729,21 @@ class SwDTrainer(BaseTrainer):
         fake_kwargs: Mapping[str, Any],
         cp_size: int,
     ) -> torch.Tensor:
-        """Compute exact input-level VJP of frozen-``fake`` ``L_MMD`` and/or ``L_GAN``.
-
-        Differentiating inside ``use_component_variant("fake")`` + ``freeze_role_parameters``
-        ensures non-reentrant activation checkpointing recomputes under the frozen ``fake``
-        weights rather than colliding with the live ``generator`` adapter during outer
-        ``loss.backward()``, while immediately releasing the fake backbone graph.
-        """
+        """Compute exact input-level VJP of frozen-``fake`` ``L_MMD`` and/or ``L_GAN``."""
         args = self.training_args
-        no_sync_ctx = (
-            self.accelerator.no_sync(self.model_bundle)
-            if self.model_bundle is not None
-            else nullcontext()
-        )
-        comp_names, leaf_list, leaf_state = self._make_detached_leaf_state(noised_gen)
-        with (
-            self.adapter.use_component_variant("fake"),
-            freeze_role_parameters(self, "fake"),
-            no_sync_ctx,
-        ):
+
+        def _fake_weight_context() -> ExitStack:
+            stack = ExitStack()
+            stack.enter_context(self.adapter.use_component_variant("fake"))
+            stack.enter_context(freeze_role_parameters(self, "fake"))
+            return stack
+
+        def _build_leaf_loss(leaf_state: LatentState) -> torch.Tensor:
             weighted_leaf_terms: list[torch.Tensor] = []
             cached_mmd_cap = None
-
             if include_mmd:
-                pause_mmd_ckpt = self._pause_checkpointing_for_taps(self._resolved_mmd_taps)
-                with torch.no_grad():
-                    real_cap = capture_backbone_features(
-                        self,
-                        item.stage_batch,
-                        item.noised_real,
-                        item.probe_times,
-                        self._resolved_mmd_taps,
-                        forward_kwargs=fake_kwargs,
-                        pause_gradient_checkpointing=False,
-                    )
-                gen_cap = capture_backbone_features(
-                    self,
-                    item.stage_batch,
-                    leaf_state,
-                    item.probe_times,
-                    self._resolved_mmd_taps,
-                    forward_kwargs=fake_kwargs,
-                    pause_gradient_checkpointing=pause_mmd_ckpt,
-                )
-                cached_mmd_cap = gen_cap
-                mmd_loss_leaf = multi_tap_patch_mmd_loss(
-                    real_cap.captured,
-                    gen_cap.captured,
-                    self._resolved_mmd_taps,
-                    kernel=args.mmd_kernel,
-                    huber_c=args.mmd_huber_c,
-                    rbf_sigma=args.mmd_rbf_sigma,
-                    batch_level=args.mmd_batch_level,
+                mmd_loss_leaf, cached_mmd_cap = self._compute_tapped_mmd_leaf(
+                    item, leaf_state, forward_kwargs=fake_kwargs
                 )
                 record_distillation_metric(self, "train/mmd_loss", mmd_loss_leaf)
                 weighted_leaf_terms.append(args.mmd_loss_weight * mmd_loss_leaf)
@@ -817,7 +756,6 @@ class SwDTrainer(BaseTrainer):
                     gan_cap = cached_mmd_cap
                     gan_taps_for_head = self._resolved_mmd_taps
                 else:
-                    pause_gan_ckpt = self._pause_checkpointing_for_taps(self._resolved_gan_taps)
                     gan_cap = capture_backbone_features(
                         self,
                         item.stage_batch,
@@ -825,7 +763,6 @@ class SwDTrainer(BaseTrainer):
                         item.probe_times,
                         self._resolved_gan_taps,
                         forward_kwargs=fake_kwargs,
-                        pause_gradient_checkpointing=pause_gan_ckpt,
                     )
                     gan_taps_for_head = self._resolved_gan_taps
                 disc_proxy = self.get_auxiliary_module("discriminator")
@@ -837,10 +774,13 @@ class SwDTrainer(BaseTrainer):
                 record_distillation_metric(self, "train/gan_gen_loss", gan_g_loss_leaf)
                 weighted_leaf_terms.append(args.gan_loss_weight * gan_g_loss_leaf)
 
-            total_leaf = torch.stack(weighted_leaf_terms).sum()
-            vjps = torch.autograd.grad(total_leaf, leaf_list, allow_unused=True, only_inputs=True)
+            return torch.stack(weighted_leaf_terms).sum()
 
-        return self._attach_input_vjp_surrogate(total_leaf, noised_gen, comp_names, vjps)
+        return self._compute_input_vjp_surrogate(
+            noised_gen,
+            weight_context=_fake_weight_context,
+            build_leaf_loss=_build_leaf_loss,
+        )
 
     def _generator_loss(self, item: _SwDWorkItem) -> torch.Tensor:
         args = self.training_args
@@ -969,65 +909,20 @@ class SwDTrainer(BaseTrainer):
         **extra_inference_kwargs: Any,
     ) -> List[BaseSample]:
         """Route periodic ``evaluate()`` through train-consistent progressive sampling."""
-        schedule = self._resolved_schedule()
-        stage0 = schedule.stages[0].geometry
-        finest = schedule.target_geometry
-        guidance_scale = extra_inference_kwargs.get("guidance_scale", self.eval_args.guidance_scale)
-        eval_gen = extra_inference_kwargs.get("generator")
 
-        init_kwargs = {
-            **extra_inference_kwargs,
-            "height": stage0.height,
-            "width": stage0.width,
-            "num_inference_steps": 1,
-            "trajectory_indices": (0,),
-            "initial_state_only": True,
-            "compute_log_prob": False,
-        }
-        if stage0.num_frames is not None:
-            init_kwargs["num_frames"] = stage0.num_frames
+        def _init_samples(init_kwargs: Dict[str, Any]) -> List[BaseSample]:
+            with self.adapter.use_component_variant("generator"):
+                return super(SwDTrainer, self).sample_batch(
+                    batch, reward_buffer=None, **init_kwargs
+                )
 
-        with self.adapter.use_component_variant("generator"):
-            base_samples = super().sample_batch(batch, reward_buffer=None, **init_kwargs)
-        stacked = BaseSample.stack(base_samples)
-        device = self.accelerator.device
-        for key in list(stacked.keys()):
-            if isinstance(stacked[key], torch.Tensor):
-                stacked[key] = stacked[key].to(device)
-        comp = self.adapter.multiscale_surface.spatial_components[0]
-        if not all(getattr(s, "all_latents", None) is not None for s in base_samples):
-            raise RuntimeError(
-                f"{type(self).__name__}.sample_batch requires adapter.inference to return "
-                "initial all_latents when initial_state_only=True"
-            )
-        init_tensor = torch.stack([s.all_latents[0].to(device) for s in base_samples], dim=0)
-
-        jump_seed = int(
-            self.eval_args.seed if self.eval_args.seed is not None else self.training_args.seed
+        return run_progressive_sample_batch(
+            self,
+            batch,
+            init_samples_fn=_init_samples,
+            reward_buffer=reward_buffer,
+            extra_inference_kwargs=extra_inference_kwargs,
         )
-        if isinstance(eval_gen, list) and eval_gen:
-            jump_seed = int(eval_gen[0].initial_seed()) & 0x7FFFFFFF
-        elif isinstance(eval_gen, torch.Generator):
-            jump_seed = int(eval_gen.initial_seed()) & 0x7FFFFFFF
-        jump_gen = torch.Generator(device="cpu").manual_seed(jump_seed + 10007)
-
-        final_state = self.sample_progressive(
-            stacked,
-            LatentState({comp: init_tensor}),
-            initial_geometry=stage0,
-            generator=jump_gen,
-            forward_kwargs={"guidance_scale": float(guidance_scale)},
-        )
-        decoded = self.adapter.decode_latents(final_state.components[comp], output_type="pt")
-        assign_progressive_decoded_outputs(
-            base_samples,
-            decoded,
-            geometry=finest,
-            final_latent=final_state.components[comp],
-        )
-        if reward_buffer is not None:
-            reward_buffer.add_samples(base_samples)
-        return base_samples
 
     @staticmethod
     def _require_demonstration_batch(batch: Any) -> DemonstrationOutputBatch:
