@@ -143,6 +143,20 @@ class ModelBundle(nn.Module):
                 )
         self.members = nn.ModuleDict(members)
 
+    def primary_members(self) -> Dict[str, nn.Module]:
+        """Return non-auxiliary backbone component members keyed by logical member name."""
+        return {
+            name: module
+            for name, module in self.members.items()
+            if not is_auxiliary_member_key(name)
+        }
+
+    def auxiliary_members(self) -> Dict[str, nn.Module]:
+        """Return algorithm-owned auxiliary members keyed by bundle member key."""
+        return {
+            name: module for name, module in self.members.items() if is_auxiliary_member_key(name)
+        }
+
     @property
     def _no_split_modules(self):
         """Aggregate member block metadata for Accelerate's FSDP wrap policy.

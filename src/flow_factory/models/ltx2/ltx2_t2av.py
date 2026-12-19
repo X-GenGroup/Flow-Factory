@@ -826,6 +826,10 @@ class LTX2_T2AV_Adapter(BaseAdapter):
     def _decode_differentiable_state(self, state, *, batch):
         return decode_ltx2_differentiable_state(self, state, batch=batch)
 
+    def reference_guidance_kwargs(self, guidance_scale: float) -> Dict[str, object]:
+        """Propagate CFG symmetrically to both video and audio streams."""
+        return {"guidance_scale": guidance_scale, "audio_guidance_scale": guidance_scale}
+
     def decode_latents(
         self,
         video_latents: torch.Tensor,

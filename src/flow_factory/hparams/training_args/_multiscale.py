@@ -369,6 +369,25 @@ class ScaleSchedule:
                         f"ScaleSchedule stages[{index}] with transition='corrected_noise' requires "
                         f"sigma_start strictly in (0, 1), received {curr.sigma_start!r}"
                     )
+                if (
+                    curr.sigma_start != "auto"
+                    and curr.geometry.height % prev.geometry.height == 0
+                    and curr.geometry.width % prev.geometry.width == 0
+                ):
+                    # For exact integer ratios, rho = sqrt(r_h * r_w) is scale-invariant across
+                    # every uniform spatial VAE stride, so infeasible jumps fail fast at parse time.
+                    r_h = curr.geometry.height // prev.geometry.height
+                    r_w = curr.geometry.width // prev.geometry.width
+                    rho = math.sqrt(float(r_h * r_w))
+                    e = float(prev.sigma_end)
+                    min_sigma = (rho * e) / (1.0 - e + rho * e)
+                    if float(curr.sigma_start) + 1e-9 * max(1.0, min_sigma) < min_sigma:
+                        raise ValueError(
+                            f"ScaleSchedule stages[{index}] infeasible corrected_noise jump: "
+                            f"sigma_start={float(curr.sigma_start):.6f} < minimum feasible "
+                            f"sigma_start={min_sigma:.6f} for exit_sigma={e:.6f} and "
+                            f"scale ratio {r_h}x{r_w}"
+                        )
 
     @property
     def num_stages(self) -> int:
@@ -386,28 +405,36 @@ class ScaleSchedule:
         default_transition: TransitionMode = "re_noise_x0",
         default_jump_spec: JumpOperatorSpec = JumpOperatorSpec(),
         default_clean_upsample_mode: CleanUpsampleMode = "bicubic",
+        require_initial_sigma_one: bool = False,
     ) -> "ScaleSchedule":
         if isinstance(raw, ScaleSchedule):
-            return raw
-        if isinstance(raw, (str, bytes)) or not isinstance(raw, Sequence) or not raw:
-            raise TypeError(
-                f"expected non-empty sequence of ScaleStage entries, "
-                f"received {type(raw).__name__}: {raw!r}"
-            )
-        parsed = tuple(
-            (
-                entry
-                if isinstance(entry, ScaleStage)
-                else ScaleStage.from_dict(
-                    entry,
-                    default_transition=default_transition,
-                    default_jump_spec=default_jump_spec,
-                    default_clean_upsample_mode=default_clean_upsample_mode,
+            schedule = raw
+        else:
+            if isinstance(raw, (str, bytes)) or not isinstance(raw, Sequence) or not raw:
+                raise TypeError(
+                    f"expected non-empty sequence of ScaleStage entries, "
+                    f"received {type(raw).__name__}: {raw!r}"
                 )
+            parsed = tuple(
+                (
+                    entry
+                    if isinstance(entry, ScaleStage)
+                    else ScaleStage.from_dict(
+                        entry,
+                        default_transition=default_transition,
+                        default_jump_spec=default_jump_spec,
+                        default_clean_upsample_mode=default_clean_upsample_mode,
+                    )
+                )
+                for entry in raw
             )
-            for entry in raw
-        )
-        return cls(parsed)
+            schedule = cls(parsed)
+        if require_initial_sigma_one and float(schedule.stages[0].sigma_start) != 1.0:
+            raise ValueError(
+                "Pure-noise multi-scale schedules require stages[0].sigma_start == 1.0, "
+                f"received {schedule.stages[0].sigma_start!r}"
+            )
+        return schedule
 
     def resolve_for_latent_grids(self, latent_grids: Sequence[Tuple[int, int]]) -> "ScaleSchedule":
         """Resolve ``'auto'`` ``sigma_start`` entries and validate Theorem 4.1 feasibility."""
@@ -443,3 +470,46 @@ class ScaleSchedule:
 
     def to_identity_dict(self) -> list[dict[str, Any]]:
         return [stage.to_identity_dict() for stage in self.stages]
+
+
+def validate_and_sync_multiscale_target_geometry(
+    training_args: Any,
+    schedule: ScaleSchedule,
+) -> None:
+    """Ensure explicit resolution/height/width/num_frames agree with target stage."""
+    finest = schedule.target_geometry
+    target_res = (finest.height, finest.width)
+    if training_args.resolution is not None:
+        parsed_res = (
+            (int(training_args.resolution), int(training_args.resolution))
+            if isinstance(training_args.resolution, int)
+            else (int(training_args.resolution[0]), int(training_args.resolution[1]))
+        )
+        if parsed_res != target_res:
+            raise ValueError(
+                f"train.resolution={parsed_res} disagrees with scale_schedule[-1]="
+                f"{target_res}; omit train.resolution or match scale_schedule[-1]"
+            )
+    if training_args.height is not None and int(training_args.height) != finest.height:
+        raise ValueError(
+            f"train.height={training_args.height} disagrees with scale_schedule[-1].height="
+            f"{finest.height}; omit train.height or match scale_schedule[-1]"
+        )
+    if training_args.width is not None and int(training_args.width) != finest.width:
+        raise ValueError(
+            f"train.width={training_args.width} disagrees with scale_schedule[-1].width="
+            f"{finest.width}; omit train.width or match scale_schedule[-1]"
+        )
+    if (
+        finest.num_frames is not None
+        and training_args.num_frames is not None
+        and int(training_args.num_frames) != finest.num_frames
+    ):
+        raise ValueError(
+            f"train.num_frames={training_args.num_frames} disagrees with "
+            f"scale_schedule[-1].num_frames={finest.num_frames}; omit train.num_frames or match "
+            "scale_schedule[-1]"
+        )
+    training_args.resolution = target_res
+    if finest.num_frames is not None:
+        training_args.num_frames = finest.num_frames

@@ -79,6 +79,82 @@ def _pairwise_sq_dist(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     return (a_sq + b_sq - 2.0 * torch.bmm(a, b.transpose(1, 2))).clamp_min(0.0)
 
 
+class _TiledRbfKernelSumFn(torch.autograd.Function):
+    """Exact O(B * (L_a + L_b) * D) saved-memory tiled RBF kernel sum with analytic backward."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        a: torch.Tensor,
+        m_a: torch.Tensor,
+        b: torch.Tensor,
+        m_b: torch.Tensor,
+        inv_two_sigma_sq: float,
+        chunk_size: int,
+        exclude_diagonal: bool,
+    ) -> torch.Tensor:
+        ctx.save_for_backward(a, m_a, b, m_b)
+        ctx.inv_two_sigma_sq = float(inv_two_sigma_sq)
+        ctx.chunk_size = int(chunk_size)
+        ctx.exclude_diagonal = bool(exclude_diagonal)
+
+        l_a, l_b = a.shape[1], b.shape[1]
+        total = a.new_zeros(a.shape[0], dtype=torch.float32)
+        with torch.no_grad():
+            for i0 in range(0, l_a, chunk_size):
+                i1 = min(i0 + chunk_size, l_a)
+                a_blk, ma_blk = a[:, i0:i1], m_a[:, i0:i1]
+                for j0 in range(0, l_b, chunk_size):
+                    j1 = min(j0 + chunk_size, l_b)
+                    b_blk, mb_blk = b[:, j0:j1], m_b[:, j0:j1]
+                    k_blk = torch.exp(-_pairwise_sq_dist(a_blk, b_blk) * inv_two_sigma_sq)
+                    mask_blk = ma_blk.unsqueeze(2) * mb_blk.unsqueeze(1)
+                    if exclude_diagonal and i0 == j0:
+                        eye = torch.eye(i1 - i0, dtype=torch.float32, device=a.device).unsqueeze(0)
+                        mask_blk = mask_blk * (1.0 - eye)
+                    total = total + (k_blk * mask_blk).sum(dim=(1, 2))
+        return total
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        a, m_a, b, m_b = ctx.saved_tensors
+        inv_two_sigma_sq = ctx.inv_two_sigma_sq
+        chunk_size = ctx.chunk_size
+        exclude_diagonal = ctx.exclude_diagonal
+        need_a, need_b = ctx.needs_input_grad[0], ctx.needs_input_grad[2]
+
+        grad_a = torch.zeros_like(a) if need_a else None
+        grad_b = torch.zeros_like(b) if need_b else None
+        if not (need_a or need_b):
+            return grad_a, None, grad_b, None, None, None, None
+
+        # d/da_i [sum_{i,j} w_{ij}] = -2 * inv_two_sigma_sq * sum_j w_{ij} (a_i - b_j)
+        #                           = -2 * inv_two_sigma_sq * ((sum_j w_{ij}) a_i - (w @ b)_i)
+        scale = (-2.0 * inv_two_sigma_sq) * grad_output.float().view(-1, 1, 1)
+        l_a, l_b = a.shape[1], b.shape[1]
+        for i0 in range(0, l_a, chunk_size):
+            i1 = min(i0 + chunk_size, l_a)
+            a_blk, ma_blk = a[:, i0:i1], m_a[:, i0:i1]
+            for j0 in range(0, l_b, chunk_size):
+                j1 = min(j0 + chunk_size, l_b)
+                b_blk, mb_blk = b[:, j0:j1], m_b[:, j0:j1]
+                k_blk = torch.exp(-_pairwise_sq_dist(a_blk, b_blk) * inv_two_sigma_sq)
+                mask_blk = ma_blk.unsqueeze(2) * mb_blk.unsqueeze(1)
+                if exclude_diagonal and i0 == j0:
+                    eye = torch.eye(i1 - i0, dtype=torch.float32, device=a.device).unsqueeze(0)
+                    mask_blk = mask_blk * (1.0 - eye)
+                w_blk = k_blk * mask_blk
+                if need_a:
+                    row_sum = w_blk.sum(dim=2, keepdim=True)
+                    grad_a[:, i0:i1] += scale * (row_sum * a_blk - torch.bmm(w_blk, b_blk))
+                if need_b:
+                    col_sum = w_blk.sum(dim=1).unsqueeze(-1)
+                    grad_b[:, j0:j1] += scale * (
+                        col_sum * b_blk - torch.bmm(w_blk.transpose(1, 2), a_blk)
+                    )
+        return grad_a, None, grad_b, None, None, None, None
+
+
 def _tiled_rbf_kernel_sum(
     a: torch.Tensor,
     m_a: torch.Tensor,
@@ -91,9 +167,9 @@ def _tiled_rbf_kernel_sum(
 ) -> torch.Tensor:
     """Exact differentiable sum_{i,j} m_a[i] m_b[j] exp(-||a[i]-b[j]||^2 / (2 sigma^2)).
 
-    Evaluates in ``(chunk_size, chunk_size)`` tiles whenever ``max(L_a, L_b) > chunk_size``
-    so long video token sequences stay bounded at ``O(B * chunk_size^2)`` memory with
-    identical values and gradients.
+    Evaluates forward and analytic backward in ``(chunk_size, chunk_size)`` tiles whenever
+    ``max(L_a, L_b) > chunk_size`` so long video token sequences stay bounded at
+    ``O(B * (L_a + L_b) * D + B * chunk_size^2)`` memory with identical values and gradients.
     """
     l_a, l_b = a.shape[1], b.shape[1]
     if chunk_size is None or (l_a <= chunk_size and l_b <= chunk_size):
@@ -104,20 +180,9 @@ def _tiled_rbf_kernel_sum(
             mask = mask * (1.0 - eye)
         return (k * mask).sum(dim=(1, 2))
 
-    total = a.new_zeros(a.shape[0])
-    for i0 in range(0, l_a, chunk_size):
-        i1 = min(i0 + chunk_size, l_a)
-        a_blk, ma_blk = a[:, i0:i1], m_a[:, i0:i1]
-        for j0 in range(0, l_b, chunk_size):
-            j1 = min(j0 + chunk_size, l_b)
-            b_blk, mb_blk = b[:, j0:j1], m_b[:, j0:j1]
-            k_blk = torch.exp(-_pairwise_sq_dist(a_blk, b_blk) * inv_two_sigma_sq)
-            mask_blk = ma_blk.unsqueeze(2) * mb_blk.unsqueeze(1)
-            if exclude_diagonal and i0 == j0:
-                eye = torch.eye(i1 - i0, dtype=torch.float32, device=a.device).unsqueeze(0)
-                mask_blk = mask_blk * (1.0 - eye)
-            total = total + (k_blk * mask_blk).sum(dim=(1, 2))
-    return total
+    return _TiledRbfKernelSumFn.apply(
+        a, m_a, b, m_b, inv_two_sigma_sq, chunk_size, exclude_diagonal
+    )
 
 
 def _rbf_mmd_sq(

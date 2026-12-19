@@ -282,9 +282,11 @@ class OfflineDataset(Dataset):
                         seen_paths.add(asset.path)
                         uncached_paths.append(asset.path)
         if len(uncached_paths) > 1:
+            import os
             from concurrent.futures import ThreadPoolExecutor
 
-            with ThreadPoolExecutor(max_workers=min(32, len(uncached_paths))) as executor:
+            max_workers = min(8, os.cpu_count() or 1, len(uncached_paths))
+            with ThreadPoolExecutor(max_workers=max_workers) as executor:
                 for path, digest in zip(
                     uncached_paths,
                     executor.map(_stream_media_content_sha256, uncached_paths),
