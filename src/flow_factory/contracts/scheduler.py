@@ -315,7 +315,9 @@ def validate_scheduler_contract(
             f"got {type(requirement).__name__}: {requirement!r}"
         )
 
-    algorithm_name = getattr(training_args, "trainer_type", type(training_args).__name__)
+    algorithm_name = getattr(type(training_args), "algorithm_display_name", None) or getattr(
+        training_args, "trainer_type", type(training_args).__name__
+    )
     _check_capabilities_against_requirement(
         capabilities,
         requirement,

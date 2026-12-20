@@ -39,6 +39,7 @@ class ARTTrainingArguments(TrainingArguments):
 
     sampler_selection_contract: ClassVar[SamplerSelectionContract] = RANK_LOCAL_SAMPLER_SELECTION
     scheduler_requirement: ClassVar[SchedulerRequirement] = EULER_ODE_REPLAY_SCHEDULER_REQUIREMENT
+    algorithm_display_name: ClassVar[str] = "ART"
     trainer_type: Literal["art"] = field(default="art")
     group_size: int = field(default=4)
     ema_decay: float = field(default=0.0)
