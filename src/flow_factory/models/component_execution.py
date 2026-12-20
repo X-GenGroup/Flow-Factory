@@ -194,16 +194,27 @@ def _validate_sharded_auxiliary(
     if (
         not getattr(accelerator, "is_fsdp2", False)
         or model_parallel_size != 1
-        or config.training_args.trainer_type != "refl"
-        or config.model_args.model_type.lower() != "sd3-5"
+        or not getattr(config.training_args, "supports_sharded_auxiliary_execution", False)
     ):
         raise ValueError(
             f"{label} has no supported auxiliary preparation path. "
-            "FSDP2 auxiliary placement currently requires SD3.5 ReFL with a data-only FSDP2 launch."
+            "FSDP2 auxiliary placement requires a data-only FSDP2 launch and a trainer "
+            "declaring supports_sharded_auxiliary_execution=True."
         )
-    if section == "model" and name == "vae":
+    from .registry import get_model_adapter_class
+
+    adapter_cls = get_model_adapter_class(config.model_args.model_type)
+    sharded_aux = getattr(adapter_cls, "sharded_auxiliary_modules", frozenset())
+    sharded_preproc = getattr(adapter_cls, "sharded_preprocessing_modules", frozenset())
+    if not sharded_aux and not sharded_preproc:
+        raise ValueError(
+            f"{label} has no supported auxiliary preparation path. "
+            f"{adapter_cls.__name__} declares no sharded_auxiliary_modules or "
+            "sharded_preprocessing_modules for data-only FSDP2."
+        )
+    if section == "model" and name in sharded_aux:
         return
-    if section == "model" and name in ("text_encoder", "text_encoder_2", "text_encoder_3"):
+    if section == "model" and name in sharded_preproc:
         if (
             not config.data_args.enable_preprocess
             or config.data_args.preprocess_parallelism != "global"
@@ -213,16 +224,23 @@ def _validate_sharded_auxiliary(
             )
         return
     if section != "rewards":
-        raise ValueError(f"{label} requires an SD3.5 VAE or a synchronous training PickScore")
+        raise ValueError(
+            f"{label} requires a declared sharded auxiliary/preprocessing module "
+            f"({sorted(sharded_aux | sharded_preproc)}) or a synchronous sharded training scorer"
+        )
+    from ..rewards.registry import get_reward_model_class
+
     reward = config.reward_args.get_by_name(name)
+    reward_cls = get_reward_model_class(reward.reward_model)
     if (
-        reward.reward_model.lower() != "pickscore"
+        not getattr(reward_cls, "supports_fsdp2_sharded_execution", False)
         or reward.async_reward
         or str(reward.device) != accelerator.device.type
         or len(config.data_args.training_datasets) != 1
     ):
         raise ValueError(
-            f"{label} requires synchronous PickScore on the launch device and one training source"
+            f"{label} requires a synchronous training scorer declaring "
+            "supports_fsdp2_sharded_execution=True on the launch device and one training source"
         )
     eval_rewards = config.eval_reward_args or config.reward_args
     if config.data_args.eval_datasets and any(

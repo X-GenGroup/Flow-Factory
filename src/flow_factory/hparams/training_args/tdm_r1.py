@@ -40,6 +40,7 @@ class TDMR1TrainingArguments(TDMTrainingArguments):
     sampler_selection_contract: ClassVar[SamplerSelectionContract] = (
         WHOLE_GROUP_BATCH_SAMPLER_SELECTION
     )
+    fsdp1_activation_checkpointing_unsafe: ClassVar[bool] = True
 
     global_std: bool = True
     advantage_aggregation: Literal["sum", "gdpo"] = "gdpo"
@@ -114,6 +115,20 @@ class TDMR1TrainingArguments(TDMTrainingArguments):
             raise TypeError(
                 "expected train.use_time_weighting to be a bool, received "
                 f"{type(self.use_time_weighting).__name__}: {self.use_time_weighting!r}"
+            )
+
+    def validate_configuration(self, args) -> None:
+        """Require at least one training reward and complete reward groups."""
+        super().validate_configuration(args)
+        if not args.reward_args:
+            raise ValueError(
+                "trainer_type='tdm-r1' requires at least one training reward, "
+                "but rewards is empty."
+            )
+        if self.group_size < 2:
+            raise ValueError(
+                "trainer_type='tdm-r1' requires complete reward groups with "
+                f"group_size >= 2, received group_size={self.group_size}."
             )
 
     def role_update_plan(self, update_frequencies: Mapping[str, int]) -> RoleUpdatePlan:

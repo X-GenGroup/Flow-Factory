@@ -59,6 +59,8 @@ class DMD2TrainingArguments(TrainingArguments):
 
     execution_contract: ClassVar[ExecutionContract] = ONLINE_NO_FEEDBACK_EXECUTION_CONTRACT
     scheduler_requirement: ClassVar[SchedulerRequirement] = STEP_STATE_REPLAY_SCHEDULER_REQUIREMENT
+    auto_align_batch_geometry: ClassVar[bool] = False
+    fixed_auto_gradient_accumulation_steps: ClassVar[Optional[int]] = 1
     # Roles whose `optimizers[*].update_frequency` may exceed 1. The generator (and the
     # TDM-R1 surrogate) step exactly once per update cycle.
     repeatable_roles: ClassVar[Tuple[str, ...]] = ("fake",)
@@ -105,6 +107,26 @@ class DMD2TrainingArguments(TrainingArguments):
         if self.real_guidance_scale is None:
             return self.guidance_scale
         return self.real_guidance_scale
+
+    def validate_batch_geometry(self, args: Any) -> None:
+        """Require one generator step and positive integer accumulation per outer iteration."""
+        del args
+        if self.gradient_step_per_epoch != 1:
+            raise ValueError(
+                f"{self.trainer_type} requires gradient_step_per_epoch=1; "
+                f"received gradient_step_per_epoch={self.gradient_step_per_epoch}, "
+                f"num_batches_per_epoch={self.num_batches_per_epoch}"
+            )
+        accumulation_steps = self.gradient_accumulation_steps
+        if (
+            not isinstance(accumulation_steps, int)
+            or isinstance(accumulation_steps, bool)
+            or accumulation_steps < 1
+        ):
+            raise ValueError(
+                f"{self.trainer_type} expected gradient_accumulation_steps >= 1 as an int; "
+                f"received gradient_accumulation_steps={accumulation_steps!r}"
+            )
 
     def __post_init__(self) -> None:
         """Validate DMD2 controls."""

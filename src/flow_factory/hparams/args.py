@@ -55,11 +55,7 @@ from .parallelism_args import ParallelismArguments
 from .reward_args import MultiRewardArguments, RewardArguments
 from .scheduler_args import SchedulerArguments
 from .training_args import (
-    DiffusionOPDTrainingArguments,
-    DMD2TrainingArguments,
     EvaluationArguments,
-    TDMR1TrainingArguments,
-    TDMTrainingArguments,
     TrainingArguments,
     get_training_args_class,
 )
@@ -263,21 +259,6 @@ class Arguments(ArgABC):
         }
         plan_builder(frequencies)
 
-    def _validate_multirole_training_contract(self) -> None:
-        """Validate reward contracts before batch geometry."""
-        training_args = self.training_args
-        if isinstance(training_args, TDMR1TrainingArguments):
-            if not self.reward_args:
-                raise ValueError(
-                    "trainer_type='tdm-r1' requires at least one training reward, "
-                    "but rewards is empty."
-                )
-            if training_args.group_size < 2:
-                raise ValueError(
-                    "trainer_type='tdm-r1' requires complete reward groups with "
-                    f"group_size >= 2, received group_size={training_args.group_size}."
-                )
-
     def _validate_scheduler_contract(self) -> None:
         """Validate orthogonal solver, dynamics, algorithm, and adapter scheduler contracts."""
         adapter_cls = None
@@ -343,39 +324,6 @@ class Arguments(ArgABC):
             raise ValueError(
                 "dataset acquisition requires train.weight=1 so one epoch remains one "
                 f"complete dataloader traversal; received {bad_weights!r}"
-            )
-
-    def _validate_dmd2_batch_geometry(self) -> None:
-        """Require one generator step per distillation outer iteration."""
-        training_args = self.training_args
-        if not isinstance(training_args, DMD2TrainingArguments):
-            return
-
-        if training_args.gradient_step_per_epoch != 1:
-            raise ValueError(
-                f"{training_args.trainer_type} requires gradient_step_per_epoch=1; "
-                f"received gradient_step_per_epoch={training_args.gradient_step_per_epoch}, "
-                f"num_batches_per_epoch={training_args.num_batches_per_epoch}"
-            )
-        accumulation_steps = training_args.gradient_accumulation_steps
-        if (
-            not isinstance(accumulation_steps, int)
-            or isinstance(accumulation_steps, bool)
-            or accumulation_steps < 1
-        ):
-            raise ValueError(
-                f"{training_args.trainer_type} expected gradient_accumulation_steps >= 1 "
-                "as an int; "
-                f"received gradient_accumulation_steps={accumulation_steps!r}"
-            )
-        if (
-            isinstance(training_args, TDMTrainingArguments)
-            and accumulation_steps % training_args.num_inference_steps
-        ):
-            raise ValueError(
-                f"{training_args.trainer_type} requires gradient_accumulation_steps to "
-                f"be divisible by num_inference_steps={training_args.num_inference_steps}; "
-                f"received gradient_accumulation_steps={accumulation_steps}"
             )
 
     def _validate_parallelism_geometry(self) -> None:
@@ -487,18 +435,12 @@ class Arguments(ArgABC):
         # gate. Trivially deterministic on every rank because IDs come
         # from the same shared config.
         self._resolve_reward_dataset_ids()
-        # DiffusionOPD teacher routing (no-op for other trainers): each teacher's
-        # `applicable_datasets` must reference declared training datasets. The
-        # one-teacher-per-dataset rule is enforced in DiffusionOPDTrainer, not here
-        # (the config schema stays permissive for a future multi-teacher trainer).
-        self._validate_teacher_sources()
         self._resolve_scheduler_sde_defaults()
         validate_replay_steps(
             self.scheduler_args.replay_steps, self.training_args.num_inference_steps
         )
         self._inherit_eval_video_geometry()
         self._validate_scheduler_contract()
-        self._validate_multirole_training_contract()
         if self._get_execution_contract().acquisition is AcquisitionMode.GENERATION:
             self._resolve_sampler_type()
         self.training_args.validate_configuration(self)
@@ -506,7 +448,7 @@ class Arguments(ArgABC):
             return
         self._align_batch_geometry()
         self._adjust_gradient_accumulation()
-        self._validate_dmd2_batch_geometry()
+        self.training_args.validate_batch_geometry(self)
 
     def _inherit_eval_video_geometry(self) -> None:
         """Evaluate at the training clip length and frame rate unless ``eval`` sets its own.
@@ -676,59 +618,6 @@ class Arguments(ArgABC):
         if self._get_execution_contract().feedback is not FeedbackMode.NONE:
             _check_side(self.reward_args, train_names, side="Training")
         _check_side(self.eval_reward_args, eval_names, side="Eval")
-
-    def _validate_teacher_sources(self) -> None:
-        """Validate DiffusionOPD teacher routing (OPD trainer only).
-
-        Every ``TeacherConfig.applicable_datasets`` entry must reference a
-        declared training dataset (``data.datasets[*].name`` with training
-        enabled). The schema deliberately permits several teachers to share a
-        dataset; the one-teacher-per-dataset constraint is enforced by
-        ``DiffusionOPDTrainer`` (not here), so a future multi-teacher/ensemble
-        trainer can reuse this config unchanged.
-
-        Gated on ``isinstance(DiffusionOPDTrainingArguments)`` so it is a no-op
-        for non-OPD trainers. (A plain ``getattr(ta, "teachers", ...)`` would be
-        unsafe: ``ArgABC.__getattr__`` falls back to ``extra_kwargs``, so a stray
-        ``teachers:`` key in a non-OPD YAML would be picked up here and raise a
-        confusing error.)
-        """
-        ta = self.training_args
-        if not isinstance(ta, DiffusionOPDTrainingArguments):
-            return
-        teachers = ta.teachers
-        if not teachers:
-            return
-
-        train_names = {d.name for d in self.data_args.training_datasets}
-        if not train_names:
-            raise ValueError(
-                "DiffusionOPD requires `data.datasets` with at least one training dataset, "
-                "but none were found. Declare each teacher's dataset under `data.datasets`."
-            )
-
-        for i, teacher in enumerate(teachers):
-            unknown = [d for d in teacher.applicable_datasets if d not in train_names]
-            if unknown:
-                raise ValueError(
-                    f"DiffusionOPD teacher[{i}] (name={teacher.name!r}, path={teacher.path!r}) references "
-                    f"dataset(s) {unknown} not in training datasets {sorted(train_names)}. "
-                    "Each `applicable_datasets` entry must match a `data.datasets[*].name` whose `train` is enabled."
-                )
-
-        # Reverse check: every active training dataset must be claimed by at
-        # least one teacher (mirrors `_validate_every_source_has_a_reward`).
-        # The one-teacher-per-dataset (no-overlap) rule stays in
-        # DiffusionOPDTrainer; here we only require full coverage so an
-        # uncovered dataset fails at config parse, not mid-rollout.
-        covered = {ds for t in teachers for ds in t.applicable_datasets}
-        uncovered = sorted(train_names - covered)
-        if uncovered:
-            raise ValueError(
-                f"DiffusionOPD training dataset(s) {uncovered} are not distilled by any teacher. "
-                f"Each `data.datasets[*].name` with `train.enabled` must appear in exactly one "
-                f"teacher's `applicable_datasets`. Declared teachers cover: {sorted(covered)}."
-            )
 
     def _validate_dataset_routing(self) -> None:
         """Validate the unified ``data.datasets`` schema and reward routing.
@@ -973,7 +862,7 @@ class Arguments(ArgABC):
         ``gradient_accumulation_steps``.
         """
 
-        if isinstance(self.training_args, DMD2TrainingArguments):
+        if not self.training_args.auto_align_batch_geometry:
             self._validate_distillation_manual_geometry()
             # Refusing to auto-align the total is not the same as refusing to say how it
             # divides between sources. The per-source loader builder reads the per-source
@@ -1208,11 +1097,9 @@ class Arguments(ArgABC):
         value is treated as final.
         """
         if not self.training_args._manual_gradient_accumulation_steps:
-            if isinstance(self.training_args, DMD2TrainingArguments) and not isinstance(
-                self.training_args,
-                TDMTrainingArguments,
-            ):
-                self.training_args.gradient_accumulation_steps = 1
+            fixed_gas = self.training_args.fixed_auto_gradient_accumulation_steps
+            if fixed_gas is not None:
+                self.training_args.gradient_accumulation_steps = fixed_gas
             else:
                 num_train_timesteps = self.training_args.get_num_train_timesteps(self)
                 self.training_args.gradient_accumulation_steps *= num_train_timesteps

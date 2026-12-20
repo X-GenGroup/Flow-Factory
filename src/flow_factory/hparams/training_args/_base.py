@@ -152,6 +152,10 @@ class TrainingArguments(ArgABC):
     reward_gradient_fields: ClassVar[tuple[str, ...]] = ()
     sampler_selection_contract: ClassVar[SamplerSelectionContract] = FLEXIBLE_SAMPLER_SELECTION
     scheduler_requirement: ClassVar[SchedulerRequirement] = ANY_ROLLOUT_SCHEDULER_REQUIREMENT
+    auto_align_batch_geometry: ClassVar[bool] = True
+    fixed_auto_gradient_accumulation_steps: ClassVar[Optional[int]] = None
+    fsdp1_activation_checkpointing_unsafe: ClassVar[bool] = False
+    supports_sharded_auxiliary_execution: ClassVar[bool] = False
 
     def get_reward_gradient_fields(self, args) -> tuple[str, ...]:
         """Return media available to the algorithm's differentiable feedback."""
@@ -553,6 +557,22 @@ class TrainingArguments(ArgABC):
         from ...contracts.scheduler import validate_scheduler_contract
 
         validate_scheduler_contract(args.scheduler_args, self)
+
+    def validate_batch_geometry(self, args: Arguments) -> None:
+        """Validate finalized batch and accumulation geometry after alignment.
+
+        Args:
+            args: Parent arguments object after batch-geometry alignment and
+                gradient-accumulation derivation.
+        """
+
+    def validate_adapter_class(self, adapter_cls: type, config: Arguments) -> None:
+        """Validate algorithm-specific compatibility against the resolved model adapter class.
+
+        Args:
+            adapter_cls: Resolved ``BaseAdapter`` subclass prior to weight loading.
+            config: Normalized parent configuration.
+        """
 
     def get_num_train_timesteps(self, args: Any) -> int:
         """Derive the number of backward terms per optimizer microbatch.

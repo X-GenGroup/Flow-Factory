@@ -455,17 +455,16 @@ def configure_checkpointing_backend_plan(
     fsdp_checkpointing = bool(getattr(fsdp_plugin, "activation_checkpointing", False))
     fsdp_version = getattr(fsdp_plugin, "fsdp_version", 1) or 1
 
-    if training_args.trainer_type == "tdm-r1" and fsdp_version < 2:
+    if getattr(training_args, "fsdp1_activation_checkpointing_unsafe", False) and fsdp_version < 2:
         if not model_checkpointing and not fsdp_checkpointing:
             return False
         training_args.enable_gradient_checkpointing = False
         if fsdp_plugin is not None:
             fsdp_plugin.activation_checkpointing = False
         logger.warning(
-            "Disabled model and FSDP activation checkpointing for TDM-R1 on FSDP1: "
-            "the surrogate objective runs reference/snapshot forwards between its live "
-            "forward and backward, so FSDP1 recomputation saves a different graph. "
-            "FSDP2 does not require this fallback."
+            f"Disabled model and FSDP activation checkpointing for {training_args.trainer_type} "
+            "on FSDP1: interleaved reference/snapshot forwards between live forward and backward "
+            "cause FSDP1 recomputation to save a different graph. FSDP2 does not require this fallback."
         )
         return model_checkpointing
 

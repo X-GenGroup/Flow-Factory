@@ -313,3 +313,55 @@ def test_sharded_refl_recipe_resolves_independent_stage_owners(monkeypatch):
     scorer = next(iter(plan.rewards.values()))
     assert scorer.policy.placement == "fsdp2"
     assert scorer.optimization_gradients is OptimizationGradients.INPUT
+
+
+def test_sharded_auxiliary_validation_uses_declared_capabilities(monkeypatch):
+    from flow_factory.models import registry as model_registry
+    from flow_factory.rewards import registry as reward_registry
+    from flow_factory.trainers.multirole.backend import configure_checkpointing_backend_plan
+
+    class _CustomShardedAdapter:
+        sharded_auxiliary_modules = frozenset({"custom_vae"})
+        sharded_preprocessing_modules = frozenset({"custom_enc"})
+
+    class _CustomShardedReward:
+        supports_fsdp2_sharded_execution = True
+
+    config = _config(
+        {
+            "model": {
+                "custom_vae": {"placement": "fsdp2", "shard_group": "data"},
+                "custom_enc": {"placement": "fsdp2", "shard_group": "data"},
+            },
+            "rewards": {"alignment": {"placement": "fsdp2", "shard_group": "data"}},
+        }
+    )
+    config.data_args.enable_preprocess = True
+    config.data_args.preprocess_parallelism = "global"
+    topology = ParallelTopology(dp_shard_size=2)
+    accelerator = SimpleNamespace(is_fsdp2=True, process_index=0, device=torch.device("cuda"))
+    monkeypatch.setattr(
+        "flow_factory.models.component_execution.parallel_topology", lambda _: topology
+    )
+    monkeypatch.setattr(model_registry, "get_model_adapter_class", lambda _: _CustomShardedAdapter)
+    monkeypatch.setattr(reward_registry, "get_reward_model_class", lambda _: _CustomShardedReward)
+    validate_component_execution(config, config.component_execution_args, accelerator)
+
+    # FSDP1 checkpointing disable is capability-driven (not hardcoded to trainer_type=='tdm-r1').
+    from accelerate import DistributedType
+
+    fsdp1_plugin = SimpleNamespace(fsdp_version=1, activation_checkpointing=True)
+    fsdp1_acc = SimpleNamespace(
+        distributed_type=DistributedType.FSDP,
+        state=SimpleNamespace(fsdp_plugin=fsdp1_plugin),
+    )
+    ta = SimpleNamespace(
+        trainer_type="custom-interleaved-algo",
+        fsdp1_activation_checkpointing_unsafe=True,
+        enable_gradient_checkpointing=True,
+        gradient_checkpointing_enabled=True,
+    )
+    disabled = configure_checkpointing_backend_plan(fsdp1_acc, ta)
+    assert disabled is True
+    assert ta.enable_gradient_checkpointing is False
+    assert fsdp1_plugin.activation_checkpointing is False

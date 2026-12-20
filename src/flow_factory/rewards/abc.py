@@ -61,6 +61,7 @@ class BaseRewardModel(ABC):
     use_tensor_inputs: bool = (
         False  # True: the input media are torch.Tensors; False: the input media are PIL Images
     )
+    supports_fsdp2_sharded_execution: bool = False
 
     def __init__(self, config: RewardArguments, accelerator: Accelerator):
         self.accelerator = accelerator
