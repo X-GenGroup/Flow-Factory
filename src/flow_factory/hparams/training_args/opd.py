@@ -29,6 +29,11 @@ from ...contracts.execution import (
     ONLINE_NO_FEEDBACK_EXECUTION_CONTRACT,
     ExecutionContract,
 )
+from ...contracts.scheduler import (
+    ODE_STEP_REPLAY_SCHEDULER_REQUIREMENT,
+    STEP_STATE_REPLAY_SCHEDULER_REQUIREMENT,
+    SchedulerRequirement,
+)
 from ..abc import ArgABC
 from ._base import TrainingArguments, _standardize_timestep_range
 
@@ -131,6 +136,13 @@ class DiffusionOPDTrainingArguments(TrainingArguments):
     """
 
     execution_contract: ClassVar[ExecutionContract] = ONLINE_NO_FEEDBACK_EXECUTION_CONTRACT
+    scheduler_requirement: ClassVar[SchedulerRequirement] = STEP_STATE_REPLAY_SCHEDULER_REQUIREMENT
+
+    def get_scheduler_requirement(self) -> SchedulerRequirement:
+        """Require ODE step replay for velocity-derived targets; allow ODE/SDE for ``xt``."""
+        if self.loss_target in ("v", "x0"):
+            return ODE_STEP_REPLAY_SCHEDULER_REQUIREMENT
+        return STEP_STATE_REPLAY_SCHEDULER_REQUIREMENT
 
     teachers: List[TeacherConfig] = field(
         default_factory=list,

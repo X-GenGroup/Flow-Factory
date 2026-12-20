@@ -201,7 +201,9 @@ owners:
   - paths: [src/flow_factory/rewards/pick_score.py]
     requires: [feedback.differentiable.contracts, feedback.differentiable.pickscore]
     reason: Tensor preprocessing must preserve real pretrained scorer input derivatives and ordinary PIL score parity.
-  - paths: [src/flow_factory/contracts/replay.py, src/flow_factory/hparams/scheduler_args.py]
+  - paths: [src/flow_factory/contracts/replay.py, src/flow_factory/contracts/scheduler.py,
+            src/flow_factory/hparams/scheduler_args.py, src/flow_factory/scheduler/registry.py,
+            tests/hparams/test_scheduler_contracts.py]
     requires: [scheduler.replay.contracts, scheduler.replay.coupled]
     reason: Actual transition selection owns retention and loss count, independently of noise and endpoint re-noising.
   - paths: [src/flow_factory/hparams/args.py]

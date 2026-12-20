@@ -19,8 +19,14 @@ Maps diffusers scheduler classes to custom SDE scheduler implementations.
 """
 
 import importlib
-from typing import Dict, Optional, Type
+from typing import Any, Callable, Dict, Optional, Type
 
+from ..contracts.scheduler import (
+    DPMPP_2M_SOLVER_CAPABILITIES,
+    PIPELINE_SOLVER_CAPABILITIES,
+    SolverCapabilities,
+    register_solver_capabilities,
+)
 from ..utils.logger_utils import setup_logger
 from .abc import SDESchedulerMixin
 
@@ -32,6 +38,64 @@ _SCHEDULER_REGISTRY: Dict[str, str] = {
     "MiniMaxH3Scheduler": "flow_factory.scheduler.minimax_h3.MiniMaxH3SDEScheduler",
     "UniPCMultistepScheduler": "flow_factory.scheduler.unipc_multistep.UniPCMultistepSDEScheduler",
 }
+
+SolverFactory = Callable[[Any, Any], SDESchedulerMixin]
+
+
+def _build_pipeline_scheduler(pipeline_scheduler: Any, scheduler_args: Any) -> SDESchedulerMixin:
+    sde_class = get_sde_scheduler_class(pipeline_scheduler)
+    base_config = {
+        key: value
+        for key, value in dict(pipeline_scheduler.config).items()
+        if not key.startswith("_")
+    }
+    base_config.update(scheduler_args.to_dict())
+    scheduler = sde_class(**base_config)
+    logger.info(f"Loaded SDE scheduler: {sde_class.__name__}")
+    return scheduler
+
+
+def _build_dpmpp_2m_scheduler(pipeline_scheduler: Any, scheduler_args: Any) -> SDESchedulerMixin:
+    del pipeline_scheduler
+    from .dpmpp_multistep import FlowDPMpp2MScheduler
+
+    return FlowDPMpp2MScheduler(
+        seed=scheduler_args.seed,
+        replay_steps=scheduler_args.replay_steps,
+    )
+
+
+_SOLVER_FACTORY_REGISTRY: Dict[str, SolverFactory] = {
+    "pipeline": _build_pipeline_scheduler,
+    "dpmpp_2m": _build_dpmpp_2m_scheduler,
+}
+
+
+def register_solver(
+    name: str,
+    factory: SolverFactory,
+    *,
+    capabilities: SolverCapabilities,
+) -> None:
+    """Register a named scheduler solver factory together with its mathematical capabilities."""
+    register_solver_capabilities(name, capabilities)
+    _SOLVER_FACTORY_REGISTRY[name] = factory
+    logger.debug(f"Registered scheduler solver: {name}")
+
+
+def get_solver_factory(name: str) -> SolverFactory:
+    """Resolve the factory callable for a registered scheduler solver."""
+    if name not in _SOLVER_FACTORY_REGISTRY:
+        raise ValueError(
+            f"Unknown scheduler.solver {name!r}; registered solvers: "
+            f"{sorted(_SOLVER_FACTORY_REGISTRY)}"
+        )
+    return _SOLVER_FACTORY_REGISTRY[name]
+
+
+def list_registered_solver_factories() -> Dict[str, SolverFactory]:
+    """Return a copy of registered solver factories."""
+    return _SOLVER_FACTORY_REGISTRY.copy()
 
 
 def register_scheduler(diffusers_class_name: str, sde_class_path: str) -> None:

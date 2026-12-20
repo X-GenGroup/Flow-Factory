@@ -22,6 +22,10 @@ from ...contracts.sampler import (
     SamplerSelectionContract,
     get_sampler_layout_contract,
 )
+from ...contracts.scheduler import (
+    STEP_VELOCITY_REPLAY_SCHEDULER_REQUIREMENT,
+    SchedulerRequirement,
+)
 from ._backbone_taps import (
     VALID_POOL_KINDS,
     VALID_STREAM_KINDS,
@@ -52,6 +56,9 @@ class FlowRDMTrainingArguments(TrainingArguments):
     """Replay velocities against reward-weighted endpoint directions."""
 
     sampler_selection_contract: ClassVar[SamplerSelectionContract] = RANK_LOCAL_SAMPLER_SELECTION
+    scheduler_requirement: ClassVar[SchedulerRequirement] = (
+        STEP_VELOCITY_REPLAY_SCHEDULER_REQUIREMENT
+    )
     trainer_type: Literal["flowrdm"] = "flowrdm"
     group_size: int = 4
     ema_decay: float = 0.0
@@ -117,11 +124,11 @@ class FlowRDMTrainingArguments(TrainingArguments):
 
     def validate_configuration(self, args: "Arguments") -> None:
         """Require complete groups, replayable velocities, and valid backbone taps."""
+        super().validate_configuration(args)
         if not get_sampler_layout_contract(args.data_args.sampler_type).groups_are_rank_local:
             raise ValueError("FlowRDM requires a rank_local/group_contiguous sampler")
         if args.acceleration_args.rollout:
             raise ValueError("FlowRDM requires identical rollout and replay model forwards")
-        args.scheduler_args.validate_replay_selection(self.num_inference_steps)
         if self.backbone_taps:
             # Circular import guard: models.abc imports hparams at module load time.
             from ...models.backbone_features import validate_backbone_taps_for_adapter_class

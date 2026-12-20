@@ -25,7 +25,7 @@ from diffusers.schedulers.scheduling_utils import SchedulerMixin
 from ..hparams import SchedulerArguments
 from ..utils.logger_utils import setup_logger
 from .abc import SDESchedulerMixin
-from .registry import get_sde_scheduler_class
+from .registry import get_solver_factory
 
 logger = setup_logger(__name__)
 
@@ -34,37 +34,21 @@ def load_scheduler(
     pipeline_scheduler: SchedulerMixin,
     scheduler_args: SchedulerArguments,
 ) -> SDESchedulerMixin:
-    """Create an SDE scheduler from a pipeline scheduler and scheduler args.
+    """Create an SDE/ODE scheduler from a pipeline scheduler and scheduler args.
 
-    Merges the original scheduler config with SDE-specific args.
+    Dispatches through the solver registry so solver selection stays decoupled
+    from concrete scheduler classes.
 
     Args:
         pipeline_scheduler: Scheduler from pipeline.from_pretrained()
-        scheduler_args: SchedulerArguments with SDE config
+        scheduler_args: SchedulerArguments with solver and SDE/ODE config
 
     Returns:
-        Custom SDE scheduler instance
+        Custom scheduler instance
 
     Example:
         >>> pipe = DiffusionPipeline.from_pretrained("...")
         >>> sde_scheduler = load_scheduler(pipe.scheduler, scheduler_args)
     """
-    if scheduler_args.solver == "dpmpp_2m":
-        from .dpmpp_multistep import FlowDPMpp2MScheduler
-
-        return FlowDPMpp2MScheduler(
-            seed=scheduler_args.seed, replay_steps=scheduler_args.replay_steps
-        )
-    sde_class = get_sde_scheduler_class(pipeline_scheduler)
-
-    # Merge base config with SDE args
-    base_config = {
-        key: value
-        for key, value in dict(pipeline_scheduler.config).items()
-        if not key.startswith("_")
-    }
-    base_config.update(scheduler_args.to_dict())
-
-    scheduler = sde_class(**base_config)
-    logger.info(f"Loaded SDE scheduler: {sde_class.__name__}")
-    return scheduler
+    factory = get_solver_factory(scheduler_args.solver)
+    return factory(pipeline_scheduler, scheduler_args)

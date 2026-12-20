@@ -25,6 +25,10 @@ from typing import TYPE_CHECKING, Any
 import torch
 from torch.nn.parallel import DistributedDataParallel
 
+from ...contracts.scheduler import (
+    EULER_ODE_UNROLL_SCHEDULER_REQUIREMENT,
+    validate_realized_scheduler_group,
+)
 from ...models.model_bundle import composed_forward
 from ...models.trajectory_bridge import resolve_replay_projection_times
 from ...models.trajectory_bridge.masks import _expand_active_mask
@@ -35,47 +39,28 @@ from ...samples import (
     StackedSampleBatch,
     StructuredTrajectory,
 )
-from ...scheduler.flow_match_euler_discrete import FlowMatchEulerDiscreteSDEScheduler
-from ...scheduler.minimax_h3 import MiniMaxH3SDEScheduler
-from ...scheduler.unipc_multistep import UniPCMultistepSDEScheduler
 from .forward_kwargs import replay_forward_kwargs
 from .reward_gradient import reward_source_names
 
 if TYPE_CHECKING:
     from ..abc import BaseTrainer
 
-ADMITTED_EULER_ODE_SCHEDULERS = (
-    FlowMatchEulerDiscreteSDEScheduler,
-    UniPCMultistepSDEScheduler,
-    MiniMaxH3SDEScheduler,
-)
-
 
 def validate_euler_ode_schedulers(adapter: Any, *, algorithm_name: str) -> None:
-    """Validate that every component scheduler is an admitted Euler flow ODE scheduler.
+    """Validate that every component scheduler declares first-order Euler ODE capability.
 
     Args:
         adapter: Model adapter owning one or more component schedulers.
         algorithm_name: Human-readable algorithm label for error reporting.
 
     Raises:
-        ValueError: If any component scheduler is unsupported or not configured for ODE dynamics.
+        ValueError: If any component scheduler lacks first-order Euler capability or ODE dynamics.
     """
-    scheduler_group = getattr(adapter, "scheduler_group", None)
-    if scheduler_group is not None:
-        schedulers = tuple((name, scheduler_group[name]) for name in scheduler_group.names)
-    else:
-        schedulers = (("latent", adapter.scheduler),)
-
-    for component, scheduler in schedulers:
-        dynamics_type = getattr(scheduler, "dynamics_type", None)
-        if not isinstance(scheduler, ADMITTED_EULER_ODE_SCHEDULERS) or dynamics_type != "ODE":
-            raise ValueError(
-                f"{algorithm_name} requires an admitted flow ODE scheduler "
-                f"({tuple(cls.__name__ for cls in ADMITTED_EULER_ODE_SCHEDULERS)}) with "
-                f"dynamics_type='ODE', received component={component!r} with "
-                f"{type(scheduler).__name__} and dynamics_type={dynamics_type!r}"
-            )
+    validate_realized_scheduler_group(
+        adapter,
+        EULER_ODE_UNROLL_SCHEDULER_REQUIREMENT,
+        algorithm_name=algorithm_name,
+    )
 
 
 @dataclass(frozen=True)
@@ -353,9 +338,9 @@ def step_live_euler_state(
             "return_kwargs": ["next_latents"],
             "noise_level": 0.0,
         }
-        if isinstance(scheduler, MiniMaxH3SDEScheduler):
-            # Match step_h3_components: align velocity precision to storage state dtype
-            # and pass authoritative component sigmas directly.
+        if getattr(scheduler, "accepts_explicit_sigma", False):
+            # Align velocity precision to storage state dtype and pass authoritative
+            # component sigmas directly for schedulers accepting explicit sigma bounds.
             comp_velocity = comp_velocity.to(live_latent.dtype)
             if times.sigma is not None and times.next_sigma is not None:
                 step_kwargs["sigma"] = times.sigma[name]

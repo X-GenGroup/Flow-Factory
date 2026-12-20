@@ -15,12 +15,13 @@
 # src/flow_factory/scheduler/abc.py
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, fields
-from typing import Any, Dict, List, Literal, Optional, Union
+from typing import Any, ClassVar, Dict, List, Literal, Optional, Union
 
 import torch
 from diffusers.utils.outputs import BaseOutput
 
 from ..contracts.replay import ReplaySteps, resolve_replay_steps, validate_replay_steps
+from ..contracts.scheduler import PIPELINE_SOLVER_CAPABILITIES, SolverCapabilities
 
 
 def stable_mean_except_batch(values: torch.Tensor) -> torch.Tensor:
@@ -78,6 +79,8 @@ class SDESchedulerMixin(ABC):
     sigmas: torch.Tensor
     timesteps: torch.Tensor
     config: Any
+    capabilities: ClassVar[SolverCapabilities] = PIPELINE_SOLVER_CAPABILITIES
+    accepts_explicit_sigma: ClassVar[bool] = False
 
     @staticmethod
     def _ends_at_unit_sigma(sigmas: Any) -> bool:

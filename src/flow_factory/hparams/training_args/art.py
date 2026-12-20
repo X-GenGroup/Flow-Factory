@@ -23,6 +23,10 @@ from ...contracts.sampler import (
     SamplerSelectionContract,
     get_sampler_layout_contract,
 )
+from ...contracts.scheduler import (
+    EULER_ODE_REPLAY_SCHEDULER_REQUIREMENT,
+    SchedulerRequirement,
+)
 from ._base import TrainingArguments
 
 if TYPE_CHECKING:
@@ -34,6 +38,7 @@ class ARTTrainingArguments(TrainingArguments):
     """Scalar-reward ART; step indices refer to the actual ODE rollout."""
 
     sampler_selection_contract: ClassVar[SamplerSelectionContract] = RANK_LOCAL_SAMPLER_SELECTION
+    scheduler_requirement: ClassVar[SchedulerRequirement] = EULER_ODE_REPLAY_SCHEDULER_REQUIREMENT
     trainer_type: Literal["art"] = field(default="art")
     group_size: int = field(default=4)
     ema_decay: float = field(default=0.0)
@@ -94,16 +99,14 @@ class ARTTrainingArguments(TrainingArguments):
         super().__post_init__()
 
     def validate_configuration(self, args: "Arguments") -> None:
-        """Require ODE replay and complete local groups before runtime allocation."""
-        if args.scheduler_args.dynamics_type != "ODE":
-            raise ValueError("ART requires scheduler.dynamics_type='ODE'")
+        """Require matching rollout/replay forwards and complete local groups."""
+        super().validate_configuration(args)
         if args.acceleration_args.rollout:
             raise ValueError(
                 "ART requires matching rollout/replay forwards; rollout-only accelerators are unsupported"
             )
         if not get_sampler_layout_contract(args.data_args.sampler_type).groups_are_rank_local:
             raise ValueError("ART requires a rank_local/group_contiguous sampler")
-        args.scheduler_args.validate_replay_selection(self.num_inference_steps)
 
     def get_num_train_timesteps(self, args: Any) -> int:
         """Count selected replay positions for shared accumulation geometry."""

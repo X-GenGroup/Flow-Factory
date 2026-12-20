@@ -24,6 +24,10 @@ from ...contracts.execution import (
     ONLINE_NO_FEEDBACK_EXECUTION_CONTRACT,
     ExecutionContract,
 )
+from ...contracts.scheduler import (
+    STEP_STATE_REPLAY_SCHEDULER_REQUIREMENT,
+    SchedulerRequirement,
+)
 from ..optimizer_args import AdamWOptimizerArguments, OptimizerArguments
 from ._base import TrainingArguments
 
@@ -54,6 +58,7 @@ class DMD2TrainingArguments(TrainingArguments):
     """Configure data-free DMD2 distribution matching."""
 
     execution_contract: ClassVar[ExecutionContract] = ONLINE_NO_FEEDBACK_EXECUTION_CONTRACT
+    scheduler_requirement: ClassVar[SchedulerRequirement] = STEP_STATE_REPLAY_SCHEDULER_REQUIREMENT
     # Roles whose `optimizers[*].update_frequency` may exceed 1. The generator (and the
     # TDM-R1 surrogate) step exactly once per update cycle.
     repeatable_roles: ClassVar[Tuple[str, ...]] = ("fake",)

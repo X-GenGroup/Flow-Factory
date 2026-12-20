@@ -62,5 +62,5 @@ def test_pickscore_recipe_solver_selection(solver, tmp_path, monkeypatch):
         recipe["log"]["save_dir"] = str(tmp_path)
         recipe["model"]["model_type"] = "flux1"
         recipe["scheduler"]["solver"] = solver
-        with pytest.raises(ValueError, match="SD3.5 iTDM"):
+        with pytest.raises(ValueError, match="does not support scheduler.solver='dpmpp_2m'"):
             Arguments.from_dict(recipe)

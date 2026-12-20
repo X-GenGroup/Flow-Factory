@@ -17,8 +17,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
+from ...contracts.scheduler import (
+    STOCHASTIC_LIKELIHOOD_SCHEDULER_REQUIREMENT,
+    SchedulerRequirement,
+)
 from ._base import TrainingArguments, _standardize_clip_range, require_config_bool
 
 if TYPE_CHECKING:
@@ -28,6 +32,10 @@ if TYPE_CHECKING:
 @dataclass
 class GRPOTrainingArguments(TrainingArguments):
     r"""Training arguments for GRPO / GRPO-Guard."""
+
+    scheduler_requirement: ClassVar[SchedulerRequirement] = (
+        STOCHASTIC_LIKELIHOOD_SCHEDULER_REQUIREMENT
+    )
 
     # Group-wise advantage normalization
     global_std: bool = field(
@@ -81,12 +89,6 @@ class GRPOTrainingArguments(TrainingArguments):
             raise ValueError(
                 f"Invalid KL type: {self.kl_type}. Valid options are: ['v-based', 'x-based']."
             )
-
-    def validate_configuration(self, args: Arguments) -> None:
-        """Require nonempty stochastic replay before allocating training resources."""
-        args.scheduler_args.validate_replay_selection(
-            self.num_inference_steps, require_stochastic=True
-        )
 
     def get_num_train_timesteps(self, args: Any) -> int:
         return args.scheduler_args.get_num_replay_steps(self.num_inference_steps)
