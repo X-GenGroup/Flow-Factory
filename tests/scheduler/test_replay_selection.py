@@ -174,7 +174,7 @@ def test_explicit_accumulation_is_preserved_with_valid_subset(algorithm):
 
 @pytest.mark.parametrize("accumulation", ["auto", 2])
 def test_art_dynamics_are_validated_independently_of_accumulation(accumulation):
-    with pytest.raises(ValueError, match="ART requires scheduler.dynamics_type='ODE'"):
+    with pytest.raises(ValueError, match=r"(?i)art requires scheduler\.dynamics_type='ODE'"):
         parse(
             "art",
             training_values={"gradient_accumulation_steps": accumulation},
