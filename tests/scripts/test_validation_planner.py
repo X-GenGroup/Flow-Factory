@@ -4795,12 +4795,30 @@ def test_deleted_or_relocated_owner_resolves_from_base_policy():
     }
     scope = {
         "paths": [old_path, new_path],
-        "deleted_paths": [old_path],
         "scope_complete": True,
         "facets": [],
     }
-    obligations = planner.infer_requirements(scope, head_policy, {}, base_policy=base_policy)[
-        "obligations"
-    ]
+    obligations = planner.infer_requirements(
+        scope,
+        head_policy,
+        {},
+        base_policy=base_policy,
+        deleted_paths=[old_path],
+    )["obligations"]
     assert "algorithm.example.contracts" in obligations
     assert f"review.owner:{old_path}" not in obligations
+    assert "deleted_paths" not in scope
+
+
+def test_classify_snapshot_does_not_add_deleted_paths_to_serialized_scope():
+    rules = yaml.safe_load((ROOT / ".agents/harness/risk_rules.yaml").read_text())
+    snapshot = {
+        "paths": ["src/flow_factory/trainers/distillation/old.py"],
+        "diffs": {"src/flow_factory/trainers/distillation/old.py": ""},
+        "pairs": {"src/flow_factory/trainers/distillation/old.py": ("x = 1\n", None)},
+        "mode_changes": {"src/flow_factory/trainers/distillation/old.py"},
+        "complete": True,
+        "uninspected": [],
+    }
+    scope, _ = planner.classify_snapshot(snapshot, rules)
+    assert "deleted_paths" not in scope
