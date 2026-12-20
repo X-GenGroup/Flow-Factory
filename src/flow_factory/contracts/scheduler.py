@@ -37,9 +37,7 @@ VALID_DYNAMICS_TYPES: tuple[str, ...] = (*STOCHASTIC_DYNAMICS_TYPES, "ODE")
 
 def _require_bool(value: object, field_name: str) -> None:
     if not isinstance(value, bool):
-        raise TypeError(
-            f"expected bool for {field_name}, got {type(value).__name__}: {value!r}"
-        )
+        raise TypeError(f"expected bool for {field_name}, got {type(value).__name__}: {value!r}")
 
 
 @dataclass(frozen=True)
@@ -59,9 +57,7 @@ class SolverCapabilities:
         _require_bool(self.is_first_order_euler, "is_first_order_euler")
         _require_bool(self.is_markov_single_step, "is_markov_single_step")
         if self.supports_transition_log_prob and not self.supports_stochastic:
-            raise ValueError(
-                "supports_transition_log_prob=True requires supports_stochastic=True"
-            )
+            raise ValueError("supports_transition_log_prob=True requires supports_stochastic=True")
 
 
 PIPELINE_SOLVER_CAPABILITIES = SolverCapabilities(
@@ -296,7 +292,7 @@ def validate_scheduler_contract(
     adapter_cls: type | None = None,
     model_type: str | None = None,
 ) -> None:
-    """Validate scheduler solver, dynamics, replay steps, algorithm contract, and adapter support."""
+    """Validate solver, dynamics, replay steps, algorithm contract, and adapter support."""
     solver = scheduler_args.solver
     dynamics_type = scheduler_args.dynamics_type
     capabilities = validate_solver_dynamics(solver, dynamics_type)
