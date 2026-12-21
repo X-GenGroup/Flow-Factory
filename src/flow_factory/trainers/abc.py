@@ -1704,27 +1704,39 @@ class BaseTrainer(MultiRoleCheckpointingMixin, MultiRoleBackendValidationMixin, 
             )
 
     def _validate_paradigm_dynamics(self) -> None:
-        """Reject a scheduler whose dynamics the declared paradigm cannot use.
+        """Reject a scheduler whose capabilities or dynamics violate the algorithm contract.
 
-        A coupled algorithm differentiates a stochastic transition, so an ODE
-        scheduler leaves it with no transition density and silently wrong policy
-        gradients (``constraints.md`` #7). Checking at initialization fails before
-        a run starts rather than when a transition scale is first needed.
+        Validates the realized component schedulers against ``training_args``'s
+        declared ``SchedulerRequirement`` (and preserves the coupled-paradigm
+        stochastic dynamics guard for minimal fakes without ``training_args``).
         """
-        if type(self).paradigm != "coupled":
-            return
         scheduler_group = getattr(self.adapter, "scheduler_group", None)
         if scheduler_group is None:
             return
-        stochastic = ("Flow-SDE", "Dance-SDE", "CPS")
+        from ..contracts.scheduler import (
+            STOCHASTIC_DYNAMICS_TYPES,
+            validate_realized_scheduler_group,
+        )
+
+        training_args = getattr(self, "training_args", None)
+        if training_args is not None:
+            requirement = training_args.get_scheduler_requirement()
+            validate_realized_scheduler_group(
+                scheduler_group,
+                requirement,
+                algorithm_name=type(self).__name__,
+            )
+            return
+        if type(self).paradigm != "coupled":
+            return
         for component in scheduler_group.names:
             dynamics_type = scheduler_group[component].dynamics_type
-            if dynamics_type not in stochastic:
+            if dynamics_type not in STOCHASTIC_DYNAMICS_TYPES:
                 raise ValueError(
                     f"coupled algorithm {type(self).__name__} requires stochastic dynamics, "
                     f"received dynamics_type={dynamics_type!r} for component {component!r}; "
-                    f"expected one of {stochastic}. Either configure an SDE scheduler or use a "
-                    "decoupled algorithm (see constraints #7)."
+                    f"expected one of {STOCHASTIC_DYNAMICS_TYPES}. Either configure an SDE "
+                    "scheduler or use a decoupled algorithm (see constraints #7)."
                 )
 
     def _apply_backend_checkpointing_constraints(self) -> None:

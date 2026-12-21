@@ -14,16 +14,20 @@
 
 """Deterministic DPM-Solver++ 2M for SD3.5 flow prediction."""
 
+from typing import ClassVar
+
 import torch
 
 from diffusers import DPMSolverMultistepScheduler
 
+from ..contracts.scheduler import DPMPP_2M_SOLVER_CAPABILITIES, SolverCapabilities
 from .abc import SDESchedulerMixin, SDESchedulerOutput
 
 
 class FlowDPMpp2MScheduler(DPMSolverMultistepScheduler, SDESchedulerMixin):
-    """Use the iTDM rollout schedule and preserve history across velocity-only queries."""
+    """Deterministic DPM-Solver++ 2M ODE rollout scheduler with velocity-query support."""
 
+    capabilities: ClassVar[SolverCapabilities] = DPMPP_2M_SOLVER_CAPABILITIES
     dynamics_type = "ODE"
     noise_level = 0.0
     num_sde_steps = 0

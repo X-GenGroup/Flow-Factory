@@ -37,6 +37,7 @@ from ..contracts.sampler import (
     SamplerSelectionContract,
     get_sampler_layout_contract,
 )
+from ..contracts.scheduler import validate_scheduler_contract
 from ..utils.dist import get_world_size
 from ..utils.logger_utils import setup_logger
 from .abc import ArgABC
@@ -263,7 +264,7 @@ class Arguments(ArgABC):
         plan_builder(frequencies)
 
     def _validate_multirole_training_contract(self) -> None:
-        """Validate reward and dynamics contracts before batch geometry."""
+        """Validate reward contracts before batch geometry."""
         training_args = self.training_args
         if isinstance(training_args, TDMR1TrainingArguments):
             if not self.reward_args:
@@ -276,15 +277,21 @@ class Arguments(ArgABC):
                     "trainer_type='tdm-r1' requires complete reward groups with "
                     f"group_size >= 2, received group_size={training_args.group_size}."
                 )
-        if (
-            isinstance(training_args, TDMTrainingArguments)
-            and self.scheduler_args.dynamics_type != "ODE"
-        ):
-            raise ValueError(
-                f"trainer_type={training_args.trainer_type!r} requires "
-                "scheduler.dynamics_type='ODE', received "
-                f"dynamics_type={self.scheduler_args.dynamics_type!r}."
-            )
+
+    def _validate_scheduler_contract(self) -> None:
+        """Validate orthogonal solver, dynamics, algorithm, and adapter scheduler contracts."""
+        adapter_cls = None
+        model_type = self.model_args.model_type
+        if self.scheduler_args.solver != "pipeline":
+            from ..models.registry import get_model_adapter_class
+
+            adapter_cls = get_model_adapter_class(model_type)
+        validate_scheduler_contract(
+            self.scheduler_args,
+            self.training_args,
+            adapter_cls=adapter_cls,
+            model_type=model_type,
+        )
 
     def _get_execution_contract(self) -> ExecutionContract:
         """Return the immutable algorithm contract used by configuration gating."""
@@ -490,10 +497,7 @@ class Arguments(ArgABC):
             self.scheduler_args.replay_steps, self.training_args.num_inference_steps
         )
         self._inherit_eval_video_geometry()
-        if self.scheduler_args.solver == "dpmpp_2m" and (
-            self.model_args.model_type != "sd3-5" or self.training_args.trainer_type != "itdm"
-        ):
-            raise ValueError("DPM++ 2M is supported for SD3.5 iTDM")
+        self._validate_scheduler_contract()
         self._validate_multirole_training_contract()
         if self._get_execution_contract().acquisition is AcquisitionMode.GENERATION:
             self._resolve_sampler_type()

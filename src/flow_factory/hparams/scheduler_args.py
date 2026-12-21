@@ -19,6 +19,7 @@ from typing import Any, List, Literal, Optional
 import yaml
 
 from ..contracts.replay import ReplaySteps, resolve_replay_steps, validate_replay_steps
+from ..contracts.scheduler import validate_solver_dynamics
 from .abc import ArgABC
 
 
@@ -68,18 +69,11 @@ class SchedulerArguments(ArgABC):
         metadata={"help": "Random seed for selecting train steps."},
     )
 
-    solver: Literal["pipeline", "dpmpp_2m"] = "pipeline"
+    solver: str = "pipeline"
 
     def __post_init__(self):
-        if self.solver not in ("pipeline", "dpmpp_2m"):
-            raise ValueError(f"Unknown scheduler.solver {self.solver!r}")
-        if self.solver == "dpmpp_2m" and self.dynamics_type != "ODE":
-            raise ValueError("DPM++ 2M requires scheduler.dynamics_type=ODE")
+        validate_solver_dynamics(self.solver, self.dynamics_type)
         validate_replay_steps(self.replay_steps)
-        available_dynamics = ["Flow-SDE", "Dance-SDE", "CPS", "ODE"]
-        assert (
-            self.dynamics_type in available_dynamics
-        ), f"Invalid dynamics type {self.dynamics_type}. Must be one of {available_dynamics}."
 
         # ODE has no stochastic steps — zero out SDE-related fields
         if self.dynamics_type == "ODE":

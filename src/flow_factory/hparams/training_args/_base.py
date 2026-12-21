@@ -29,6 +29,10 @@ from ...contracts.sampler import (
     FLEXIBLE_SAMPLER_SELECTION,
     SamplerSelectionContract,
 )
+from ...contracts.scheduler import (
+    ANY_ROLLOUT_SCHEDULER_REQUIREMENT,
+    SchedulerRequirement,
+)
 from ...utils.dist import get_world_size
 from ...utils.logger_utils import setup_logger
 from ..abc import ArgABC
@@ -147,6 +151,7 @@ class TrainingArguments(ArgABC):
     execution_contract: ClassVar[ExecutionContract] = ONLINE_EXECUTION_CONTRACT
     reward_gradient_fields: ClassVar[tuple[str, ...]] = ()
     sampler_selection_contract: ClassVar[SamplerSelectionContract] = FLEXIBLE_SAMPLER_SELECTION
+    scheduler_requirement: ClassVar[SchedulerRequirement] = ANY_ROLLOUT_SCHEDULER_REQUIREMENT
 
     def get_reward_gradient_fields(self, args) -> tuple[str, ...]:
         """Return media available to the algorithm's differentiable feedback."""
@@ -156,6 +161,10 @@ class TrainingArguments(ArgABC):
         """Return the algorithm's sampler requirement for this configuration."""
 
         return type(self).sampler_selection_contract
+
+    def get_scheduler_requirement(self) -> SchedulerRequirement:
+        """Return the algorithm's mathematical scheduler requirement for this configuration."""
+        return type(self).scheduler_requirement
 
     # --- Trainer type ---
     trainer_type: str = field(
@@ -541,6 +550,9 @@ class TrainingArguments(ArgABC):
         Args:
             args: The resolved parent configuration.
         """
+        from ...contracts.scheduler import validate_scheduler_contract
+
+        validate_scheduler_contract(args.scheduler_args, self)
 
     def get_num_train_timesteps(self, args: Any) -> int:
         """Derive the number of backward terms per optimizer microbatch.

@@ -297,6 +297,15 @@ def load_trainer(config: Arguments) -> BaseTrainer:
     # all-reduce with backward; adapters that leave trainable params ungraded in
     # some iterations (e.g. Qwen-Image) opt in via ddp_find_unused_parameters.
     adapter_cls = get_model_adapter_class(config.model_args.model_type)
+    scheduler_args = getattr(config, "scheduler_args", None)
+    if scheduler_args is not None:
+        from ..contracts.scheduler import validate_adapter_scheduler_solver
+
+        validate_adapter_scheduler_solver(
+            adapter_cls,
+            scheduler_args.solver,
+            model_type=config.model_args.model_type,
+        )
     if trainer_type == "sft":
         from ..models.sft_dropout import resolve_sft_dropout
 

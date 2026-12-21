@@ -19,6 +19,10 @@ from dataclasses import dataclass, field
 from typing import ClassVar, Literal
 
 from ...contracts.execution import DIFFERENTIABLE_REWARD_EXECUTION_CONTRACT, ExecutionContract
+from ...contracts.scheduler import (
+    EULER_ODE_REPLAY_SCHEDULER_REQUIREMENT,
+    SchedulerRequirement,
+)
 from ._base import TrainingArguments
 
 
@@ -27,6 +31,7 @@ class ReFLTrainingArguments(TrainingArguments):
     """Select one saved transition per microbatch and optimize its clean prediction."""
 
     execution_contract: ClassVar[ExecutionContract] = DIFFERENTIABLE_REWARD_EXECUTION_CONTRACT
+    scheduler_requirement: ClassVar[SchedulerRequirement] = EULER_ODE_REPLAY_SCHEDULER_REQUIREMENT
     trainer_type: Literal["refl"] = field(default="refl")
     group_size: int = field(default=1)
     ema_decay: float = field(default=0.0)
@@ -55,12 +60,8 @@ class ReFLTrainingArguments(TrainingArguments):
         super().__post_init__()
 
     def validate_configuration(self, args) -> None:
-        """Require saved Euler ODE states and matching generation/replay semantics."""
-        if args.scheduler_args.dynamics_type != "ODE":
-            raise ValueError("ReFL currently requires scheduler.dynamics_type='ODE'")
-        args.scheduler_args.validate_replay_selection(self.num_inference_steps)
-        if args.scheduler_args.get_num_replay_steps(self.num_inference_steps) == 0:
-            raise ValueError("ReFL requires at least one retained replay transition")
+        """Require matching generation/replay forwards and frozen decoders."""
+        super().validate_configuration(args)
         if args.acceleration_args.rollout:
             raise ValueError("ReFL requires matching rollout and replay forwards")
         from ...models.registry import get_model_adapter_class

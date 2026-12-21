@@ -16415,14 +16415,17 @@ cases:
   - runtime_state
   owners: &replay_id001
   - src/flow_factory/contracts/replay.py
+  - src/flow_factory/contracts/scheduler.py
   - src/flow_factory/hparams/scheduler_args.py
   - src/flow_factory/scheduler/abc.py
+  - src/flow_factory/scheduler/registry.py
   command:
   - python3
   - -m
   - pytest
   - -q
   - tests/scheduler
+  - tests/hparams/test_scheduler_contracts.py
   - tests/hparams/test_scheduler_sde_steps.py
   - tests/hparams/test_eval_video_geometry.py
   - tests/hparams/test_multirole_training_args.py
@@ -16449,6 +16452,7 @@ cases:
       validates aligned component indices and loss cardinality, and leaves every endpoint re-noising distribution
       unchanged.
   artifacts:
+  - tests/hparams/test_scheduler_contracts.py
   - tests/models/test_bagel_tdm_contracts.py
   - tests/scheduler/minimax_h3/test_scheduler.py
   - tests/scheduler/minimax_h3/test_scheduler_review.py

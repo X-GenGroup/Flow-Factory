@@ -116,6 +116,7 @@ class SD3_5Adapter(ConfiguredImageOutputAdapterMixin, BaseAdapter):
 
     sft_condition_dropout_policy = CAPTION_DROPOUT
     differentiable_decode_fields = ("image",)
+    supported_scheduler_solvers = frozenset({"pipeline", "dpmpp_2m"})
     supports_sharded_target_materialization = True
     supports_checkpoint_slice_loading = True
     tensor_parallel_head_config = ("transformer", ("num_attention_heads",))

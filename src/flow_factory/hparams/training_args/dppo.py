@@ -17,8 +17,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Literal, Optional
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Optional
 
+from ...contracts.scheduler import (
+    STOCHASTIC_LIKELIHOOD_SCHEDULER_REQUIREMENT,
+    SchedulerRequirement,
+)
 from ._base import TrainingArguments, _standardize_clip_range, require_config_bool
 
 if TYPE_CHECKING:
@@ -38,6 +42,10 @@ class DPPOTrainingArguments(TrainingArguments):
     - ``kl_mask_type`` selects the space of the per-step KL(current || old) used by
       the trust-region mask (``kl_mask_threshold``).
     """
+
+    scheduler_requirement: ClassVar[SchedulerRequirement] = (
+        STOCHASTIC_LIKELIHOOD_SCHEDULER_REQUIREMENT
+    )
 
     # Group-wise advantage normalization / aggregation (same semantics as GRPO).
     global_std: bool = field(
@@ -111,12 +119,6 @@ class DPPOTrainingArguments(TrainingArguments):
             raise ValueError(
                 f"expected kl_mask_type in ('v-based', 'x-based'), got {self.kl_mask_type!r}"
             )
-
-    def validate_configuration(self, args: Arguments) -> None:
-        """Require nonempty stochastic replay before allocating training resources."""
-        args.scheduler_args.validate_replay_selection(
-            self.num_inference_steps, require_stochastic=True
-        )
 
     def get_num_train_timesteps(self, args: Any) -> int:
         return args.scheduler_args.get_num_replay_steps(self.num_inference_steps)

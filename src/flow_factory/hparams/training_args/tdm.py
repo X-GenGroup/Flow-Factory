@@ -18,8 +18,12 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import Any, Dict, Literal
+from typing import Any, ClassVar, Dict, Literal
 
+from ...contracts.scheduler import (
+    MARKOV_ODE_SCHEDULER_REQUIREMENT,
+    SchedulerRequirement,
+)
 from .dmd2 import DMD2TrainingArguments, _finite_float
 
 
@@ -119,6 +123,8 @@ class TDMQuerySamplingPolicy:
 @dataclass
 class TDMTrainingArguments(DMD2TrainingArguments):
     """Configure deterministic few-step trajectory distribution matching."""
+
+    scheduler_requirement: ClassVar[SchedulerRequirement] = MARKOV_ODE_SCHEDULER_REQUIREMENT
 
     gradient_step_per_epoch: int = field(
         default=1,

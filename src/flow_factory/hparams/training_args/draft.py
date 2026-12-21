@@ -16,6 +16,10 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, ClassVar, Literal
 
 from ...contracts.execution import DIFFERENTIABLE_REWARD_EXECUTION_CONTRACT, ExecutionContract
+from ...contracts.scheduler import (
+    EULER_ODE_UNROLL_SCHEDULER_REQUIREMENT,
+    SchedulerRequirement,
+)
 from ._base import TrainingArguments
 
 if TYPE_CHECKING:
@@ -27,6 +31,7 @@ class DRaFTTrainingArguments(TrainingArguments):
     """Differentiate the last K contiguous Euler flow steps."""
 
     execution_contract: ClassVar[ExecutionContract] = DIFFERENTIABLE_REWARD_EXECUTION_CONTRACT
+    scheduler_requirement: ClassVar[SchedulerRequirement] = EULER_ODE_UNROLL_SCHEDULER_REQUIREMENT
     trainer_type: Literal["draft"] = "draft"
     group_size: int = 1
     ema_decay: float = 0.0
@@ -37,13 +42,12 @@ class DRaFTTrainingArguments(TrainingArguments):
 
     def validate_configuration(self, args: "Arguments") -> None:
         """Validate Euler ODE reward-gradient requirements before model loading."""
+        super().validate_configuration(args)
         steps = self.draft_backprop_steps
         if type(steps) is not int or not 1 <= steps <= self.num_inference_steps:
             raise ValueError(
                 f"draft_backprop_steps must be in [1, {self.num_inference_steps}], received {steps!r}"
             )
-        if args.scheduler_args.dynamics_type != "ODE":
-            raise ValueError("DRaFT-K requires scheduler.dynamics_type='ODE'")
         if args.acceleration_args.rollout:
             raise ValueError("DRaFT-K requires matching generation and differentiable sampling")
         # Circular import: models.abc imports hparams.

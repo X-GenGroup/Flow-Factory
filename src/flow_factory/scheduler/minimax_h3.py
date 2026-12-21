@@ -48,6 +48,7 @@ class MiniMaxH3SDEScheduler(SchedulerMixin, ConfigMixin, SDESchedulerMixin):
 
     _compatibles: List[str] = []
     order = 1
+    accepts_explicit_sigma = True
     # Retention is serialized by SchedulerArguments, not the native solver config.
     ignore_for_config = ["replay_steps"]
 
