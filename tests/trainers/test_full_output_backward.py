@@ -253,7 +253,6 @@ def _flowrdm_trainer():
     )
     trainer.training_args.num_batches_per_epoch = 2
     trainer._flowrdm_bandwidth = BandwidthState()
-    trainer.adapter.flow_velocity_direction = "noise"
     for index, sample in enumerate(samples):
         sample.sampling_sample_id = index
     return trainer, samples, parameters

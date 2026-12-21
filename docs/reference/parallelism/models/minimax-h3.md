@@ -44,7 +44,7 @@ and reject the deliberately wrong snapshot across two pending lengths.
 All conditioning remains native: FL2VA first/last anchors; Ref2VA ordered image,
 audio and video references, their source rates and shared rotary clock; Qwen3-VL
 hidden_states[50]; independent video shift 12/audio shift 3 schedules; immutable
-condition prefixes; data-ward velocity; target-only joint likelihood. Unknown
+condition prefixes; boundary-normalized canonical velocity (`noise - clean`); target-only joint likelihood. Unknown
 attention processors, fused layouts, incompatible native geometry, malformed
 packed partitions and invalid timestep indices fail before collectives or hook
 mutation. Main-stack forward and transport ownership stay native. Model-owned refiner subclasses

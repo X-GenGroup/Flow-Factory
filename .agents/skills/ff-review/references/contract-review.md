@@ -76,6 +76,10 @@ Derive affected trainers, adapters, rewards, accelerators, and argument classes 
   preparer/output codec, exact geometry validation, one prepared condition per request, complete
   offline forward overrides, and an explicit blocker when unsupported.
 - Public boundary-owning wrappers are not overridden; protected hooks carry specialization.
+- Canonical flow velocity (`constraints.md #12c`): every adapter outputs `v = noise - clean` at its
+  transformer boundary (any upstream data-ward/`eps`/`x0` prediction is reparameterized inside the
+  adapter); reject diffs that introduce `flow_velocity_direction`, `velocity_sign`, or
+  `supported_scheduler_solvers` gates.
 - `forward()`/`inference()` preserve inputs, precision, scheduler state, and parity.
 - Structured trajectories own component order, maps, callbacks, masks, noise, and reductions;
   trainers consume only bridge APIs. Legacy single-component behavior remains unchanged.

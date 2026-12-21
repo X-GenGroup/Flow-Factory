@@ -68,12 +68,6 @@ class StructuredAdapterFake(AdapterFake):
     trajectory_component_order = ("video", "audio")
 
 
-class DataWardAdapterFake(StructuredAdapterFake):
-    """Structured adapter whose velocity points from noise toward clean data."""
-
-    flow_velocity_direction = "data"
-
-
 class OrderedDrawAdapterFake(StructuredAdapterFake):
     """Heterogeneous adapter overriding only the ordered noise draw."""
 
@@ -249,25 +243,17 @@ def test_velocity_projection_recovers_clean_state_for_both_flow_directions() -> 
         for name, value in clean.components.items()
     }
 
-    noise_ward = _structured_adapter()
-    noise_ward_velocity = LatentState(
+    adapter = _structured_adapter()
+    canonical_velocity = LatentState(
         {name: noise.components[name] - clean.components[name] for name in clean.component_names}
     )
-    data_ward = _structured_adapter(DataWardAdapterFake)
-    data_ward_velocity = LatentState(
-        {name: clean.components[name] - noise.components[name] for name in clean.component_names}
-    )
 
-    standard_prediction = noise_ward.project_velocity_to_clean_state(
-        LatentState(noised), times, noise_ward_velocity
-    )
-    data_ward_prediction = data_ward.project_velocity_to_clean_state(
-        LatentState(noised), times, data_ward_velocity
+    prediction = adapter.project_velocity_to_clean_state(
+        LatentState(noised), times, canonical_velocity
     )
 
     for name in clean.component_names:
-        assert torch.equal(standard_prediction.components[name], clean.components[name])
-        assert torch.equal(data_ward_prediction.components[name], clean.components[name])
+        assert torch.equal(prediction.components[name], clean.components[name])
 
 
 @pytest.mark.parametrize(
@@ -314,22 +300,6 @@ def test_velocity_projection_promotes_mixed_storage_and_compute_dtypes(
         )
         assert projected.components[name].dtype == expected_dtype
         assert torch.equal(projected.components[name], expected)
-
-
-def test_velocity_projection_rejects_an_unknown_direction() -> None:
-    adapter = _structured_adapter(DataWardAdapterFake)
-    adapter.flow_velocity_direction = "sideways"
-    state = LatentState({"video": torch.zeros(1, 2), "audio": torch.zeros(1, 3)})
-    velocity = LatentState({"video": torch.zeros(1, 2), "audio": torch.zeros(1, 3)})
-    times = ComponentTimes(
-        timestep={"video": torch.zeros(1), "audio": torch.zeros(1)},
-        next_timestep={"video": torch.zeros(1), "audio": torch.zeros(1)},
-        sigma={"video": torch.zeros(1), "audio": torch.zeros(1)},
-        next_sigma={"video": torch.zeros(1), "audio": torch.zeros(1)},
-    )
-
-    with pytest.raises(ValueError, match=r"flow_velocity_direction.*'noise'.*'data'.*'sideways'"):
-        adapter.project_velocity_to_clean_state(state, times, velocity)
 
 
 def test_default_noising_consumes_exactly_one_random_draw() -> None:
@@ -438,8 +408,8 @@ def test_explicit_noise_application_supports_heterogeneous_components() -> None:
         assert torch.equal(noised.target_velocity.components[name], noise - clean)
 
 
-def test_explicit_noise_application_uses_the_adapter_velocity_direction() -> None:
-    adapter = _structured_adapter(DataWardAdapterFake)
+def test_explicit_noise_application_uses_canonical_velocity_convention() -> None:
+    adapter = _structured_adapter()
     clean = LatentState({"video": torch.ones(2, 3), "audio": torch.full((2, 4), 2.0)})
     noise = LatentState({"video": torch.full((2, 3), 5.0), "audio": torch.full((2, 4), 7.0)})
 
@@ -448,7 +418,7 @@ def test_explicit_noise_application_uses_the_adapter_velocity_direction() -> Non
     for name in clean.component_names:
         assert torch.equal(
             noised.target_velocity.components[name],
-            clean.components[name] - noise.components[name],
+            noise.components[name] - clean.components[name],
         )
 
 

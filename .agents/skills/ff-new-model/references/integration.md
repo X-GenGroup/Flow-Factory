@@ -86,7 +86,11 @@ builds `target_module_map`. Do not override the realized map.
 
 `forward()` and `inference()` must agree on all generation-affecting inputs, scheduler state,
 precision, and component order. Use `cast_latents()` symmetrically. Keep algorithm-specific logic
-out of the adapter.
+out of the adapter. Normalize transformer outputs to Flow-Factory's canonical flow velocity
+(`v = noise - clean` along `x_sigma = (1 - sigma) * x0 + sigma * noise`) at the adapter boundary;
+reparameterize alternate upstream predictions (such as data-ward `x0 - noise`, `eps`, or `x0`)
+inside the adapter before returning `velocity` or invoking any scheduler, and never add
+`flow_velocity_direction` or solver-allowlist attributes.
 
 ## 4. Add Structured State When Components Differ
 

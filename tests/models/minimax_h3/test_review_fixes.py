@@ -775,11 +775,11 @@ def test_h3_adapters_apply_and_draw_forward_process_noise(
     )
 
     assert torch.allclose(applied.state.components["video"], torch.full((1, 2, 96), 3.0))
-    assert torch.allclose(applied.target_velocity.components["audio"], torch.full((1, 3, 32), -2.0))
+    assert torch.allclose(applied.target_velocity.components["audio"], torch.full((1, 3, 32), 2.0))
     assert drawn.noise.component_names == ("video", "audio")
     assert torch.allclose(
         drawn.target_velocity.components["video"],
-        clean.components["video"] - drawn.noise.components["video"],
+        drawn.noise.components["video"] - clean.components["video"],
     )
 
 

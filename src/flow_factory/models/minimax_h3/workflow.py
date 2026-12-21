@@ -119,8 +119,13 @@ def build_h3_component_runtime(adapter: Any) -> ModularPipelineRuntime:
     return runtime
 
 
-def build_h3_scheduler(scheduler_args: Any, *, shift: float) -> MiniMaxH3SDEScheduler:
-    """Build one independent H3 scheduler from Flow-Factory scheduler arguments."""
+def build_h3_scheduler(scheduler_args: Any, *, shift: float) -> Any:
+    """Build one independent H3 scheduler via the shared solver registry."""
+    from ...hparams.scheduler_args import SchedulerArguments
+    from ...scheduler import load_scheduler
+
+    if isinstance(scheduler_args, SchedulerArguments):
+        return load_scheduler(MiniMaxH3SDEScheduler(shift=shift), scheduler_args)
     return MiniMaxH3SDEScheduler(
         shift=shift,
         noise_level=scheduler_args.noise_level,

@@ -475,15 +475,13 @@ def _project_clean_state(
             else:
                 preserved[name] = x0
         return LatentState(preserved, active_masks=state.active_masks)
-    flow_velocity_direction = getattr(adapter, "flow_velocity_direction", "noise")
-    sign = -1.0 if flow_velocity_direction == "noise" else 1.0
     x0_components: dict[str, torch.Tensor] = {}
     for name, x_t in state.components.items():
         sigma = times.sigma[name]
         view_shape = (sigma.shape[0],) + (1,) * (x_t.ndim - 1)
         s = sigma.to(device=x_t.device, dtype=torch.float32).reshape(view_shape)
         v = velocity.components[name].float()
-        x0 = (x_t.float() + sign * s * v).to(x_t.dtype)
+        x0 = (x_t.float() - s * v).to(x_t.dtype)
         if state.active_masks is not None and name in state.active_masks:
             mask = state.active_masks[name].to(device=x_t.device, dtype=torch.bool)
             x0 = torch.where(mask, x0, x_t)
@@ -495,14 +493,13 @@ def _euler_step(
     state: LatentState,
     velocity: LatentState,
     times: ComponentTimes,
-    *,
-    flow_velocity_direction: str,
 ) -> LatentState:
-    """Advance ``state`` by one Euler ODE step from ``sigma`` to ``next_sigma``."""
-    # For noise direction (v = eps - x0): dx/dsigma = v, dsigma = next_sigma - sigma < 0
-    # => x_next = x + (next_sigma - sigma) * v.
-    # For data direction (v = x0 - eps): dx/dsigma = -v => x_next = x - (next_sigma - sigma) * v.
-    sign = 1.0 if flow_velocity_direction == "noise" else -1.0
+    """Advance ``state`` by one Euler ODE step from ``sigma`` to ``next_sigma``.
+
+    Under Flow-Factory's canonical velocity convention (``v = eps - x0``),
+    ``dx/dsigma = v`` and ``dsigma = next_sigma - sigma < 0``, so
+    ``x_next = x + (next_sigma - sigma) * v``.
+    """
     next_components: dict[str, torch.Tensor] = {}
     for name, x_t in state.components.items():
         sigma = times.sigma[name]
@@ -510,7 +507,7 @@ def _euler_step(
         view_shape = (sigma.shape[0],) + (1,) * (x_t.ndim - 1)
         ds = (next_sigma - sigma).to(device=x_t.device, dtype=torch.float32).reshape(view_shape)
         v = velocity.components[name].float()
-        updated = (x_t.float() + sign * ds * v).to(x_t.dtype)
+        updated = (x_t.float() + ds * v).to(x_t.dtype)
         if state.active_masks is not None and name in state.active_masks:
             mask = state.active_masks[name].to(device=x_t.device, dtype=torch.bool)
             updated = torch.where(mask, updated, x_t)
@@ -719,7 +716,6 @@ def progressive_sample_latents(
     batch_size = len(batch.samples)
     first_tensor = next(iter(initial_state.components.values()))
     device = first_tensor.device
-    velocity_direction = getattr(adapter, "flow_velocity_direction", "noise")
 
     merged_kwargs = dict(getattr(adapter, "offline_training_forward_overrides", None) or {})
     if forward_kwargs is not None:
@@ -882,17 +878,13 @@ def progressive_sample_latents(
                     for comp, tensor in x0_state.components.items()
                 }
                 if has_non_spatial and resolved_audio_clock == "independent":
-                    euler_state = _euler_step(
-                        state, output.velocity, times, flow_velocity_direction=velocity_direction
-                    )
+                    euler_state = _euler_step(state, output.velocity, times)
                     for comp in surface.non_spatial_components:
                         if comp in euler_state.components:
                             merged_components[comp] = euler_state.components[comp]
                 state = LatentState(merged_components, active_masks=state.active_masks)
             else:
-                state = _euler_step(
-                    state, output.velocity, times, flow_velocity_direction=velocity_direction
-                )
+                state = _euler_step(state, output.velocity, times)
             state = _restore_conditioned(
                 adapter,
                 surface,

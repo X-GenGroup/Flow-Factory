@@ -64,7 +64,6 @@ def test_sparse_gradients_through_native_euler_forward(selected, stop, guidance)
         transformer=NonlinearDenoiser(),
         scheduler=FlowMatchEulerDiscreteSDEScheduler(dynamics_type="ODE"),
         trajectory_component_order=("latent",),
-        flow_velocity_direction="noise",
     )
     weight = adapter.transformer.weight
     positive = torch.ones(1, 1)
@@ -265,7 +264,6 @@ def test_drtune_model_agnostic_multicomponent_sparse_gradients():
 
     class FakeAVAdapter:
         trajectory_component_order = ("video", "audio")
-        flow_velocity_direction = "data"
         scheduler_group = SchedulerGroup(
             {"video": video_sched, "audio": audio_sched}, primary_name="video"
         )

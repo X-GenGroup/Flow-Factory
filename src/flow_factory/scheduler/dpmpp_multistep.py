@@ -211,6 +211,9 @@ class FlowDPMpp2MScheduler(DPMSolverMultistepScheduler, SDESchedulerMixin):
         return_dict=True,
         return_kwargs=("next_latents",),
         noise_level=None,
+        generator=None,
+        sigma=None,
+        sigma_next=None,
     ):
         if compute_log_prob or next_latents is not None:
             raise ValueError("DPM++ 2M supports deterministic generation and velocity queries")

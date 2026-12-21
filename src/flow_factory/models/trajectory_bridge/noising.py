@@ -110,12 +110,6 @@ def project_velocity_to_clean_state(
             f"expected sigma component order {expected_names} for "
             f"project_velocity_to_clean_state, received {received}"
         )
-    direction = adapter.flow_velocity_direction
-    if direction not in ("noise", "data"):
-        raise ValueError(
-            "expected flow_velocity_direction to be 'noise' or 'data' for "
-            f"project_velocity_to_clean_state, received {direction!r}"
-        )
 
     projected: Dict[str, torch.Tensor] = {}
     for name in expected_names:
@@ -147,8 +141,7 @@ def project_velocity_to_clean_state(
         compute_state = component_state.to(dtype=compute_dtype)
         compute_velocity = component_velocity.to(dtype=compute_dtype)
         sigma = to_broadcast_tensor(sigma, compute_state)
-        sign = -1.0 if direction == "noise" else 1.0
-        projected[name] = compute_state + sign * sigma * compute_velocity
+        projected[name] = compute_state - sigma * compute_velocity
     return LatentState(projected, active_masks=state.active_masks)
 
 
@@ -176,13 +169,6 @@ def apply_forward_process_noise(
             f"expected sigma component order {expected_names} for "
             f"apply_forward_process_noise, received {received}"
         )
-    direction = adapter.flow_velocity_direction
-    if direction not in ("noise", "data"):
-        raise ValueError(
-            "expected flow_velocity_direction to be 'noise' or 'data' for "
-            f"apply_forward_process_noise, received {direction!r}"
-        )
-    velocity_sign = 1.0 if direction == "noise" else -1.0
     primary_name = expected_names[0]
     primary_clean = clean_state.components[primary_name]
     if primary_clean.ndim < 2:
@@ -224,7 +210,7 @@ def apply_forward_process_noise(
             )
         sigma = to_broadcast_tensor(sigma, clean_latents)
         component_noised = (1 - sigma) * clean_latents + sigma * component_noise
-        component_target = velocity_sign * (component_noise - clean_latents)
+        component_target = component_noise - clean_latents
         if clean_state.active_masks is not None:
             # The caller drew the noise at full shape, so the RNG stream is
             # mask-independent; masking only decides which elements move, so inactive

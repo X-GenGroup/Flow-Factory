@@ -4,6 +4,38 @@
 
 ---
 
+## Canonical Flow Velocity Convention (`v = noise - clean`)
+
+All Flow-Factory model adapters, schedulers, trajectory bridges, and trainers MUST obey one
+canonical rectified-flow parameterization:
+
+- Forward interpolation: `x_sigma = (1 - sigma) * x0 + sigma * eps` for `sigma in [0, 1]`.
+- Canonical velocity: `v = eps - x0` (noise-ward, i.e. `dx / dsigma`).
+- Clean-state projection: `x0_hat = x_sigma - sigma * v` (trainers still call
+  `adapter.project_velocity_to_clean_state()` for compute dtype, component order, and
+  `active_masks` handling).
+- Noise estimate: `eps_hat = x0_hat + v`.
+
+**Adapter-boundary encapsulation rule**: If an upstream pretrained checkpoint uses a different
+prediction parameterization — such as data-ward velocity (`x0 - eps`, e.g. MiniMax H3),
+`eps`-prediction, or `x0`-prediction — the adapter MUST reparameterize the raw transformer output
+into canonical `v = eps - x0` **immediately at the transformer boundary** before returning
+`velocity` or entering any scheduler. Never expose model-specific sign or direction flags
+(`flow_velocity_direction`, `velocity_sign`, `supported_scheduler_solvers`) to trainers,
+schedulers, or shared trajectory helpers.
+
+- **Reference example (`MiniMax H3`)**: `run_h3_joint_transformer()` in
+  `src/flow_factory/models/minimax_h3/denoise.py` negates the raw target outputs (`-video_output`,
+  `-audio_output`) at the adapter boundary. Because negation flips only the sign bit and leaves
+  model parameters untouched, saved checkpoints remain 100% compatible with upstream Diffusers
+  pipelines while all framework schedulers (including `dpmpp_2m`) and trainers compose
+  orthogonally without sign branches.
+- **Static enforcement**: `scripts/repo_checks/registries.py` (`canonical-velocity-convention`)
+  rejects reintroducing `flow_velocity_direction` or `supported_scheduler_solvers` under
+  `src/flow_factory/`.
+
+---
+
 ## Classifier-Free Guidance (CFG) Convention
 
 All adapters that support CFG must follow a consistent two-stage pattern. Guidance-distilled models (FLUX.1, FLUX.1-Kontext, FLUX.2) do not use CFG — they pass `guidance_scale` as a guidance embedding directly to the transformer.

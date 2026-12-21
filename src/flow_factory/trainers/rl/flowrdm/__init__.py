@@ -231,7 +231,6 @@ class FlowRDMTrainer(BaseTrainer):
             ),
             loss_info,
             metric_prefix="flowrdm",
-            velocity_sign=-1.0 if self.adapter.flow_velocity_direction == "data" else 1.0,
         )
 
     def optimize(self, samples: list[BaseSample]) -> None:

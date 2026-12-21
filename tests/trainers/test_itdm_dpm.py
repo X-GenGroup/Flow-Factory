@@ -104,18 +104,12 @@ def test_pickscore_recipe_solver_selection(solver, tmp_path, monkeypatch):
     assert args.scheduler_args.solver == solver
     assert args.scheduler_args.to_dict().get("solver", "pipeline") == solver
     if solver == "dpmpp_2m":
-        # Any standard noise-ward flow model (e.g. flux1) admits dpmpp_2m orthogonally.
-        flux_recipe = yaml.safe_load(path.read_text())
-        flux_recipe["log"]["save_dir"] = str(tmp_path)
-        flux_recipe["model"]["model_type"] = "flux1"
-        flux_recipe["scheduler"]["solver"] = solver
-        flux_args = Arguments.from_dict(flux_recipe)
-        assert flux_args.scheduler_args.solver == "dpmpp_2m"
-
-        # Data-ward velocity adapters (MiniMax-H3) are rejected by mathematical convention.
-        mm_recipe = yaml.safe_load(path.read_text())
-        mm_recipe["log"]["save_dir"] = str(tmp_path)
-        mm_recipe["model"]["model_type"] = "minimax-h3-t2va"
-        mm_recipe["scheduler"]["solver"] = solver
-        with pytest.raises(ValueError, match="flow_velocity_direction='noise'"):
-            Arguments.from_dict(mm_recipe)
+        # Every registered adapter (including Flux1 and boundary-normalized MiniMax-H3)
+        # admits dpmpp_2m orthogonally under Flow-Factory's canonical velocity convention.
+        for model_type in ("flux1", "minimax-h3-t2va"):
+            other_recipe = yaml.safe_load(path.read_text())
+            other_recipe["log"]["save_dir"] = str(tmp_path)
+            other_recipe["model"]["model_type"] = model_type
+            other_recipe["scheduler"]["solver"] = solver
+            other_args = Arguments.from_dict(other_recipe)
+            assert other_args.scheduler_args.solver == "dpmpp_2m"

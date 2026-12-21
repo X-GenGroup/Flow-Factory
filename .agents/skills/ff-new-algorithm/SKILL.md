@@ -56,7 +56,7 @@ For R3/R4, use a selected plan under constraint #30; risk does not prescribe a G
 
 **Four-axis orthogonality (`constraints.md #11a`)**: A new or extended algorithm MUST compose
 orthogonally across **all registered models** (3D/4D/5D latents, legacy and `StructuredTrajectory`
-AV, `active_masks`, noise-ward/data-ward velocities), **both `lora` and `full`**, **all standard
+AV, `active_masks`, canonical `v = noise - clean` velocity), **both `lora` and `full`**, **all standard
 backends (`DDP`, `FSDP2`, `DeepSpeed ZeRO-1/2`)**, and **shared `TP`/`SP`/`CP` parallelism**
 (declare `context_parallel_training_capability`, use `_backward_full_output_loss()` and logical-DP
 RNG helpers). Never add ad-hoc `model_type`, `"latent"`, `finetune_type`, `DistributedType`, or

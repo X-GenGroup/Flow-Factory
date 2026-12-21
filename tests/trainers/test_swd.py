@@ -373,7 +373,6 @@ def test_swd_first_principles_contracts_vjp_ema_optimizer_defaults_taps_and_vali
     block = _FullWeightSwapBlock()
 
     class _FullWeightStubAdapter:
-        flow_velocity_direction = "noise"
         offline_training_forward_overrides = {}
         backbone_feature_surface = BackboneFeatureSurface(
             stacks={

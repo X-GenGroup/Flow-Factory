@@ -46,11 +46,10 @@ from flow_factory.trainers.offline.pyramid_flow import (
 from flow_factory.trainers.registry import get_trainer_class
 
 
-def _grid_adapter(*, velocity_direction: str = "noise"):
+def _grid_adapter():
     from flow_factory.models.stable_diffusion.sd3_5 import SD3_5Adapter
 
     adapter = object.__new__(SD3_5Adapter)
-    adapter.flow_velocity_direction = velocity_direction
     adapter.trajectory_component_order = ("latent",)
     adapter.multiscale_surface = make_grid_multiscale_surface(
         vae_scale_attr="vae_scale_factor", spatial_multiple=16, token_stride=16
@@ -139,10 +138,9 @@ def test_pyramid_flow_args_reject_illegal_operator_and_schedule_configs(tmp_path
 @pytest.mark.parametrize(
     "upsample_mode,beta", [("area", None), ("tight_frame", None), ("area_beta", 0.5)]
 )
-@pytest.mark.parametrize("velocity_direction", ["noise", "data"])
-def test_pyramid_stage_endpoints_and_exact_ode_integration(upsample_mode, beta, velocity_direction):
+def test_pyramid_stage_endpoints_and_exact_ode_integration(upsample_mode, beta):
     # Rational 3/2x jump: 64 -> 96 (8x8 -> 12x12 latents).
-    adapter = _grid_adapter(velocity_direction=velocity_direction)
+    adapter = _grid_adapter()
     spec = JumpOperatorSpec(upsample=upsample_mode, beta=beta)
     schedule = ScaleSchedule(
         (
@@ -186,9 +184,8 @@ def test_pyramid_stage_endpoints_and_exact_ode_integration(upsample_mode, beta, 
     torch.testing.assert_close(times_start.sigma["latent"], torch.full((2,), 0.6))
     torch.testing.assert_close(times_end.sigma["latent"], torch.zeros(2))
     # Euler step across the whole stage from sigma_start -> sigma_end recovers exact x_end == x0_full!
-    sign = 1.0 if velocity_direction == "noise" else -1.0
     ds = 0.0 - 0.6
-    integrated = x_start.components["latent"] + sign * ds * v_target.components["latent"]
+    integrated = x_start.components["latent"] + ds * v_target.components["latent"]
     torch.testing.assert_close(integrated, x0_full, atol=1e-5, rtol=1e-5)
 
     # Confirm blurred start anchor matches inference jump.up(down(x0)) identically (Lemma 4.1).
@@ -306,7 +303,6 @@ def test_resize_decoded_media_batch_handles_image_video_and_audio_cleanly():
 def test_pyramid_audio_video_mixed_and_shared_clocks():
     # LTX-2 defaults to shared clock (audio_clock='auto' -> shared); independent raises fail-fast.
     ltx_stub = SimpleNamespace(
-        flow_velocity_direction="noise",
         multiscale_surface=LTX2_T2AV_Adapter.multiscale_surface,
         pipeline=SimpleNamespace(
             vae_spatial_compression_ratio=32,
@@ -360,7 +356,6 @@ def test_pyramid_audio_video_mixed_and_shared_clocks():
 
     # MiniMax H3 supports independent audio clock natively.
     h3_stub = SimpleNamespace(
-        flow_velocity_direction="data",
         multiscale_surface=MiniMaxH3T2VAAdapter.multiscale_surface,
         pipeline=SimpleNamespace(vae_spatial_compression_ratio=16),
     )
@@ -562,7 +557,7 @@ def test_pyramid_time_shift_warps_train_and_inference_with_exact_ode_parity():
     assert sub_grid[2] > 0.5 * (0.857143 + 0.5)
 
     # Training batch with time_shift=3.0 stays on the exact straight-line ODE segment.
-    adapter = _grid_adapter(velocity_direction="noise")
+    adapter = _grid_adapter()
     spec = JumpOperatorSpec(upsample="tight_frame")
     schedule = ScaleSchedule(
         (
@@ -750,7 +745,6 @@ def test_pyramid_flow_cross_paradigm_stage0_pixel_encode_multimodal_eval_and_con
     )
     packed_adapter = SimpleNamespace(
         multiscale_surface=packed_surface,
-        flow_velocity_direction="noise",
         build_training_component_times=lambda t, batch=None: SimpleNamespace(
             timestep={"latent": t},
             next_timestep={"latent": torch.zeros_like(t)},
@@ -828,7 +822,6 @@ def test_pyramid_flow_cross_paradigm_stage0_pixel_encode_multimodal_eval_and_con
         multiscale_surface=av_surface,
         trajectory_component_order=("video", "audio"),
         differentiable_decode_fields=("video", "audio"),
-        flow_velocity_direction="data",
         eval=lambda: None,
         build_training_component_times=lambda t, batch=None: SimpleNamespace(
             timestep={"video": t, "audio": t},
@@ -962,7 +955,6 @@ def test_progressive_sampling_preserves_conditioned_anchor_and_per_sample_rng_in
     )
     adapter = SimpleNamespace(
         multiscale_surface=surface,
-        flow_velocity_direction="noise",
         eval=lambda: None,
         build_training_component_times=lambda t, batch=None: SimpleNamespace(
             timestep={"video": t},
@@ -1034,7 +1026,6 @@ def test_progressive_sampling_preserves_conditioned_anchor_and_per_sample_rng_in
     )
     trainer.adapter = SimpleNamespace(
         multiscale_surface=img_surface,
-        flow_velocity_direction="noise",
         eval=lambda: None,
         build_training_component_times=lambda t, batch=None: SimpleNamespace(
             timestep={"image": t},

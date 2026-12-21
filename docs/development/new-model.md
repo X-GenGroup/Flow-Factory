@@ -730,10 +730,14 @@ and bump it whenever helper behavior changes without changing the wrapper source
 Adapters that consume the ordered Ref2VA-style `references` column must also set
 `supports_ordered_references = True`.
 
-For flow models whose predicted velocity points from noise toward clean data
-(`clean - noise`) instead of the default noise-ward direction, set
-`flow_velocity_direction = "data"`. Trainers use this declaration when projecting
-velocity predictions to `x0`; do not duplicate the sign convention inside a trainer.
+All flow adapters in Flow-Factory MUST normalize velocity at their transformer boundary to the
+canonical noise-ward convention (`noise - clean` along `x_sigma = (1 - sigma) * x0 + sigma * noise`).
+If an upstream pretrained checkpoint predicts a different parameterization (such as data-ward
+`clean - noise`, `eps`-prediction, or `x0`-prediction), reparameterize the raw model output inside
+the adapter before returning `velocity` or calling any scheduler (see MiniMax H3's
+`run_h3_joint_transformer()` for the reference boundary negation pattern). Trainers still project
+velocity predictions to `x0` through `adapter.project_velocity_to_clean_state()` for compute dtype,
+component order, and `active_masks` consistency.
 
 
 ## Advanced: Component Runtime and Pseudo-Pipelines
@@ -1006,7 +1010,7 @@ Before submitting a new model adapter, verify:
 - [ ] **`inference_modules`** — Includes all components needed during the training loop
 - [ ] **Preprocessing cache contract** — `**kwargs`-hidden semantic fields are listed in `preprocess_cache_fields`; helper-only behavior changes bump `preprocess_cache_version`
 - [ ] **Ordered references** — Set `supports_ordered_references = True` only when the adapter consumes the validated heterogeneous `references` array
-- [ ] **Velocity direction** — Set `flow_velocity_direction = "data"` when the model predicts `clean - noise`; otherwise keep the default `"noise"`
+- [ ] **Canonical velocity boundary** — Normalize transformer output to canonical noise-ward velocity (`noise - clean`) at the adapter boundary when upstream weights use another parameterization (e.g. data-ward `clean - noise`); never add `flow_velocity_direction` or `supported_scheduler_solvers`
 - [ ] **`encode_prompt()`** — Override only if your model needs text conditioning; returns the embeddings `forward()` consumes (commonly `prompt_embeds`; `prompt_ids` is optional)
 - [ ] **`encode_image()`** — Override only if your model consumes images; handles `MultiImageBatch` input format (text-only models inherit the no-op default)
 - [ ] **`encode_video()`** — Override only if your model consumes videos; handles `MultiVideoBatch` input format

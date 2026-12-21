@@ -621,7 +621,7 @@ def test_stream_geometry_accumulates_across_complete_group_tiles(monkeypatch):
     assert args.training_args.gradient_accumulation_steps == 80
 
 
-def test_h3_dataward_velocity_is_normalized_before_art_loss():
+def test_h3_scheduler_validates_with_canonical_velocity_and_no_sign_branch():
     from types import SimpleNamespace
 
     from flow_factory.scheduler.minimax_h3 import MiniMaxH3SDEScheduler
@@ -629,15 +629,16 @@ def test_h3_dataward_velocity_is_normalized_before_art_loss():
     trainer = object.__new__(DiffusionARTTrainer)
     trainer.adapter = SimpleNamespace(scheduler=MiniMaxH3SDEScheduler(dynamics_type="ODE"))
     trainer._validate_paradigm_dynamics()
-    assert trainer._art_velocity_sign == -1
-    dataward = torch.tensor([[0.2, -0.3]], requires_grad=True)
-    old = torch.tensor([[0.1, -0.2]])
+    assert not hasattr(trainer, "_art_velocity_sign")
+    # Boundary-normalized H3 velocity (-raw_dataward) produces exact same parameter gradient as
+    # the native data-ward target (old_raw + direction).
+    raw_dataward = torch.tensor([[0.2, -0.3]], requires_grad=True)
+    old_raw = torch.tensor([[0.1, -0.2]])
     direction = torch.tensor([[1.0, 1.0]])
-    actual = objective(-dataward, -old, direction, threshold=1e6)["per_sample_loss"]
-    # In H3's native convention the target is old + guidance.
-    expected = 0.5 * (old + direction - dataward).square().mean(1)
+    actual = objective(-raw_dataward, -old_raw, direction, threshold=1e6)["per_sample_loss"]
+    expected = 0.5 * (old_raw + direction - raw_dataward).square().mean(1)
     torch.testing.assert_close(actual, expected)
     torch.testing.assert_close(
-        torch.autograd.grad(actual.sum(), dataward, retain_graph=True)[0],
-        torch.autograd.grad(expected.sum(), dataward)[0],
+        torch.autograd.grad(actual.sum(), raw_dataward, retain_graph=True)[0],
+        torch.autograd.grad(expected.sum(), raw_dataward)[0],
     )

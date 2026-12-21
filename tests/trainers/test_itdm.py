@@ -298,15 +298,14 @@ def test_seeding_reports_a_policy_role_that_cannot_cover_the_fake_role(monkeypat
 
 
 class _MultiModalITDMAdapter(BaseAdapter):
-    """Minimal multi-modal adapter exercising AV masks, data-ward velocities and role kwargs."""
+    """Minimal multi-modal adapter exercising AV masks, canonical velocities and role kwargs."""
 
     trajectory_component_order = ("video", "audio")
     offline_training_forward_overrides = MappingProxyType(
         {"guidance_scale": 1.0, "audio_guidance_scale": 1.0, "stg_scale": 0.0}
     )
 
-    def __init__(self, *, velocity_direction: str = "noise") -> None:
-        self.flow_velocity_direction = velocity_direction
+    def __init__(self) -> None:
         self.active_role = "generator"
         self.recorded_calls: list[dict] = []
         self.weights = {
@@ -410,13 +409,12 @@ class _MultiModalITDMAdapter(BaseAdapter):
                 "has_condition_images": batch.get("condition_images") is not None,
             }
         )
-        sign = 1.0 if self.flow_velocity_direction == "noise" else -1.0
         w = self.weights[self.active_role]
         # Deliberately inject huge values on masked-out video tokens (index 0) to prove
         # active_masks completely excludes pinned conditioning tokens from every loss term.
-        video_out = sign * w["video"].expand_as(state.components["video"]).clone()
+        video_out = w["video"].expand_as(state.components["video"]).clone()
         video_out[:, 0, :] = 1e6
-        audio_out = sign * w["audio"].expand_as(state.components["audio"]).clone()
+        audio_out = w["audio"].expand_as(state.components["audio"]).clone()
         return MultiModalStepOutput(
             velocity=LatentState(
                 {"video": video_out, "audio": audio_out},
@@ -425,12 +423,9 @@ class _MultiModalITDMAdapter(BaseAdapter):
         )
 
 
-@pytest.mark.parametrize("velocity_direction", ["noise", "data"])
-def test_multimodal_itdm_loss_respects_active_masks_equal_modalities_and_direction(
-    velocity_direction,
-):
-    """Joint AV iTDM handles StructuredTrajectory, active_masks, data-ward velocity and kwargs."""
-    adapter = _MultiModalITDMAdapter(velocity_direction=velocity_direction)
+def test_multimodal_itdm_loss_respects_active_masks_and_equal_modalities():
+    """Joint AV iTDM handles StructuredTrajectory, active_masks, canonical velocity and kwargs."""
+    adapter = _MultiModalITDMAdapter()
     trainer = object.__new__(itdm.ITDMTrainer)
     trainer.adapter = adapter
     trainer.accelerator = SimpleNamespace(
@@ -528,24 +523,7 @@ def test_multimodal_itdm_loss_respects_active_masks_equal_modalities_and_directi
     assert ref_metric == pytest.approx(expected_ref_mse)
 
     # 4. Both video and audio weights receive non-trivial, equal-weighted gradients regardless of
-    # the 16x token count ratio and regardless of noise-ward vs data-ward velocity direction.
+    # the 16x token count ratio.
     gv = adapter.weights["generator"]["video"].grad.item()
     ga = adapter.weights["generator"]["audio"].grad.item()
     assert abs(gv) > 1e-3 and abs(ga) > 1e-3
-
-    # Verify noise-ward and data-ward produce identical scalar losses and identical gradients!
-    if velocity_direction == "noise":
-        test_multimodal_itdm_loss_respects_active_masks_equal_modalities_and_direction._ref = (
-            fake_loss.item(),
-            gen_loss.item(),
-            gv,
-            ga,
-        )
-    else:
-        ref_fake, ref_gen, ref_gv, ref_ga = (
-            test_multimodal_itdm_loss_respects_active_masks_equal_modalities_and_direction._ref
-        )
-        torch.testing.assert_close(torch.tensor(fake_loss.item()), torch.tensor(ref_fake))
-        torch.testing.assert_close(torch.tensor(gen_loss.item()), torch.tensor(ref_gen))
-        torch.testing.assert_close(torch.tensor(gv), torch.tensor(ref_gv))
-        torch.testing.assert_close(torch.tensor(ga), torch.tensor(ref_ga))

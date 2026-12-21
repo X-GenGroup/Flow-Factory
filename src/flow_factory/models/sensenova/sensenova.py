@@ -446,7 +446,6 @@ class SenseNovaAdapter(BaseAdapter):
         "",
         ("llm_config.num_attention_heads", "llm_config.num_key_value_heads"),
     )
-    flow_velocity_direction: ClassVar[Literal["noise", "data"]] = "noise"
     pipeline_io_contract = image_output_contract(
         negative_prompt=NegativePromptPolicy.UNSUPPORTED,
         input_image_min_count=0,

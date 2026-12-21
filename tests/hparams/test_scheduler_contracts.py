@@ -248,11 +248,8 @@ def test_custom_adapter_and_custom_solver_compose_without_args_edits():
         is_markov_single_step=True,
     )
 
-    class _RestrictedAdapter(BaseAdapter):
-        supported_scheduler_solvers = frozenset({"pipeline"})
-
     class _CustomAdapter(BaseAdapter):
-        supported_scheduler_solvers = frozenset({"pipeline", "test_custom_ode"})
+        pass
 
     class _CustomScheduler(FlowMatchEulerDiscreteSDEScheduler):
         capabilities = custom_caps
@@ -266,7 +263,6 @@ def test_custom_adapter_and_custom_solver_compose_without_args_edits():
         sa = SchedulerArguments(solver="test_custom_ode", dynamics_type="ODE")
         assert get_solver_capabilities("test_custom_ode") == custom_caps
         validate_adapter_scheduler_solver(_CustomAdapter, "test_custom_ode")
-        # Unrestricted adapters (supported_scheduler_solvers=None) also admit custom solvers.
         validate_adapter_scheduler_solver(SD3_5Adapter, "test_custom_ode", model_type="sd3-5")
         loaded = load_scheduler(object(), sa)
         assert isinstance(loaded, _CustomScheduler)
@@ -277,10 +273,6 @@ def test_custom_adapter_and_custom_solver_compose_without_args_edits():
             ),
             algorithm_name="CustomEulerAlgo",
         )
-        with pytest.raises(ValueError, match="does not support scheduler.solver='test_custom_ode'"):
-            validate_adapter_scheduler_solver(
-                _RestrictedAdapter, "test_custom_ode", model_type="restricted"
-            )
     finally:
         from flow_factory.contracts import scheduler as sched_contract
         from flow_factory.scheduler import registry as sched_registry
@@ -289,9 +281,8 @@ def test_custom_adapter_and_custom_solver_compose_without_args_edits():
         sched_registry._SOLVER_FACTORY_REGISTRY.pop("test_custom_ode", None)
 
 
-def test_dpmpp_2m_compatibility_is_governed_by_flow_velocity_direction():
-    noise_models = []
-    data_models = []
+def test_all_registered_adapters_follow_canonical_velocity_and_admit_dpmpp_2m():
+    admitted = []
     for model_type in sorted(list_registered_models()):
         try:
             adapter_cls = get_model_adapter_class(model_type)
@@ -299,17 +290,21 @@ def test_dpmpp_2m_compatibility_is_governed_by_flow_velocity_direction():
             if "flash-attn" in str(exc):
                 continue
             raise
+        assert not hasattr(adapter_cls, "flow_velocity_direction")
+        assert not hasattr(adapter_cls, "supported_scheduler_solvers")
         validate_adapter_scheduler_solver(adapter_cls, "pipeline", model_type=model_type)
-        if adapter_cls.flow_velocity_direction == "noise":
-            validate_adapter_scheduler_solver(adapter_cls, "dpmpp_2m", model_type=model_type)
-            noise_models.append(model_type)
-        else:
-            assert adapter_cls.flow_velocity_direction == "data"
-            with pytest.raises(ValueError, match="flow_velocity_direction='noise'"):
-                validate_adapter_scheduler_solver(adapter_cls, "dpmpp_2m", model_type=model_type)
-            data_models.append(model_type)
-    assert {"sd3-5", "flux1", "wan2_t2v", "qwen-image", "z-image"} <= set(noise_models)
-    assert {"minimax-h3-t2va", "minimax-h3-fl2va", "minimax-h3-ref2va"} <= set(data_models)
+        validate_adapter_scheduler_solver(adapter_cls, "dpmpp_2m", model_type=model_type)
+        admitted.append(model_type)
+    assert {
+        "sd3-5",
+        "flux1",
+        "wan2_t2v",
+        "qwen-image",
+        "z-image",
+        "minimax-h3-t2va",
+        "minimax-h3-fl2va",
+        "minimax-h3-ref2va",
+    } <= set(admitted)
 
 
 def test_realized_scheduler_group_enforces_capabilities_without_class_allowlist():
@@ -365,3 +360,37 @@ def test_scheduler_requirement_and_capability_invariants_fail_fast():
         SchedulerRequirement(require_stochastic=True, require_ode=True)
     with pytest.raises(ValueError, match="Unknown scheduler.solver"):
         SchedulerArguments(solver="nonexistent_solver", dynamics_type="ODE")
+
+
+def test_repo_check_rejects_reintroducing_velocity_direction_or_solver_allowlist(tmp_path):
+    import ast
+    import sys
+    from pathlib import Path
+
+    scripts_dir = str(Path(__file__).resolve().parents[2] / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from repo_checks.core import Finding, Repository
+    from repo_checks.registries import _check_canonical_velocity_convention
+
+    src_dir = tmp_path / "src" / "flow_factory" / "models"
+    src_dir.mkdir(parents=True)
+    bad_rel = "src/flow_factory/models/bad_adapter.py"
+    bad_src = (
+        "class BadAdapter:\n"
+        "    flow_velocity_direction = 'data'\n"
+        "    supported_scheduler_solvers = frozenset({'pipeline'})\n"
+    )
+    (tmp_path / bad_rel).write_text(bad_src)
+    repo = object.__new__(Repository)
+    repo.root = tmp_path
+    repo.paths = frozenset({bad_rel})
+    repo._text = {bad_rel: bad_src}
+    repo._trees = {bad_rel: ast.parse(bad_src, filename=bad_rel)}
+    repo.bytes_read = len(bad_src)
+    repo.findings = []
+    repo.unverified = set()
+    _check_canonical_velocity_convention(repo)
+    assert any(
+        isinstance(f, Finding) and f.rule == "canonical-velocity-convention" for f in repo.findings
+    )

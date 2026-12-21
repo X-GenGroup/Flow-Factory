@@ -550,7 +550,8 @@ eval:
 ```
 
 H3 keeps separate video and audio trajectories. Video uses shift 12, audio uses shift 3, and the
-model predicts data-ward velocity. `num_inference_steps=N` means N transitions and N + 1 states.
+adapter normalizes H3's upstream data-ward prediction to canonical velocity (`noise - clean`) at the
+transformer boundary. `num_inference_steps=N` means N transitions and N + 1 states.
 
 MiniMax H3 accepts 5–15 seconds at 24 fps. `num_frames` is rounded up to
 `17*n+5`, so 124 is the smallest explicit frame count that satisfies both the

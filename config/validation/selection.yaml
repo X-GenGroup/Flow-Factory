@@ -9,6 +9,19 @@ static_paths:
   - .dockerignore
   - assets/**
 owners:
+  - paths:
+    - src/flow_factory/models/trajectory_bridge/noising.py
+    - src/flow_factory/scheduler/minimax_h3.py
+    - tests/docs/test_minimax_h3_docs.py
+    - tests/models/minimax_h3/test_common.py
+    - tests/models/minimax_h3/test_review_fixes.py
+    - tests/models/trajectory/test_forward_process_hooks.py
+    - tests/scheduler/minimax_h3/test_scheduler_review.py
+    requires:
+    - trajectory.canonical_velocity_contracts
+    - model.minimax_h3.cp_contracts
+    - algorithm.art.av_stream
+    reason: Canonical noise-ward velocity normalization, forward noising, clean-state projection, and MiniMax H3 scheduler transition math share the canonical velocity contract and H3/ART verification routes.
   - paths: [src/flow_factory/data_utils/offline_conditions.py]
     requires: [sft.dropout.core_contracts, algorithm.offline_dpo.contracts, algorithm.offline_dpo.raw_cache, sft.dropout.klein_fsdp2]
     reason: The shared raw encoder feeds both demonstration and preference loaders; new unclassified owners retain both training witnesses.

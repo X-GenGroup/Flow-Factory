@@ -38,8 +38,11 @@ and lets that boundary stay strict.
 - Rollout is structured-only with separate video and audio states.
 - Authoritative scheduler/component order is `("video", "audio")`.
 - Video uses shift 12; audio uses shift 3.
-- Model output is data-ward velocity. Adapters declare `flow_velocity_direction="data"` so both
-  scheduler conversion and trainer `x0` projection use the correct sign.
+- Upstream H3 weights predict data-ward velocity (`clean - noise`); `run_h3_joint_transformer()`
+  negates target outputs at the adapter boundary to Flow-Factory's canonical noise-ward velocity
+  (`noise - clean`) so all schedulers (including `dpmpp_2m`), forward-process targets, and trainer
+  `x0` projections operate under one universal sign convention while saved checkpoints stay 100%
+  compatible with upstream Diffusers weights.
 - `num_inference_steps=N` means N transitions and N + 1 state coordinates.
 
 ## Diffusers cache contract

@@ -611,7 +611,7 @@ cases:
   - src/flow_factory/hparams/training_args/itdm.py
   command: [python3, -m, pytest, -q, tests/distributed/test_itdm_models.py]
   fixture: Native tiny LTX-2 I2AV (LoRA, masked multi-guidance AV), MiniMax-H3 T2VA (full,
-    data-ward AV), FLUX.1 (LoRA, CPS stochastic rollout), and Wan2.1 T2V (full, 5D FSDP2 CP2).
+    boundary-normalized AV), FLUX.1 (LoRA, CPS stochastic rollout), and Wan2.1 T2V (full, 5D FSDP2 CP2).
   fixture_kind: model_structure
   qa: Q2
   backend: fsdp2
@@ -619,7 +619,7 @@ cases:
   oracle:
     kind: numerical
     reward: varying
-    description: Verify multi-modal AV masking, data-ward velocities, full/LoRA role seeding,
+    description: Verify multi-modal AV masking, boundary-normalized canonical velocities, full/LoRA role seeding,
       stochastic rollout compatibility, drained checkpoint resume, and FSDP2 CP1 vs CP2 parity
       for model-agnostic iTDM across image, video, and joint audio-video adapters.
   artifacts:
@@ -13016,7 +13016,7 @@ cases:
     kind: numerical
     reward: varying
     description: Real first/last frames or ordered image/audio/video references, independent shift12/shift3
-      clocks and joint target-only AV likelihood/data-ward derivative oracle, finite varying video reward,
+      clocks and joint target-only AV likelihood/canonical-velocity derivative oracle, finite varying video reward,
       native AV eval, ordered overlap, Adam/clipping/EMA, exact loaded checkpoint/work identity and tolerance-checked
       BF16 continuation.
   artifacts:
@@ -13092,7 +13092,7 @@ cases:
     kind: numerical
     reward: varying
     description: Real first/last frames or ordered image/audio/video references, independent shift12/shift3
-      clocks and joint target-only AV likelihood/data-ward derivative oracle, finite varying video reward,
+      clocks and joint target-only AV likelihood/canonical-velocity derivative oracle, finite varying video reward,
       native AV eval, ordered overlap, Adam/clipping/EMA, exact loaded checkpoint/work identity and tolerance-checked
       BF16 continuation.
   artifacts:
@@ -19760,5 +19760,55 @@ cases:
   resources:
     gpus: 2
     packages: [pytest, torch, accelerate, diffusers, transformers, peft, numpy, tokenizers, Pillow]
+    environment: {OMP_NUM_THREADS: '1', TOKENIZERS_PARALLELISM: 'false'}
+    model_paths: []
+- id: canonical-flow-velocity-contracts
+  covers: [trajectory.canonical_velocity_contracts]
+  facets: [model_adapter, trajectory, parity]
+  owners:
+  - src/flow_factory/models/trajectory_bridge/noising.py
+  - src/flow_factory/scheduler/minimax_h3.py
+  - tests/docs/test_minimax_h3_docs.py
+  - tests/models/minimax_h3/test_common.py
+  - tests/models/minimax_h3/test_review_fixes.py
+  - tests/models/trajectory/test_forward_process_hooks.py
+  - tests/scheduler/minimax_h3/test_scheduler_review.py
+  command:
+  - python3
+  - -m
+  - pytest
+  - -q
+  - tests/models/trajectory/test_forward_process_hooks.py
+  - tests/scheduler/minimax_h3/test_scheduler.py
+  - tests/scheduler/minimax_h3/test_scheduler_review.py
+  - tests/models/minimax_h3/test_common.py
+  - tests/models/minimax_h3/test_modular_core.py
+  - tests/models/minimax_h3/test_review_fixes.py
+  - tests/docs/test_minimax_h3_docs.py
+  - tests/hparams/test_scheduler_contracts.py
+  fixture: Canonical noise-ward velocity contracts across trajectory bridge noising/projection, MiniMax H3 boundary negation and SDE/ODE scheduler oracles, and repository AST guard.
+  fixture_kind: synthetic
+  qa: Q0
+  backend: cpu
+  topology: {nodes: 1, ranks_per_node: 1, dp_replicate: 1, dp_shard: 1, tp: 1, cp: 1, ep: 1}
+  oracle:
+    kind: assertions
+    reward: none
+    description: Verify canonical noise-ward velocity targets, x0 projection, MiniMax H3 boundary negation, upstream ODE bit-parity, dpmpp_2m compatibility across all 19 adapters, and AST static guard.
+  artifacts:
+  - scripts/repo_checks/core.py
+  - scripts/repo_checks/registries.py
+  - tests/docs/test_minimax_h3_docs.py
+  - tests/hparams/test_scheduler_contracts.py
+  - tests/models/minimax_h3/test_common.py
+  - tests/models/minimax_h3/test_modular_core.py
+  - tests/models/minimax_h3/test_review_fixes.py
+  - tests/models/trajectory/test_forward_process_hooks.py
+  - tests/scheduler/minimax_h3/test_scheduler.py
+  - tests/scheduler/minimax_h3/test_scheduler_review.py
+  cost_seconds: 25
+  resources:
+    gpus: 0
+    packages: [pytest, torch, accelerate, diffusers, transformers, peft, numpy, Pillow]
     environment: {OMP_NUM_THREADS: '1', TOKENIZERS_PARALLELISM: 'false'}
     model_paths: []

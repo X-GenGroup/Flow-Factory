@@ -454,18 +454,11 @@ class TDMTrainer(TDMTrajectoryRuntimeMixin, BaseTrainer):
             projection_times,
             velocity,
         )
-        direction = self.adapter.flow_velocity_direction
-        if direction not in ("noise", "data"):
-            raise ValueError(
-                "TDM expected adapter.flow_velocity_direction in ('noise', 'data'), "
-                f"received {direction!r}"
-            )
-        sign = 1.0 if direction == "noise" else -1.0
         model_noise = LatentState(
             {
                 name: (
                     clean_state.components[name].to(torch.float32)
-                    + sign * velocity.components[name].to(torch.float32)
+                    + velocity.components[name].to(torch.float32)
                 ).detach()
                 for name in self.adapter.trajectory_component_order
             },
