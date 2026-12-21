@@ -29,10 +29,11 @@ Separates three orthogonal compatibility axes:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Dict, Iterable, Mapping
+from typing import Any, Dict, Iterable, Literal, Mapping
 
 STOCHASTIC_DYNAMICS_TYPES: tuple[str, ...] = ("Flow-SDE", "Dance-SDE", "CPS")
 VALID_DYNAMICS_TYPES: tuple[str, ...] = (*STOCHASTIC_DYNAMICS_TYPES, "ODE")
+VALID_VELOCITY_DIRECTIONS: tuple[str, ...] = ("noise", "data")
 
 
 def _require_bool(value: object, field_name: str) -> None:
@@ -49,6 +50,7 @@ class SolverCapabilities:
     supports_step_replay: bool
     is_first_order_euler: bool
     is_markov_single_step: bool
+    required_velocity_direction: Literal["noise", "data"] | None = None
 
     def __post_init__(self) -> None:
         _require_bool(self.supports_stochastic, "supports_stochastic")
@@ -56,6 +58,14 @@ class SolverCapabilities:
         _require_bool(self.supports_step_replay, "supports_step_replay")
         _require_bool(self.is_first_order_euler, "is_first_order_euler")
         _require_bool(self.is_markov_single_step, "is_markov_single_step")
+        if (
+            self.required_velocity_direction is not None
+            and self.required_velocity_direction not in VALID_VELOCITY_DIRECTIONS
+        ):
+            raise ValueError(
+                "required_velocity_direction must be None or one of "
+                f"{VALID_VELOCITY_DIRECTIONS}, got {self.required_velocity_direction!r}"
+            )
         if self.supports_transition_log_prob and not self.supports_stochastic:
             raise ValueError("supports_transition_log_prob=True requires supports_stochastic=True")
 
@@ -66,6 +76,7 @@ PIPELINE_SOLVER_CAPABILITIES = SolverCapabilities(
     supports_step_replay=True,
     is_first_order_euler=True,
     is_markov_single_step=True,
+    required_velocity_direction=None,
 )
 
 DPMPP_2M_SOLVER_CAPABILITIES = SolverCapabilities(
@@ -74,6 +85,7 @@ DPMPP_2M_SOLVER_CAPABILITIES = SolverCapabilities(
     supports_step_replay=False,
     is_first_order_euler=False,
     is_markov_single_step=False,
+    required_velocity_direction="noise",
 )
 
 _SOLVER_CAPABILITIES: Dict[str, SolverCapabilities] = {
@@ -216,16 +228,27 @@ def validate_adapter_scheduler_solver(
     *,
     model_type: str | None = None,
 ) -> None:
-    """Validate that ``adapter_cls`` declares support for ``solver``."""
-    get_solver_capabilities(solver)
+    """Validate mathematical compatibility between ``adapter_cls`` and ``solver``."""
+    capabilities = get_solver_capabilities(solver)
+    label = model_type if model_type is not None else adapter_cls.__name__
+    required_dir = capabilities.required_velocity_direction
+    if required_dir is not None:
+        actual_dir = getattr(adapter_cls, "flow_velocity_direction", "noise")
+        if actual_dir != required_dir:
+            raise ValueError(
+                f"scheduler.solver={solver!r} requires flow_velocity_direction={required_dir!r}, "
+                f"but model {label!r} ({adapter_cls.__name__}) uses "
+                f"flow_velocity_direction={actual_dir!r}"
+            )
     supported = getattr(adapter_cls, "supported_scheduler_solvers", None)
+    if supported is None:
+        return
     if not isinstance(supported, (set, frozenset, tuple, list)) or not supported:
         raise TypeError(
-            f"{adapter_cls.__name__}.supported_scheduler_solvers must be a non-empty collection "
-            f"of solver names, got {type(supported).__name__}: {supported!r}"
+            f"{adapter_cls.__name__}.supported_scheduler_solvers must be None or a non-empty "
+            f"collection of solver names, got {type(supported).__name__}: {supported!r}"
         )
     if solver not in supported:
-        label = model_type if model_type is not None else adapter_cls.__name__
         raise ValueError(
             f"Model {label!r} ({adapter_cls.__name__}) does not support "
             f"scheduler.solver={solver!r}; supported_scheduler_solvers={sorted(supported)}"

@@ -63,6 +63,23 @@ class BaseRewardModel(ABC):
     )
     supports_fsdp2_sharded_execution: bool = False
 
+    def shard_fsdp2(self, mesh: Any) -> None:
+        """Apply FSDP2 sharding to this frozen reward model on ``mesh``.
+
+        Subclasses whose top-level model carries replicated scalars or multiple
+        independent towers (e.g. CLIP in ``PickScoreRewardModel``) override this
+        hook so sharding strategy lives with the reward rather than a central switch.
+        """
+        if not self.supports_fsdp2_sharded_execution:
+            raise ValueError(
+                f"{type(self).__name__} does not declare supports_fsdp2_sharded_execution=True"
+            )
+        if self.model is None:
+            raise ValueError(f"{type(self).__name__} has model=None and cannot be FSDP2-sharded")
+        from ..models.auxiliary_fsdp import shard_frozen_module
+
+        shard_frozen_module(self.model, mesh)
+
     def __init__(self, config: RewardArguments, accelerator: Accelerator):
         self.accelerator = accelerator
         self.config = config

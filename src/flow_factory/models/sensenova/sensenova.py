@@ -38,6 +38,7 @@ from ...samples import I2ISample, LatentState, StackedSampleBatch, T2ISample
 from ...scheduler import (
     FlowMatchEulerDiscreteSDEScheduler,
     FlowMatchEulerDiscreteSDESchedulerOutput,
+    SDESchedulerMixin,
 )
 from ...scheduler.sde_noise import bind_sde_sample
 from ...utils.image import MultiImageBatch, is_multi_image_batch, standardize_image_batch
@@ -475,13 +476,17 @@ class SenseNovaAdapter(BaseAdapter):
         pipeline = self.load_pipeline()
         return PseudoPipelineRuntime(pipeline, {"transformer": pipeline.transformer})
 
-    def load_scheduler(self) -> FlowMatchEulerDiscreteSDEScheduler:
-        """Create Flow-Factory's SDE scheduler for the native clean-noise flow."""
-        scheduler_kwargs = {"num_train_timesteps": 1000, "shift": 1.0}
+    def load_scheduler(self) -> SDESchedulerMixin:
+        """Create Flow-Factory's configured scheduler for the native clean-noise flow."""
+        from diffusers import FlowMatchEulerDiscreteScheduler
+
+        from ...scheduler import load_scheduler as _load_scheduler
+
+        base = FlowMatchEulerDiscreteScheduler(num_train_timesteps=1000, shift=1.0)
         scheduler_args = getattr(self.config, "scheduler_args", None)
-        if scheduler_args:
-            scheduler_kwargs.update(scheduler_args.to_dict())
-        return FlowMatchEulerDiscreteSDEScheduler(**scheduler_kwargs)
+        if scheduler_args is None:
+            return FlowMatchEulerDiscreteSDEScheduler(num_train_timesteps=1000, shift=1.0)
+        return _load_scheduler(pipeline_scheduler=base, scheduler_args=scheduler_args)
 
     @property
     def default_target_modules(self) -> List[str]:

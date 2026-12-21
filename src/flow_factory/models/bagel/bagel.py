@@ -76,6 +76,7 @@ from ...hparams import Arguments
 from ...samples import I2ISample, LatentState, StackedSampleBatch, T2ISample
 from ...scheduler import (
     FlowMatchEulerDiscreteSDEScheduler,
+    SDESchedulerMixin,
     SDESchedulerOutput,
 )
 from ...utils.base import move_tensors_to_device
@@ -610,21 +611,17 @@ class BagelAdapter(BaseAdapter):
 
     # ======================== Scheduler ========================
 
-    def load_scheduler(self) -> FlowMatchEulerDiscreteSDEScheduler:
-        """Create a FlowMatchEulerDiscreteSDEScheduler for Bagel.
+    def load_scheduler(self) -> SDESchedulerMixin:
+        """Create the configured SDE/ODE flow scheduler for Bagel (shift=3.0)."""
+        from diffusers import FlowMatchEulerDiscreteScheduler
 
-        Bagel uses flow matching with a shifted timestep schedule:
-            t_shifted = shift * t / (1 + (shift - 1) * t)
-        The scheduler operates in [0, 1000] units; the adapter handles
-        conversion to/from Bagel's native [0, 1] sigma space.
-        """
-        scheduler_kwargs = {"num_train_timesteps": 1000, "shift": 3.0}
-        if hasattr(self.config, "scheduler_args") and self.config.scheduler_args:
-            scheduler_kwargs.update(self.config.scheduler_args.to_dict())
+        from ...scheduler import load_scheduler as _load_scheduler
 
-        scheduler = FlowMatchEulerDiscreteSDEScheduler(**scheduler_kwargs)
-
-        return scheduler
+        base = FlowMatchEulerDiscreteScheduler(num_train_timesteps=1000, shift=3.0)
+        scheduler_args = getattr(self.config, "scheduler_args", None)
+        if scheduler_args is None:
+            return FlowMatchEulerDiscreteSDEScheduler(num_train_timesteps=1000, shift=3.0)
+        return _load_scheduler(pipeline_scheduler=base, scheduler_args=scheduler_args)
 
     # ======================== Module Management ========================
 

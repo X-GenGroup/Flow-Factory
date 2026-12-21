@@ -214,3 +214,137 @@ def test_sharded_reward_cannot_share_eval_identity(monkeypatch):
     accelerator = SimpleNamespace(is_fsdp2=True, process_index=0, device=torch.device("cpu"))
     with pytest.raises(ValueError, match="shares its sharded scorer with evaluation"):
         validate_component_execution(config, config.component_execution_args, accelerator)
+
+
+def test_prepare_reward_gradient_auxiliaries_dispatches_reward_hook_and_optional_decode(
+    monkeypatch,
+):
+    from flow_factory.models import auxiliary_fsdp
+
+    sharded_calls = []
+
+    def fake_shard_frozen(module, mesh, *, methods=(), offload=False):
+        sharded_calls.append((module, mesh, methods, offload))
+
+    class _CustomReward:
+        supports_fsdp2_sharded_execution = True
+
+        def __init__(self):
+            self.model = torch.nn.Linear(2, 2).eval().requires_grad_(False)
+            self.sharded_with = []
+
+        def shard_fsdp2(self, mesh):
+            self.sharded_with.append(mesh)
+
+    class _VaeWithDecode(torch.nn.Module):
+        def decode(self, x):
+            return x
+
+    vocoder = torch.nn.Linear(2, 2).eval().requires_grad_(False)
+    vae = _VaeWithDecode().eval().requires_grad_(False)
+    custom_reward = _CustomReward()
+    execution = ComponentExecution(
+        ComponentExecutionPolicy(placement="fsdp2", shard_group="data"),
+        OptimizationGradients.INPUT,
+    )
+    overrides = {}
+    adapter = SimpleNamespace(
+        component_execution_plan=ComponentExecutionPlan(
+            {"vae": execution, "vocoder": execution}, {("custom",): execution}
+        ),
+        _require_component=lambda name: {"vae": vae, "vocoder": vocoder}[name],
+        set_component=overrides.__setitem__,
+    )
+    cfg = SimpleNamespace(get_identity_key=lambda: ("custom",))
+    trainer = SimpleNamespace(
+        adapter=adapter,
+        accelerator=SimpleNamespace(device=torch.device("cpu")),
+        reward_models={"custom": custom_reward},
+        reward_loader=SimpleNamespace(get_reward_configs=lambda _: {"custom": cfg}),
+    )
+    fake_mesh = object()
+    monkeypatch.setattr(auxiliary_fsdp, "data_mesh", lambda _: fake_mesh)
+    monkeypatch.setattr(auxiliary_fsdp, "shard_frozen_module", fake_shard_frozen)
+
+    prepared = prepare_reward_gradient_auxiliaries(trainer)
+    assert prepared == ("model.vae", "model.vocoder", "rewards.custom")
+    assert sharded_calls == [
+        (vae, fake_mesh, ("decode",), False),
+        (vocoder, fake_mesh, (), False),
+    ]
+    assert custom_reward.sharded_with == [fake_mesh]
+    assert overrides == {"vae": vae, "vocoder": vocoder}
+
+
+def test_base_trainer_init_dataloader_coordinates_sharded_preprocessing(monkeypatch):
+    from contextlib import contextmanager
+
+    from flow_factory.data_utils import loader as data_loader
+    from flow_factory.models import auxiliary_fsdp
+    from flow_factory.trainers import abc as trainers_abc
+    from flow_factory.trainers.abc import BaseTrainer
+
+    events = []
+
+    @contextmanager
+    def fake_coordinated(callback):
+        events.append("enter_coordinated")
+        callback()
+        try:
+            yield
+        finally:
+            events.append("exit_coordinated")
+
+    @contextmanager
+    def fake_deferred(_loader):
+        events.append("enter_deferred")
+        try:
+            yield
+        finally:
+            events.append("exit_deferred")
+
+    monkeypatch.setattr(data_loader, "coordinated_sharded_preprocessing", fake_coordinated)
+    monkeypatch.setattr(trainers_abc, "deferred_preprocessing_modules", fake_deferred)
+    monkeypatch.setattr(
+        auxiliary_fsdp,
+        "prepare_sharded_preprocessing",
+        lambda adapter, roots: events.append(("prepare", roots)),
+    )
+    monkeypatch.setattr(
+        trainers_abc,
+        "get_eval_dataloaders",
+        lambda **kwargs: (events.append("get_eval_dataloaders"), {"eval": "eval_dl"})[1],
+    )
+
+    execution = ComponentExecution(
+        ComponentExecutionPolicy(placement="fsdp2", shard_group="data"),
+        OptimizationGradients.NONE,
+    )
+    trainer = object.__new__(BaseTrainer)
+    trainer.config = SimpleNamespace(
+        data_args=SimpleNamespace(eval_datasets=[]),
+        training_args=SimpleNamespace(),
+    )
+    trainer.accelerator = SimpleNamespace(wait_for_everyone=lambda: events.append("barrier"))
+    trainer.adapter = SimpleNamespace(
+        component_execution_plan=ComponentExecutionPlan({"text_encoder": execution}, {}),
+        preprocessing_modules=["text_encoder"],
+        preprocess_func=lambda x: x,
+    )
+    trainer._build_train_dataloader = lambda: (
+        events.append("build_train_dataloader"),
+        ("train_dl", {"src": "train_dl"}),
+    )[1]
+
+    result = BaseTrainer._init_dataloader(trainer)
+    assert result == ("train_dl", {"eval": "eval_dl"})
+    assert events == [
+        "enter_coordinated",
+        ("prepare", ("text_encoder",)),
+        "enter_deferred",
+        "build_train_dataloader",
+        "get_eval_dataloaders",
+        "exit_deferred",
+        "exit_coordinated",
+        "barrier",
+    ]

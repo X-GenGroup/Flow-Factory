@@ -56,10 +56,11 @@ def _build_pipeline_scheduler(pipeline_scheduler: Any, scheduler_args: Any) -> S
 
 
 def _build_dpmpp_2m_scheduler(pipeline_scheduler: Any, scheduler_args: Any) -> SDESchedulerMixin:
-    del pipeline_scheduler
     from .dpmpp_multistep import FlowDPMpp2MScheduler
 
-    return FlowDPMpp2MScheduler(
+    pipeline_config = dict(getattr(pipeline_scheduler, "config", {}) or {})
+    return FlowDPMpp2MScheduler.from_pipeline_config(
+        pipeline_config,
         seed=scheduler_args.seed,
         replay_steps=scheduler_args.replay_steps,
     )
