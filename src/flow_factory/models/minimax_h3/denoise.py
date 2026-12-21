@@ -57,7 +57,9 @@ def run_h3_joint_transformer(
         workflow: Workflow identifier used in diagnostics.
 
     Returns:
-        Generated target-only video/audio data-ward velocities.
+        Generated target-only video/audio canonical noise-ward velocities
+        (``noise - clean``), negated from upstream H3's data-ward output at the
+        adapter boundary so saved weights stay 100% upstream-compatible.
     """
     validate_target_state(target_state)
     batch_size = target_state.components["video"].shape[0]
@@ -150,8 +152,8 @@ def run_h3_joint_transformer(
         )
     return LatentState(
         {
-            "video": video_output[:, condition_prefixes["video"].shape[1] :],
-            "audio": audio_output[:, condition_prefixes["audio"].shape[1] :],
+            "video": -video_output[:, condition_prefixes["video"].shape[1] :],
+            "audio": -audio_output[:, condition_prefixes["audio"].shape[1] :],
         }
     )
 
@@ -173,7 +175,7 @@ def step_h3_components(
 
     Args:
         state: Current target-only component state.
-        velocity: Target-only predicted data-ward velocities.
+        velocity: Target-only canonical noise-ward velocities (``noise - clean``).
         times: Current and next component coordinates.
         video_scheduler: Resolved video scheduler.
         audio_scheduler: Resolved audio scheduler.

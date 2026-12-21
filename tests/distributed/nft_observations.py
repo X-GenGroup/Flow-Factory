@@ -76,7 +76,6 @@ def observe_objectives(trainer):
             "old": cpu(old.components),
             "noise": cpu(noised.noise.components),
             "masks": cpu(noised.state.active_masks or {}),
-            "velocity_direction": trainer.adapter.flow_velocity_direction,
             "advantage": cpu(current["batch"]["advantage"]),
             "adv_clip_range": args.adv_clip_range,
             "nft_beta": trainer.nft_beta,

@@ -99,7 +99,7 @@ def test_dataset_guide_owns_h3_model_constraints() -> None:
         "separate video and audio trajectories",
         "shift 12",
         "shift 3",
-        "data-ward velocity",
+        "canonical velocity (`noise - clean`)",
         "N transitions",
         "N + 1 states",
         "17*n+5",

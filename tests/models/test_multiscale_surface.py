@@ -346,7 +346,6 @@ def test_six_representative_surfaces_transform_context_and_progressive_sampling(
 
     flux_stub = SimpleNamespace(
         device=torch.device("cpu"),
-        flow_velocity_direction="noise",
         offline_training_forward_overrides={},
         multiscale_surface=Flux1Adapter.multiscale_surface,
         pipeline=SimpleNamespace(
@@ -484,7 +483,6 @@ def test_six_representative_surfaces_transform_context_and_progressive_sampling(
     )
     ltx_stub = SimpleNamespace(
         device=torch.device("cpu"),
-        flow_velocity_direction="noise",
         offline_training_forward_overrides={},
         multiscale_surface=ltx_indep_surface,
         pipeline=SimpleNamespace(
@@ -667,7 +665,6 @@ def test_progressive_sampling_preserves_initial_noise_variance_broadcast_cond_an
 
     wan_stub = SimpleNamespace(
         device=torch.device("cpu"),
-        flow_velocity_direction="noise",
         offline_training_forward_overrides={},
         multiscale_surface=Wan2_I2V_Adapter.multiscale_surface,
         pipeline=SimpleNamespace(
@@ -760,7 +757,6 @@ def test_progressive_sampling_preserves_initial_noise_variance_broadcast_cond_an
     )
     ltx_stub = SimpleNamespace(
         device=torch.device("cpu"),
-        flow_velocity_direction="noise",
         offline_training_forward_overrides={},
         multiscale_surface=ltx_indep,
         pipeline=SimpleNamespace(

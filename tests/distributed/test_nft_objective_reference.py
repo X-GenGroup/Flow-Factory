@@ -226,7 +226,6 @@ def test_each_component_owns_its_detached_normalization_and_active_mask():
         "new": new,
         "old": old,
         "masks": masks,
-        "velocity_direction": "noise",
         "advantage": torch.tensor([3.0], dtype=torch.float64),
         "adv_clip_range": (-5.0, 5.0),
         "nft_beta": 0.4,

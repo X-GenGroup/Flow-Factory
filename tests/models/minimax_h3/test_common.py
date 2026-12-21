@@ -86,7 +86,7 @@ def test_target_state_validation_requires_order_width_dtype_and_device() -> None
         )
 
 
-def test_forward_noising_uses_video_audio_draw_order_and_data_ward_sign() -> None:
+def test_forward_noising_uses_video_audio_draw_order_and_canonical_sign() -> None:
     state = _state(batch_size=1)
     sigmas = torch.tensor([0.25])
     times = build_training_component_times(sigmas * 1000, video_shift=1.0, audio_shift=1.0)
@@ -103,7 +103,7 @@ def test_forward_noising_uses_video_audio_draw_order_and_data_ward_sign() -> Non
         assert torch.equal(
             result.state.components[name], (1 - sigma) * clean + sigma * expected_noise
         )
-        assert torch.equal(result.target_velocity.components[name], clean - expected_noise)
+        assert torch.equal(result.target_velocity.components[name], expected_noise - clean)
 
 
 def test_forward_noising_accepts_one_ulp_timestep_sigma_rounding() -> None:

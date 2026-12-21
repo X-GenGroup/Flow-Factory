@@ -619,8 +619,56 @@ def test_transformer_uses_supplied_component_keeps_grad_and_slices_prefixes():
     assert transformer.calls[0]["hidden_states"].shape == (1, 3, 96)
     assert velocity.components["video"].shape == (1, 2, 96)
     assert velocity.components["audio"].shape == (1, 3, 32)
+    # Boundary negation turns upstream data-ward transformer outputs (+2.0) into canonical
+    # noise-ward velocity (-2.0) while preserving exact autograd flow to transformer weights.
+    assert torch.equal(
+        velocity.components["video"].detach(),
+        -transformer.calls[0]["hidden_states"][:, 1:] * transformer.weight.detach(),
+    )
+    assert torch.equal(
+        velocity.components["audio"].detach(),
+        -transformer.calls[0]["audio_hidden_states"][:, 2:] * transformer.weight.detach(),
+    )
     velocity.components["video"].sum().backward()
     assert transformer.weight.grad is not None
+
+
+def test_h3_build_scheduler_supports_dpmpp_2m_and_steps_components():
+    from flow_factory.hparams.scheduler_args import SchedulerArguments
+    from flow_factory.models.minimax_h3.denoise import step_h3_components
+    from flow_factory.models.minimax_h3.workflow import build_h3_scheduler
+    from flow_factory.scheduler.dpmpp_multistep import FlowDPMpp2MScheduler
+
+    sa = SchedulerArguments(solver="dpmpp_2m", dynamics_type="ODE")
+    video_sched = build_h3_scheduler(sa, shift=12.0)
+    audio_sched = build_h3_scheduler(sa, shift=3.0)
+    assert isinstance(video_sched, FlowDPMpp2MScheduler)
+    assert isinstance(audio_sched, FlowDPMpp2MScheduler)
+    assert video_sched.config.flow_shift == 12.0
+    assert audio_sched.config.flow_shift == 3.0
+    video_sched.set_timesteps(4, device="cpu")
+    audio_sched.set_timesteps(4, device="cpu")
+    state = _state()
+    vel = _state()
+    times = ComponentTimes(
+        timestep={"video": video_sched.timesteps[0:1], "audio": audio_sched.timesteps[0:1]},
+        next_timestep={"video": video_sched.timesteps[1:2], "audio": audio_sched.timesteps[1:2]},
+        sigma={"video": video_sched.sigmas[0:1], "audio": audio_sched.sigmas[0:1]},
+        next_sigma={"video": video_sched.sigmas[1:2], "audio": audio_sched.sigmas[1:2]},
+    )
+    out = step_h3_components(
+        state,
+        vel,
+        times,
+        video_sched,
+        audio_sched,
+        compute_log_prob=False,
+        return_kwargs=("next_latents", "velocity"),
+    )
+    assert out.next_state is not None
+    assert out.velocity is not None
+    assert torch.isfinite(out.next_state.components["video"]).all()
+    assert torch.isfinite(out.next_state.components["audio"]).all()
 
 
 def test_transformer_dispatches_through_real_prepared_component_proxy():

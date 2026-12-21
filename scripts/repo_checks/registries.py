@@ -215,6 +215,52 @@ def read_registry(repo: Repository, spec: Registry, symbols: Symbols) -> dict[st
     return values
 
 
+_FORBIDDEN_VELOCITY_ATTRS = frozenset({"flow_velocity_direction", "supported_scheduler_solvers"})
+
+
+def _check_canonical_velocity_convention(repo: Repository) -> None:
+    """Reject reintroduction of model-level velocity-direction or solver-allowlist attributes."""
+    for path in sorted(repo.paths):
+        if not path.startswith("src/flow_factory/") or not path.endswith(".py"):
+            continue
+        if not repo.exists(path):
+            continue
+        try:
+            tree = repo.tree(path)
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            attr: str | None = None
+            if isinstance(node, ast.Attribute) and node.attr in _FORBIDDEN_VELOCITY_ATTRS:
+                attr = node.attr
+            elif isinstance(node, ast.ClassDef):
+                for stmt in node.body:
+                    if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                        if stmt.target.id in _FORBIDDEN_VELOCITY_ATTRS:
+                            attr = stmt.target.id
+                            break
+                    elif isinstance(stmt, ast.Assign):
+                        for target in stmt.targets:
+                            if (
+                                isinstance(target, ast.Name)
+                                and target.id in _FORBIDDEN_VELOCITY_ATTRS
+                            ):
+                                attr = target.id
+                                break
+                        if attr is not None:
+                            break
+            if attr is not None:
+                repo.error(
+                    path,
+                    getattr(node, "lineno", 1),
+                    "canonical-velocity-convention",
+                    f"forbidden attribute {attr!r}: normalize upstream velocity to canonical "
+                    "noise-ward (v = noise - clean) at the adapter boundary instead of exposing "
+                    "velocity-direction or solver-allowlist flags "
+                    "(see .agents/knowledge/topics/adapter_conventions.md)",
+                )
+
+
 def check_registries(repo: Repository, specs: dict[str, Registry] = REGISTRIES) -> dict[str, dict]:
     symbols = Symbols(repo)
     tables = {}
@@ -233,6 +279,7 @@ def check_registries(repo: Repository, specs: dict[str, Registry] = REGISTRIES) 
                 "registry-parity",
                 f"trainer/training-argument keys differ: {sorted(difference)}",
             )
+    _check_canonical_velocity_convention(repo)
     return tables
 
 

@@ -23,7 +23,6 @@ import torch
 from ...contracts.reward_overlap import RANK_LOCAL_REWARD_OPTIMIZATION_OVERLAP
 from ...samples import BaseSample
 from ...samples.identity import GroupKey, sample_group_key
-from ...scheduler.minimax_h3 import MiniMaxH3SDEScheduler
 from ..abc import BaseTrainer
 from ..common.context_parallel import ContextParallelTrainingCapability
 from ..common.euler_reward import validate_euler_ode_schedulers
@@ -55,7 +54,6 @@ class DiffusionARTTrainer(BaseTrainer):
     """
 
     reward_optimization_overlap_contract = RANK_LOCAL_REWARD_OPTIMIZATION_OVERLAP
-    _art_velocity_sign = 1.0
     paradigm = "decoupled"
     context_parallel_training_capability: ClassVar[ContextParallelTrainingCapability] = (
         ContextParallelTrainingCapability()
@@ -64,12 +62,6 @@ class DiffusionARTTrainer(BaseTrainer):
     def _validate_paradigm_dynamics(self):
         """The trust metric is defined for this concrete Euler ODE convention."""
         validate_euler_ode_schedulers(self.adapter, algorithm_name="ART")
-
-        # Stored H3 velocity points toward data; normalize both policy and anchor
-        # to dx/dsigma before applying the shared loss and virtual transition metric.
-        self._art_velocity_sign = (
-            -1.0 if isinstance(self.adapter.scheduler, MiniMaxH3SDEScheduler) else 1.0
-        )
 
     def runtime_execution_identity_payload(self) -> dict:
         return {
@@ -189,5 +181,4 @@ class DiffusionARTTrainer(BaseTrainer):
             ),
             loss_info,
             metric_prefix="art",
-            velocity_sign=self._art_velocity_sign,
         )

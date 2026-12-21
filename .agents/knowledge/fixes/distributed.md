@@ -14,7 +14,7 @@
 - **Date**: 2026-08-11
 - **Symptom**: GRPO-Guard applied Flow-SDE `sqrt(-dt)` scaling to CPS, while NFT and OPD reconstructed H3 `x0` with the standard flow sign.
 - **Root Cause**: Trainer-local formulas assumed one dynamics type and one velocity direction.
-- **Fix**: Coupled trainers share a dynamics-aware transition-scale helper that rejects zero/non-finite variance, and `x0` projection routes through `adapter.project_velocity_to_clean_state()` using model-compute dtype.
+- **Fix**: Coupled trainers share a dynamics-aware transition-scale helper that rejects zero/non-finite variance; all adapters normalize velocity to canonical noise-ward (`noise - clean`) at their transformer boundary (removing model-level velocity-direction flags); and `x0` projection routes through `adapter.project_velocity_to_clean_state()` using model-compute dtype.
 - **Lesson**: Trainers should consume declared process semantics rather than infer them from historical single-model formulas.
 - **Related Constraint**: #7
 

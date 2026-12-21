@@ -43,8 +43,8 @@ error. A virtual Flow-SDE reference metric measures movement from the old veloci
 the trust-region mask but adds no noise to the actual ODE rollout. Large movements are masked
 only when the current descent direction continues outward; corrective movements remain active.
 Inactive/frozen latent coordinates do not contribute to direction normalization or loss.
-H3 stores data-ward velocity: ART converts both current velocity and saved anchor to
-`dx/dsigma` before this calculation; its native target is therefore `old + guidance`.
+All models — including MiniMax H3, whose adapter negates upstream data-ward transformer outputs at
+its boundary — expose canonical `dx/dsigma` (`noise - clean`) velocity to ART directly.
 
 The implementation uses a bounded scalar-reward recipe from the
 [pinned author code](https://github.com/vanzll/DiffusionART/tree/a676204fb48fd4711c8903a8e63573c22998bb96),

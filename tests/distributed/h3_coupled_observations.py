@@ -13,7 +13,7 @@
 # limitations under the License.
 
 
-"""Independent joint GRPO oracle at H3's independent video/audio clocks and data-ward velocity endpoints."""
+"""Independent joint GRPO oracle at H3's independent video/audio clocks and canonical velocities."""
 
 import math
 from contextlib import contextmanager
@@ -74,7 +74,7 @@ def objective_reference(row):
         std, dt, sigma = (item[key].double().reshape(shape) for key in ("std", "dt", "sigma"))
         coefficient = (-advantage * ratio * keep / batch).reshape(shape)
         mean_gradient = coefficient * (following - mean) / (total * std.square() * (-dt))
-        jacobian = -(1 + std.square() * (1 - sigma) / (2 * sigma)) * dt
+        jacobian = (1 + std.square() * (1 - sigma) / (2 * sigma)) * dt
         velocity_gradient = mean_gradient * jacobian
         result["components"][name] = {
             "mean_gradient": mean_gradient * normalization,

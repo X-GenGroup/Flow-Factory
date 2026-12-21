@@ -96,8 +96,8 @@ def build_pyramid_stage_training_batch(
       downsampled from fine noise, preserving unit isotropic variance at arbitrary
       rational ratios).
     - Couples start and end endpoints with the same noise ``z`` and computes the
-      exact piecewise straight-line ODE velocity ``(x_start - x_end) / (sigma_start - sigma_end)``
-      (negated when ``adapter.flow_velocity_direction == 'data'``).
+      exact piecewise straight-line canonical ODE velocity
+      ``(x_start - x_end) / (sigma_start - sigma_end)``.
     """
     surface = getattr(adapter, "multiscale_surface", None)
     if not isinstance(surface, MultiScaleSurface):
@@ -173,10 +173,9 @@ def build_pyramid_stage_training_batch(
 
     u = local_u.float().clamp(0.0, 1.0)
     sigma_spatial = warp_stage_sigma(sigma_start, sigma_end, u, time_shift=time_shift)
-    # Parameterize the straight-line segment linearly in sigma so exact constant velocity
-    # (x_start - x_end) / delta_sigma holds for any time_shift > 0.
+    # Parameterize the straight-line segment linearly in sigma so exact constant canonical
+    # velocity (x_start - x_end) / delta_sigma holds for any time_shift > 0.
     line_frac = ((sigma_start - sigma_spatial) / delta_sigma).clamp(0.0, 1.0)
-    velocity_sign = 1.0 if getattr(adapter, "flow_velocity_direction", "noise") == "noise" else -1.0
 
     noised_components: dict[str, torch.Tensor] = {}
     target_components: dict[str, torch.Tensor] = {}
@@ -201,7 +200,7 @@ def build_pyramid_stage_training_batch(
             s_ns = (1.0 - u_ns).clamp(1e-4, 1.0 - 1e-4)
             s_view = s_ns.reshape(view_shape)
             x_t = ((1.0 - s_view) * x0.float() + s_view * noise).to(x0.dtype)
-            v_target = (velocity_sign * (noise - x0.float())).to(x0.dtype)
+            v_target = (noise - x0.float()).to(x0.dtype)
             comp_sigma = s_ns
         else:
             x_blur = x0 if is_non_spatial else clean_start_k.components[comp]
@@ -212,7 +211,7 @@ def build_pyramid_stage_training_batch(
             x_end = (1.0 - sigma_end) * x0.float() + sigma_end * noise
             frac_view = line_frac.to(device=x0.device, dtype=torch.float32).reshape(view_shape)
             x_t = ((1.0 - frac_view) * x_start + frac_view * x_end).to(x0.dtype)
-            v_target = (velocity_sign * (x_start - x_end) / delta_sigma).to(x0.dtype)
+            v_target = ((x_start - x_end) / delta_sigma).to(x0.dtype)
             comp_sigma = sigma_spatial.to(device=x0.device, dtype=torch.float32)
 
         if clean_k.active_masks is not None and comp in clean_k.active_masks:

@@ -176,8 +176,10 @@ models, `lora`/`full`, `DDP`/`FSDP2`/`DeepSpeed ZeRO-1/2`, and `TP`/`SP`/`CP` by
   `adapter.trajectory_component_order` instead of hard-coding `"latent"`; broadcast per-sample
   scalars with `reshape(B, *([1] * (tensor.ndim - 1)))` to support 3D/4D/5D latents. Reduce losses
   with `adapter.reduce_component_latent_values` or `adapter.reduce_latent_values` passing
-  `state=...` so `active_masks` are respected. Respect `adapter.flow_velocity_direction` (`"noise"`
-  vs `"data"`) and `adapter.differentiable_decode_fields`/`differentiable_decode_modules`.
+  `state=...` so `active_masks` are respected. Rely on Flow-Factory's canonical noise-ward velocity
+  (`v = noise - clean`, enforced at every adapter boundary per `constraints.md #12c`), route `x0`
+  projections through `adapter.project_velocity_to_clean_state()` for dtype/mask consistency, and
+  respect `adapter.differentiable_decode_fields`/`differentiable_decode_modules`.
 - **Finetune & Backends**: Pass model conditioning through `replay_forward_kwargs` /
   `training_forward_kwargs` and `adapter.offline_training_forward_overrides`; wrap multi-pass
   guidance forwards with `composed_forward` under DDP; do not eagerly read lazy checkpoint-backed

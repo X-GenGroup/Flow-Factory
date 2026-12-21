@@ -193,11 +193,10 @@ def velocity_to_x0(
     velocity: LatentState,
     sigma: Mapping[str, torch.Tensor] | LatentState,
 ) -> LatentState:
-    """Clean-state estimate under the noise-ward convention: ``x0 = x_t - σ v``.
+    """Clean-state estimate under Flow-Factory's canonical velocity convention: ``x0 = x_t - σ v``.
 
-    Trainers must use ``adapter.project_velocity_to_clean_state()`` so
-    data-ward adapters (MiniMax H3) project correctly. This helper is the
-    noise-ward math used by unit tests.
+    Trainers should still route through ``adapter.project_velocity_to_clean_state()``
+    so compute dtype, component order, and ``active_masks`` stay consistent.
     """
     x_t = _require_state(x_t, identifier="x_t")
     velocity = _require_state(velocity, identifier="velocity")

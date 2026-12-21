@@ -125,12 +125,6 @@ class StructuredAdapterFake(AdapterFake):
     trajectory_component_order = ("video", "audio")
 
 
-class DataWardStructuredAdapterFake(StructuredAdapterFake):
-    """Structured adapter using MiniMax H3's data-ward velocity convention."""
-
-    flow_velocity_direction = "data"
-
-
 class BroadcastVelocityAdapterFake(AdapterFake):
     """Adapter returning a per-sample velocity that broadcasts over the state."""
 
@@ -647,7 +641,7 @@ def test_nft_matching_losses_use_each_component_sigma_and_normalization() -> Non
     assert torch.equal(negative_loss, negative_sum / 17)
 
 
-def test_nft_matching_losses_recover_clean_state_for_data_ward_velocity() -> None:
+def test_nft_matching_losses_recover_clean_state_for_canonical_velocity() -> None:
     clean = {
         "video": torch.tensor([[1.0, 2.0]]),
         "audio": torch.tensor([[3.0, 4.0, 5.0]]),
@@ -658,9 +652,9 @@ def test_nft_matching_losses_recover_clean_state_for_data_ward_velocity() -> Non
     }
     sigmas = {"video": torch.tensor([0.75]), "audio": torch.tensor([0.25])}
     noised, times = _noised(clean, noise, sigmas)
-    data_ward_velocity = {name: clean[name] - noise[name] for name in ("video", "audio")}
+    canonical_velocity = {name: noise[name] - clean[name] for name in ("video", "audio")}
     trainer = _nft_trainer(
-        _structured_adapter(DataWardStructuredAdapterFake),
+        _structured_adapter(),
         nft_beta=0.5,
     )
 
@@ -668,8 +662,8 @@ def test_nft_matching_losses_recover_clean_state_for_data_ward_velocity() -> Non
         LatentState(clean),
         noised,
         times,
-        LatentState(data_ward_velocity),
-        LatentState(data_ward_velocity),
+        LatentState(canonical_velocity),
+        LatentState(canonical_velocity),
     )
 
     assert torch.equal(positive_loss, torch.zeros(1, dtype=torch.float64))

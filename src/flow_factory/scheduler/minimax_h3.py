@@ -39,12 +39,12 @@ class MiniMaxH3SDESchedulerOutput(SDESchedulerOutput):
         std_dev_t: Scheduler diffusion coefficient.
         dt: Sigma step size.
         log_prob: Per-sample mean transition log probability.
-        velocity: Original H3 data-ward model velocity.
+        velocity: Canonical noise-ward model velocity (``noise - clean``).
     """
 
 
 class MiniMaxH3SDEScheduler(SchedulerMixin, ConfigMixin, SDESchedulerMixin):
-    """Apply MiniMax H3 data-ward velocity with Flow-Factory SDE dynamics."""
+    """Apply canonical flow-matching velocity with MiniMax H3 schedules and SDE dynamics."""
 
     _compatibles: List[str] = []
     order = 1
@@ -391,10 +391,10 @@ class MiniMaxH3SDEScheduler(SchedulerMixin, ConfigMixin, SDESchedulerMixin):
         sigma: Optional[Union[float, torch.Tensor]] = None,
         sigma_next: Optional[Union[float, torch.Tensor]] = None,
     ) -> Union[MiniMaxH3SDESchedulerOutput, Tuple[Optional[torch.Tensor], ...]]:
-        """Take one H3 data-ward ODE or SDE transition.
+        """Take one H3 ODE or SDE transition using canonical noise-ward velocity.
 
         Args:
-            velocity: H3 data-ward model velocity.
+            velocity: Canonical flow-matching velocity (``noise - clean``).
             timestep: Scalar or batched framework scheduler coordinate.
             latents: Current latent state.
             next_latents: Optional stored next state for replay.
@@ -506,8 +506,8 @@ class MiniMaxH3SDEScheduler(SchedulerMixin, ConfigMixin, SDESchedulerMixin):
         model_t = 1 - sigma_value.float()
         sigma_from_model_t = 1 - model_t
         sigma_from_model_t = to_broadcast_tensor(sigma_from_model_t.to(storage_dtype), latents)
-        denoised = (latents + sigma_from_model_t * velocity).float()
-        standard_velocity = -velocity_float
+        denoised = (latents - sigma_from_model_t * velocity).float()
+        standard_velocity = velocity_float
 
         next_mean, std_dev_t = self._transition_mean(
             selected_dynamics,

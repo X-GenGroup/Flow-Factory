@@ -43,8 +43,11 @@ trajectory/bridge, forward-override, output-codec, differentiable-decode, and pa
 `supports_sharded_target_materialization`). Any genuine exception MUST fail fast pre-load with an
 actionable reason, be documented, and be verified in `tests/hparams/test_execution_contracts.py`.
 
-Implement the four abstract methods, preserve train-inference parity, declare component ownership,
-register the adapter, and add only the examples and docs for modes actually supported. Offline
+Implement the four abstract methods, preserve train-inference parity, normalize velocity to
+canonical noise-ward (`v = noise - clean`) at the transformer boundary (reparameterize any
+non-standard checkpoint convention inside the adapter — never leak sign flags into trainers or
+schedulers), declare component ownership, register the adapter, and add only the examples and docs
+for modes actually supported. Offline
 support requires a lossless `PipelineIOContract`, declaration-only output codec and condition
 preparer, geometry validation, and complete forward overrides. Unsupported offline modes must fail
 before weights load.

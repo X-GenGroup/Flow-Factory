@@ -157,7 +157,7 @@ through the shared framework contracts instead of adding ad-hoc trainer-local or
   parallelism** by default:
   - Read states, schedules, noise, and reductions through the shared trajectory bridge
     (`get_terminal_state`, `get_replay_step`, `StructuredTrajectory`, `trajectory_component_order`,
-    `active_masks`, `flow_velocity_direction`, `offline_training_forward_overrides`,
+    `active_masks`, `offline_training_forward_overrides`,
     `differentiable_decode_fields`/`differentiable_decode_modules`, and adapter reducers).
   - Route distributed parameters and multi-pass forwards through the shared `ModelBundle`,
     `ComponentVariantRegistry`, `composed_forward`, and `RoleOptimizationCoordinator` rather than
@@ -235,6 +235,23 @@ SDE-step control. Rollout installs that `x_T` generator itself: `(seed, epoch, g
 source_id)` when `init_same_noise` is set, otherwise `(seed, epoch, group_id,
 sampling_sample_id, source_id)`. Each SDE transition then gets a fresh per-sample generator
 from `(seed, step, source_id, sampling_sample_id)`. Decode-time noise is outside this rule.
+
+### 12c. Canonical Flow Velocity Convention (`v = noise - clean`)
+All Flow-Factory model adapters, schedulers, trajectory bridges, and trainers MUST obey one
+canonical rectified-flow convention: along `x_sigma = (1 - sigma) * x0 + sigma * eps`
+(`sigma in [0, 1]`), every velocity tensor crossing an adapter or scheduler boundary is noise-ward
+`v = eps - x0` (`dx / dsigma`), so `x0_hat = x_sigma - sigma * v` and `eps_hat = x0_hat + v` hold
+universally.
+
+If an upstream pretrained checkpoint predicts an alternate parameterization — such as data-ward
+velocity (`x0 - eps`, e.g. MiniMax H3), `eps`-prediction, or `x0`-prediction — the adapter MUST
+reparameterize the raw transformer output into canonical `v = eps - x0` immediately at its
+transformer boundary (leaving saved weights 100% upstream-compatible). Never introduce
+`flow_velocity_direction`, `velocity_sign`, or `supported_scheduler_solvers` switches into
+`BaseAdapter`, schedulers, or trainers; `scripts/repo_checks/registries.py` statically enforces
+this rule. Trainers still call `adapter.project_velocity_to_clean_state()` for compute dtype,
+component order, and `active_masks` preservation. See
+[`topics/adapter_conventions.md`](topics/adapter_conventions.md#canonical-flow-velocity-convention-v--noise---clean).
 
 ### 13. BaseRewardModel Paradigm Split
 - `PointwiseRewardModel.__call__` receives an applicable sub-batch of at most configured

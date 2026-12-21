@@ -319,7 +319,6 @@ def test_backbone_engine_handles_ragged_loops_prefill_suspension_and_seen_invari
 
     class _StubAdapter:
         trajectory_component_order = ("latent",)
-        flow_velocity_direction = "noise"
         offline_training_forward_overrides = {"guidance_scale": 1.0}
         target_components = ("transformer",)
 

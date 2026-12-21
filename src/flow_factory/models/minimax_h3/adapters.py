@@ -752,7 +752,6 @@ class _MiniMaxH3WorkflowAdapter:
     trajectory_component_order: ClassVar[Tuple[str, ...]] = ("video", "audio")
     differentiable_decode_fields = ("video", "audio")
     differentiable_decode_modules = ("vae", "audio_vae")
-    flow_velocity_direction: ClassVar[Literal["data"]] = "data"
     preprocess_cache_fields: ClassVar[frozenset[str]] = _H3_PREPROCESS_CACHE_FIELDS
     preprocess_cache_version: ClassVar[str] = _H3_PREPROCESS_CACHE_VERSION
     supports_diffusers_cache: ClassVar[bool] = True

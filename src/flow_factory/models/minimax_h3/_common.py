@@ -216,7 +216,7 @@ def apply_forward_process_noise(
         noise: Supplied noise matching the clean component shapes, dtypes, and devices.
 
     Returns:
-        Deterministic noised state, data-ward velocity target, and supplied noise.
+        Deterministic noised state, canonical noise-ward velocity target, and supplied noise.
     """
     validate_target_state(clean_state)
     validate_target_state(noise)
@@ -252,7 +252,7 @@ def apply_forward_process_noise(
         while sigma.ndim < clean.ndim:
             sigma = sigma.unsqueeze(-1)
         noised[component] = (1 - sigma) * clean + sigma * component_noise
-        target_velocity[component] = clean - component_noise
+        target_velocity[component] = component_noise - clean
     return NoisedState(
         state=LatentState(noised),
         target_velocity=LatentState(target_velocity),
@@ -266,7 +266,7 @@ def draw_forward_process_noise(
     *,
     generator: Optional[Union[torch.Generator, List[torch.Generator]]],
 ) -> NoisedState:
-    """Draw video then audio noise and return H3 data-ward velocity targets.
+    """Draw video then audio noise and return canonical noise-ward velocity targets.
 
     Args:
         clean_state: Clean target-only video/audio state.
@@ -274,7 +274,7 @@ def draw_forward_process_noise(
         generator: Generator or per-sample generators for ordered noise draws.
 
     Returns:
-        Noised state, sampled noise, and H3 data-ward targets.
+        Noised state, sampled noise, and canonical noise-ward velocity targets.
     """
     validate_target_state(clean_state)
     if clean_state.components["video"].shape[0] != 1:

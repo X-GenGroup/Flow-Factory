@@ -47,7 +47,7 @@ def test_batched_implicit_timesteps_gather_independent_indices_without_global_st
     sigma = torch.tensor([1.0, 0.2]).unsqueeze(1)
     sigma_next = torch.tensor([0.6, 0.0]).unsqueeze(1)
     expected = (sigma_next / sigma) * latents + (1 - sigma_next / sigma) * (
-        latents + sigma * velocity
+        latents - sigma * velocity
     )
     assert torch.equal(output.next_latents, expected)
     assert scheduler.step_index is None
@@ -271,8 +271,9 @@ def test_sde_formula_oracle_is_independent_and_complete(dynamics_type: str) -> N
     dt = sigma_next - sigma
     generator = torch.Generator().manual_seed(23)
 
+    canonical_velocity = -velocity_h3
     output = scheduler.step(
-        velocity_h3,
+        canonical_velocity,
         sigma * 1000,
         latents,
         sigma=sigma,
@@ -280,8 +281,8 @@ def test_sde_formula_oracle_is_independent_and_complete(dynamics_type: str) -> N
         generator=generator,
     )
 
-    standard_velocity = -velocity_h3
-    x0 = latents + (1 - (1 - sigma)) * velocity_h3
+    standard_velocity = canonical_velocity
+    x0 = latents - (1 - (1 - sigma)) * canonical_velocity
     if dynamics_type == "Flow-SDE":
         std = torch.sqrt(sigma / (1 - sigma)) * noise_level
         mean = (
@@ -318,13 +319,13 @@ def test_sde_formula_oracle_is_independent_and_complete(dynamics_type: str) -> N
     assert torch.allclose(output.dt, dt.reshape(1, 1))
     assert torch.equal(output.next_latents, sampled)
     assert torch.allclose(output.log_prob, expected_log_prob)
-    assert output.velocity is velocity_h3
+    assert output.velocity is canonical_velocity
     assert torch.allclose(
         scheduler.get_kl_divergence_denominator(output.std_dev_t, output.dt),
         denominator.reshape(1, 1),
     )
     replay = scheduler.step(
-        velocity_h3,
+        canonical_velocity,
         sigma * 1000,
         latents,
         next_latents=sampled,

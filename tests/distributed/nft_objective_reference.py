@@ -52,7 +52,7 @@ def objective_reference(row):
     ).clamp(0, 1)
     negative_weight = _rounded(1 - reward, adv_dtype)
     beta, normalization = row["nft_beta"], row["cp_size"] / row["gas"]
-    sign = 1 if row["velocity_direction"] == "data" else -1
+    sign = -1
     counts, masks = {}, {}
     for name in names:
         clean = row["clean"][name].double()

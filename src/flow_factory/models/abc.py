@@ -325,7 +325,6 @@ class BaseAdapter(ABC):
     # for now. Offline trainer loading surfaces it before model weights are loaded,
     # while online algorithms may continue to construct and use the adapter.
     output_state_codec_unavailable_reason: ClassVar[Optional[str]] = None
-    flow_velocity_direction: ClassVar[Literal["noise", "data"]] = "noise"
     backbone_feature_surface: ClassVar[Optional[BackboneFeatureSurface]] = None
     multiscale_surface: ClassVar[Optional[MultiScaleSurface]] = None
     # Model conditioning for finite-data velocity matching. These arguments are
@@ -921,7 +920,6 @@ class BaseAdapter(ABC):
 
     differentiable_decode_fields: ClassVar[tuple[str, ...]] = ()
     differentiable_decode_modules: ClassVar[tuple[str, ...]] = ("vae",)
-    supported_scheduler_solvers: ClassVar[frozenset[str] | None] = None
 
     def decode_differentiable_state(self, state: LatentState, *, batch) -> dict[str, torch.Tensor]:
         """Decode live state under the generation precision policy and validate axes.
@@ -4873,12 +4871,11 @@ class BaseAdapter(ABC):
         times: ComponentTimes,
         velocity: LatentState,
     ) -> LatentState:
-        """Project a noised state to ``x0`` under this adapter's flow convention.
+        """Project a noised state to ``x0`` under Flow-Factory's canonical flow convention.
 
-        ``flow_velocity_direction="noise"`` is the standard
-        ``velocity = noise - clean`` convention and uses ``x0 = xt - sigma * velocity``.
-        ``"data"`` is the MiniMax H3 convention ``velocity = clean - noise`` and uses
-        ``x0 = xt + sigma * velocity``.
+        Every registered adapter normalizes velocity at its transformer boundary to
+        the canonical noise-ward direction ``velocity = noise - clean`` along
+        ``xt = (1 - sigma) * clean + sigma * noise``, so ``x0 = xt - sigma * velocity``.
         """
         return bridge.project_velocity_to_clean_state(self, state, times, velocity)
 

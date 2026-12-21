@@ -59,17 +59,18 @@ def test_dedup_transition_mismatch_fails_fast(monkeypatch: pytest.MonkeyPatch) -
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_ode_matches_upstream_data_ward_formula(dtype: torch.dtype) -> None:
-    """Freeze the upstream x0 blend, including the 1-(1-sigma) round trip."""
+def test_ode_matches_upstream_formula_under_canonical_velocity(dtype: torch.dtype) -> None:
+    """Verify canonical noise-ward velocity matches upstream data-ward ODE bit-for-bit."""
     scheduler = MiniMaxH3SDEScheduler(shift=3.0, dynamics_type="ODE")
     scheduler.set_timesteps(sigmas=[1.0, 0.3, 0.0])
     sample = torch.tensor([[[0.25, -0.75]]], dtype=dtype)
-    velocity = torch.tensor([[[1.5, -0.5]]], dtype=dtype)
+    raw_upstream_velocity = torch.tensor([[[1.5, -0.5]]], dtype=dtype)
+    canonical_velocity = -raw_upstream_velocity
     sigma = torch.tensor(0.3, dtype=torch.float32)
     sigma_next = torch.tensor(0.0, dtype=torch.float32)
 
     output = scheduler.step(
-        velocity,
+        canonical_velocity,
         scheduler.timesteps[1],
         sample,
         sigma=sigma,
@@ -77,21 +78,18 @@ def test_ode_matches_upstream_data_ward_formula(dtype: torch.dtype) -> None:
     )
     model_t = 1 - sigma
     sigma_from_model_t = 1 - model_t
-    x0 = sample + sigma_from_model_t.to(dtype) * velocity
-    expected = (
-        (sigma_next / sigma) * sample.float()
-        + (1 - sigma_next / sigma) * x0.float()
-    ).to(dtype)
+    x0 = sample + sigma_from_model_t.to(dtype) * raw_upstream_velocity
+    expected = ((sigma_next / sigma) * sample.float() + (1 - sigma_next / sigma) * x0.float()).to(
+        dtype
+    )
 
     assert torch.equal(output.next_latents, expected)
-    assert output.velocity is velocity
+    assert output.velocity is canonical_velocity
     assert torch.equal(output.log_prob, torch.zeros(1))
 
 
 def test_flow_sde_rollout_replay_preserves_rng_and_storage_round_trip() -> None:
-    scheduler = MiniMaxH3SDEScheduler(
-        shift=3.0, dynamics_type="Flow-SDE", noise_level=0.6
-    )
+    scheduler = MiniMaxH3SDEScheduler(shift=3.0, dynamics_type="Flow-SDE", noise_level=0.6)
     scheduler.set_timesteps(3)
     sample = torch.tensor([[[0.25, -0.75]]], dtype=torch.bfloat16)
     velocity = torch.tensor([[[1.5, -0.5]]], dtype=torch.bfloat16)

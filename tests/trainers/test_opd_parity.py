@@ -101,12 +101,6 @@ class StructuredAdapterFake(AdapterFake):
     trajectory_component_order = ("video", "audio")
 
 
-class DataWardStructuredAdapterFake(StructuredAdapterFake):
-    """Structured adapter using MiniMax H3's data-ward velocity convention."""
-
-    flow_velocity_direction = "data"
-
-
 class DynamicMaskAdapterFake(AdapterFake):
     """Adapter reducing only the positions the current state marks active."""
 
@@ -248,7 +242,7 @@ def test_structured_x0_projection_uses_each_component_stored_sigma() -> None:
     )
 
 
-def test_structured_x0_projection_uses_data_ward_velocity_direction() -> None:
+def test_structured_x0_projection_uses_canonical_velocity_convention() -> None:
     clean = {
         "video": torch.tensor([[1.0, 2.0]]),
         "audio": torch.tensor([[3.0, 4.0, 5.0]]),
@@ -263,8 +257,8 @@ def test_structured_x0_projection_uses_data_ward_velocity_direction() -> None:
         + to_broadcast_tensor(sigmas[name], clean[name]) * noise[name]
         for name in ("video", "audio")
     }
-    velocity = {name: clean[name] - noise[name] for name in ("video", "audio")}
-    adapter = _structured_adapter(cls=DataWardStructuredAdapterFake)
+    velocity = {name: noise[name] - clean[name] for name in ("video", "audio")}
+    adapter = _structured_adapter()
 
     projected = project_distillation_target_state(
         adapter,

@@ -110,7 +110,6 @@ def optimize_velocity_replay(
     loss_info: dict,
     *,
     metric_prefix: str,
-    velocity_sign: float,
 ) -> tuple[int, dict]:
     """Run the same cached-velocity replay and gradient windows for ART and FlowRDM."""
     adapter = trainer.adapter
@@ -153,8 +152,8 @@ def optimize_velocity_replay(
                 for name in components:
                     mask = masks.get(name)
                     terms = art_objective(
-                        velocity_sign * output.velocity.components[name],
-                        velocity_sign * old.components[name],
+                        output.velocity.components[name],
+                        old.components[name],
                         directions[name],
                         flow_match_sigma(replay.times.timestep[name]),
                         output.dt[name],
@@ -172,8 +171,8 @@ def optimize_velocity_replay(
                     if reference is not None:
                         component_kl.append(
                             reference_velocity_mse(
-                                velocity_sign * output.velocity.components[name],
-                                velocity_sign * reference.components[name],
+                                output.velocity.components[name],
+                                reference.components[name],
                                 mask,
                             )
                         )
