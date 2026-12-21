@@ -50,6 +50,12 @@ class PickScoreRewardModel(PointwiseRewardModel):
     required_fields = ("prompt", "image", "video")
     supports_fsdp2_sharded_execution = True
 
+    def shard_fsdp2(self, mesh: Any) -> None:
+        """Shard CLIP's towers and projections while keeping scalar ``logit_scale`` replicated."""
+        from ..models.auxiliary_fsdp import shard_pickscore
+
+        shard_pickscore(self.model, mesh)
+
     def __init__(self, config: RewardArguments, accelerator: Accelerator):
         super().__init__(config, accelerator)
         processor_path = "laion/CLIP-ViT-H-14-laion2B-s32B-b79K"

@@ -95,15 +95,21 @@ def prepare_reward_gradient_auxiliaries(trainer: BaseTrainer) -> tuple[str, ...]
     mesh = data_mesh(trainer.accelerator.device.type)
     for name in model_roots:
         decoder = trainer.adapter._require_component(name)
-        shard_frozen_module(decoder, mesh, methods=("decode",))
+        methods = ("decode",) if callable(getattr(decoder, "decode", None)) else ()
+        shard_frozen_module(decoder, mesh, methods=methods)
         trainer.adapter.set_component(name, decoder)
 
     prepared = set()
     for name in scorer_names:
-        model = trainer.reward_models[name].model
-        if id(model) not in prepared:
-            shard_pickscore(model, mesh)
-            prepared.add(id(model))
+        reward_model = trainer.reward_models[name]
+        root_key = (
+            id(reward_model.model)
+            if getattr(reward_model, "model", None) is not None
+            else id(reward_model)
+        )
+        if root_key not in prepared:
+            reward_model.shard_fsdp2(mesh)
+            prepared.add(root_key)
     return tuple(f"model.{name}" for name in model_roots) + tuple(
         f"rewards.{name}" for name in scorer_names
     )

@@ -190,63 +190,77 @@ def validate_component_execution(
 def _validate_sharded_auxiliary(
     config: Arguments, accelerator: Accelerator, model_parallel_size: int, section: str, name: str
 ) -> None:
+    """Validate FSDP2 sharded auxiliary placement along independent reward/decoder/preproc axes."""
     label = f"component_execution.{section}.{name}"
-    if (
-        not getattr(accelerator, "is_fsdp2", False)
-        or model_parallel_size != 1
-        or not getattr(config.training_args, "supports_sharded_auxiliary_execution", False)
-    ):
+    if not getattr(accelerator, "is_fsdp2", False) or model_parallel_size != 1:
         raise ValueError(
             f"{label} has no supported auxiliary preparation path. "
-            "FSDP2 auxiliary placement requires a data-only FSDP2 launch and a trainer "
-            "declaring supports_sharded_auxiliary_execution=True."
+            "FSDP2 auxiliary placement requires a data-only FSDP2 launch."
         )
+
+    execution = config._get_execution_contract()
+    if section == "eval_rewards":
+        raise ValueError(
+            f"{label} has no supported auxiliary preparation path. "
+            "Evaluation scorers remain replicated."
+        )
+
+    if section == "rewards":
+        if execution.feedback is not FeedbackMode.DIFFERENTIABLE_REWARD:
+            raise ValueError(
+                f"{label} has no supported auxiliary preparation path. "
+                "FSDP2 sharded reward execution requires a differentiable-reward trainer "
+                "(FeedbackMode.DIFFERENTIABLE_REWARD)."
+            )
+        from ..rewards.registry import get_reward_model_class
+
+        reward = config.reward_args.get_by_name(name)
+        reward_cls = get_reward_model_class(reward.reward_model)
+        if (
+            not getattr(reward_cls, "supports_fsdp2_sharded_execution", False)
+            or reward.async_reward
+            or str(reward.device) != accelerator.device.type
+            or len(config.data_args.training_datasets) != 1
+        ):
+            raise ValueError(
+                f"{label} requires a synchronous training scorer declaring "
+                "supports_fsdp2_sharded_execution=True on the launch device and one training source"
+            )
+        eval_rewards = config.eval_reward_args or config.reward_args
+        if config.data_args.eval_datasets and any(
+            candidate.get_identity_key() == reward.get_identity_key() for candidate in eval_rewards
+        ):
+            raise ValueError(
+                f"{label} shares its sharded scorer with evaluation. "
+                "Configure a distinct replicated evaluation scorer."
+            )
+        return
+
+    if section != "model":
+        raise ValueError(f"{label} has no supported auxiliary preparation path.")
+
+    if name in config.model_args.target_components:
+        raise ValueError(
+            f"{label} targets trainable component {name!r}; FSDP2 auxiliary placement applies "
+            "only to frozen auxiliary decoders or preprocessing encoders."
+        )
+
     from .registry import get_model_adapter_class
 
     adapter_cls = get_model_adapter_class(config.model_args.model_type)
-    sharded_aux = getattr(adapter_cls, "sharded_auxiliary_modules", frozenset())
-    sharded_preproc = getattr(adapter_cls, "sharded_preprocessing_modules", frozenset())
-    if not sharded_aux and not sharded_preproc:
-        raise ValueError(
-            f"{label} has no supported auxiliary preparation path. "
-            f"{adapter_cls.__name__} declares no sharded_auxiliary_modules or "
-            "sharded_preprocessing_modules for data-only FSDP2."
-        )
-    if section == "model" and name in sharded_aux:
-        return
-    if section == "model" and name in sharded_preproc:
-        if (
-            not config.data_args.enable_preprocess
-            or config.data_args.preprocess_parallelism != "global"
-        ):
+    if name in adapter_cls.differentiable_decode_modules:
+        if execution.feedback is not FeedbackMode.DIFFERENTIABLE_REWARD:
             raise ValueError(
-                f"{label} requires data.enable_preprocess=true and data.preprocess_parallelism='global'"
+                f"{label} has no supported auxiliary preparation path. "
+                "FSDP2 sharded decoder execution requires a differentiable-reward trainer "
+                "(FeedbackMode.DIFFERENTIABLE_REWARD)."
             )
         return
-    if section != "rewards":
-        raise ValueError(
-            f"{label} requires a declared sharded auxiliary/preprocessing module "
-            f"({sorted(sharded_aux | sharded_preproc)}) or a synchronous sharded training scorer"
-        )
-    from ..rewards.registry import get_reward_model_class
 
-    reward = config.reward_args.get_by_name(name)
-    reward_cls = get_reward_model_class(reward.reward_model)
     if (
-        not getattr(reward_cls, "supports_fsdp2_sharded_execution", False)
-        or reward.async_reward
-        or str(reward.device) != accelerator.device.type
-        or len(config.data_args.training_datasets) != 1
+        not config.data_args.enable_preprocess
+        or config.data_args.preprocess_parallelism != "global"
     ):
         raise ValueError(
-            f"{label} requires a synchronous training scorer declaring "
-            "supports_fsdp2_sharded_execution=True on the launch device and one training source"
-        )
-    eval_rewards = config.eval_reward_args or config.reward_args
-    if config.data_args.eval_datasets and any(
-        candidate.get_identity_key() == reward.get_identity_key() for candidate in eval_rewards
-    ):
-        raise ValueError(
-            f"{label} shares its sharded scorer with evaluation. "
-            "Configure a distinct replicated evaluation scorer."
+            f"{label} requires data.enable_preprocess=true and data.preprocess_parallelism='global'"
         )

@@ -155,7 +155,6 @@ class TrainingArguments(ArgABC):
     auto_align_batch_geometry: ClassVar[bool] = True
     fixed_auto_gradient_accumulation_steps: ClassVar[Optional[int]] = None
     fsdp1_activation_checkpointing_unsafe: ClassVar[bool] = False
-    supports_sharded_auxiliary_execution: ClassVar[bool] = False
 
     def get_reward_gradient_fields(self, args) -> tuple[str, ...]:
         """Return media available to the algorithm's differentiable feedback."""

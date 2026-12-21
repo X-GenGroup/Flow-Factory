@@ -315,18 +315,67 @@ def test_sharded_refl_recipe_resolves_independent_stage_owners(monkeypatch):
     assert scorer.optimization_gradients is OptimizationGradients.INPUT
 
 
-def test_sharded_auxiliary_validation_uses_declared_capabilities(monkeypatch):
+def test_sharded_auxiliary_validation_is_orthogonal_across_reward_decoder_and_preproc(monkeypatch):
     from flow_factory.models import registry as model_registry
+    from flow_factory.models.abc import BaseAdapter
     from flow_factory.rewards import registry as reward_registry
     from flow_factory.trainers.multirole.backend import configure_checkpointing_backend_plan
 
-    class _CustomShardedAdapter:
-        sharded_auxiliary_modules = frozenset({"custom_vae"})
-        sharded_preprocessing_modules = frozenset({"custom_enc"})
+    class _CustomAdapter(BaseAdapter):
+        differentiable_decode_fields = ("image",)
+        differentiable_decode_modules = ("custom_vae",)
 
-    class _CustomShardedReward:
+    class _CustomReward:
         supports_fsdp2_sharded_execution = True
+        required_fields = ("prompt", "image")
 
+    topology = ParallelTopology(dp_shard_size=2)
+    accelerator = SimpleNamespace(is_fsdp2=True, process_index=0, device=torch.device("cuda"))
+    monkeypatch.setattr(
+        "flow_factory.models.component_execution.parallel_topology", lambda _: topology
+    )
+
+    # 1. Reward sharding is orthogonal to model_type (works on flux1 / wan2_t2v / custom adapters,
+    #    and across all FeedbackMode.DIFFERENTIABLE_REWARD trainers: refl, draft, drtune).
+    for trainer_type in ("refl", "draft", "drtune"):
+        raw = yaml.safe_load(_REFL_EXAMPLE.read_text())
+        raw["log"]["run_name"] = f"orthogonal-{trainer_type}"
+        raw["model"]["model_type"] = "flux1"
+        raw["train"]["trainer_type"] = trainer_type
+        raw["component_execution"] = {
+            "model": {"vae": {"placement": "fsdp2", "shard_group": "data"}},
+            "rewards": {"alignment": {"placement": "fsdp2", "shard_group": "data"}},
+        }
+        cfg = Arguments.from_dict(raw)
+        validate_component_execution(cfg, cfg.component_execution_args, accelerator)
+
+    # 2. Preprocessing sharding works across ANY trainer (including non-differentiable GRPO)
+    #    and ANY model when global preprocessing is enabled, while decoder sharding requires
+    #    a differentiable-reward trainer.
+    grpo_raw = yaml.safe_load(_REFL_EXAMPLE.read_text())
+    grpo_raw["log"]["run_name"] = "grpo-sharded-preproc"
+    grpo_raw["model"]["model_type"] = "flux1"
+    grpo_raw["scheduler"] = {"dynamics_type": "Flow-SDE"}
+    grpo_raw["train"]["trainer_type"] = "grpo"
+    grpo_raw["train"]["group_size"] = 2
+    grpo_raw["data"]["enable_preprocess"] = True
+    grpo_raw["data"]["preprocess_parallelism"] = "global"
+    grpo_raw["component_execution"] = {
+        "model": {"text_encoder": {"placement": "fsdp2", "shard_group": "data"}},
+    }
+    grpo_cfg = Arguments.from_dict(grpo_raw)
+    validate_component_execution(grpo_cfg, grpo_cfg.component_execution_args, accelerator)
+
+    grpo_raw["component_execution"] = {
+        "model": {"vae": {"placement": "fsdp2", "shard_group": "data"}},
+    }
+    grpo_vae_cfg = Arguments.from_dict(grpo_raw)
+    with pytest.raises(ValueError, match="differentiable-reward trainer"):
+        validate_component_execution(
+            grpo_vae_cfg, grpo_vae_cfg.component_execution_args, accelerator
+        )
+
+    # 3. Custom adapters and rewards compose via declarative hooks without model allowlists.
     config = _config(
         {
             "model": {
@@ -338,16 +387,16 @@ def test_sharded_auxiliary_validation_uses_declared_capabilities(monkeypatch):
     )
     config.data_args.enable_preprocess = True
     config.data_args.preprocess_parallelism = "global"
-    topology = ParallelTopology(dp_shard_size=2)
-    accelerator = SimpleNamespace(is_fsdp2=True, process_index=0, device=torch.device("cuda"))
-    monkeypatch.setattr(
-        "flow_factory.models.component_execution.parallel_topology", lambda _: topology
-    )
-    monkeypatch.setattr(model_registry, "get_model_adapter_class", lambda _: _CustomShardedAdapter)
-    monkeypatch.setattr(reward_registry, "get_reward_model_class", lambda _: _CustomShardedReward)
+    monkeypatch.setattr(model_registry, "get_model_adapter_class", lambda _: _CustomAdapter)
+    monkeypatch.setattr(reward_registry, "get_reward_model_class", lambda _: _CustomReward)
     validate_component_execution(config, config.component_execution_args, accelerator)
 
-    # FSDP1 checkpointing disable is capability-driven (not hardcoded to trainer_type=='tdm-r1').
+    # 4. Target trainable components cannot be placed as FSDP2 auxiliaries.
+    target_cfg = _config({"model": {"transformer": {"placement": "fsdp2", "shard_group": "data"}}})
+    with pytest.raises(ValueError, match="targets trainable component 'transformer'"):
+        validate_component_execution(target_cfg, target_cfg.component_execution_args, accelerator)
+
+    # 5. FSDP1 checkpointing disable is capability-driven (not hardcoded to trainer_type=='tdm-r1').
     from accelerate import DistributedType
 
     fsdp1_plugin = SimpleNamespace(fsdp_version=1, activation_checkpointing=True)

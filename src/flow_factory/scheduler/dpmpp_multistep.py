@@ -12,10 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Deterministic DPM-Solver++ 2M for SD3.5 flow prediction."""
+"""Model-agnostic deterministic DPM-Solver++ 2M scheduler for flow prediction."""
 
-from typing import ClassVar
+from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
+from typing import Any, ClassVar
+
+import numpy as np
 import torch
 
 from diffusers import DPMSolverMultistepScheduler
@@ -23,37 +27,138 @@ from diffusers import DPMSolverMultistepScheduler
 from ..contracts.scheduler import DPMPP_2M_SOLVER_CAPABILITIES, SolverCapabilities
 from .abc import SDESchedulerMixin, SDESchedulerOutput
 
+_SHIFT_META_KEYS = ("base_shift", "max_shift", "base_image_seq_len", "max_image_seq_len")
+
 
 class FlowDPMpp2MScheduler(DPMSolverMultistepScheduler, SDESchedulerMixin):
-    """Deterministic DPM-Solver++ 2M ODE rollout scheduler with velocity-query support."""
+    """Deterministic DPM-Solver++ 2M ODE rollout scheduler for standard flow prediction."""
 
     capabilities: ClassVar[SolverCapabilities] = DPMPP_2M_SOLVER_CAPABILITIES
     dynamics_type = "ODE"
     noise_level = 0.0
     num_sde_steps = 0
 
-    def __init__(self, seed=42, replay_steps="auto"):
+    def __init__(
+        self,
+        seed: int = 42,
+        replay_steps: Any = "auto",
+        *,
+        num_train_timesteps: int = 1000,
+        flow_shift: float = 3.0,
+        use_dynamic_shifting: bool = False,
+        time_shift_type: str = "exponential",
+        shift_metadata: Mapping[str, Any] | None = None,
+    ):
         super().__init__(
+            num_train_timesteps=num_train_timesteps,
             algorithm_type="dpmsolver++",
             prediction_type="flow_prediction",
             solver_order=2,
             solver_type="midpoint",
             use_flow_sigmas=True,
-            flow_shift=3.0,
+            flow_shift=flow_shift,
+            use_dynamic_shifting=use_dynamic_shifting,
+            time_shift_type=time_shift_type,
             # Below every lambda on the finite training grid, so clipping is inactive.
             # Use a finite value for the exact-resume configuration digest.
             lambda_min_clipped=-1e30,
             lower_order_final=True,
             final_sigmas_type="zero",
         )
+        if shift_metadata:
+            for key in _SHIFT_META_KEYS:
+                if key in shift_metadata and shift_metadata[key] is not None:
+                    self._internal_dict[key] = shift_metadata[key]
         self.seed = seed
         self._is_eval = False
         self.set_replay_steps(replay_steps)
 
-    def set_timesteps(self, num_inference_steps, device=None, mu=None):
-        # SD3.5 supplies a resolution-dependent mu. The upstream iTDM schedule
-        # uses fixed flow_shift=3 at all resolutions.
-        super().set_timesteps(num_inference_steps, device=device)
+    @classmethod
+    def from_pipeline_config(
+        cls,
+        pipeline_config: Mapping[str, Any],
+        *,
+        seed: int = 42,
+        replay_steps: Any = "auto",
+    ) -> "FlowDPMpp2MScheduler":
+        """Build a DPM++ 2M flow scheduler inheriting shift and dynamic-shift settings."""
+        cfg = dict(pipeline_config or {})
+        raw_shift = cfg.get("flow_shift")
+        if raw_shift is None:
+            raw_shift = cfg.get("shift")
+        flow_shift = 3.0 if raw_shift is None else float(raw_shift)
+        use_dynamic_shifting = bool(cfg.get("use_dynamic_shifting", False))
+        time_shift_type = str(cfg.get("time_shift_type") or "exponential")
+        num_train_timesteps = int(cfg.get("num_train_timesteps", 1000))
+        shift_metadata = {k: cfg[k] for k in _SHIFT_META_KEYS if k in cfg and cfg[k] is not None}
+        return cls(
+            seed=seed,
+            replay_steps=replay_steps,
+            num_train_timesteps=num_train_timesteps,
+            flow_shift=flow_shift,
+            use_dynamic_shifting=use_dynamic_shifting,
+            time_shift_type=time_shift_type,
+            shift_metadata=shift_metadata or None,
+        )
+
+    def _dynamic_shift_factor(self, mu: float) -> float:
+        shift_type = getattr(self.config, "time_shift_type", "exponential")
+        if shift_type == "exponential":
+            return float(np.exp(mu))
+        if shift_type == "linear":
+            return float(mu)
+        raise ValueError(
+            f"Unsupported time_shift_type={shift_type!r} for FlowDPMpp2MScheduler; "
+            "expected 'exponential' or 'linear'"
+        )
+
+    def _reset_multistep_state(
+        self,
+        sigmas: np.ndarray,
+        timesteps: np.ndarray,
+        device: str | torch.device | None,
+    ) -> None:
+        self.sigmas = torch.from_numpy(sigmas.astype(np.float32)).to("cpu")
+        self.timesteps = torch.from_numpy(timesteps.astype(np.int64)).to(
+            device=device, dtype=torch.int64
+        )
+        self.num_inference_steps = len(timesteps)
+        self.model_outputs = [None] * self.config.solver_order
+        self.lower_order_nums = 0
+        self._step_index = None
+        self._begin_index = None
+        self._require_finite_schedule()
+
+    def set_timesteps(
+        self,
+        num_inference_steps: int | None = None,
+        device: str | torch.device | None = None,
+        mu: float | None = None,
+        sigmas: Sequence[float] | np.ndarray | None = None,
+        timesteps: Sequence[float] | np.ndarray | None = None,
+    ):
+        """Configure flow schedule for fixed shift, dynamic ``mu``, custom sigmas, or timesteps."""
+        if timesteps is not None:
+            ts = np.asarray(timesteps, dtype=np.float64)
+            sig = np.clip(ts / float(self.config.num_train_timesteps), 0.0, 1.0)
+            sig = np.concatenate([sig, [0.0]])
+            self._reset_multistep_state(sig, np.round(ts), device)
+            return
+        if sigmas is not None:
+            raw = np.asarray(sigmas, dtype=np.float64)
+            if self.config.use_dynamic_shifting and mu is not None:
+                shift = self._dynamic_shift_factor(mu)
+                self.config.flow_shift = shift
+            else:
+                shift = float(self.config.flow_shift)
+            shifted = shift * raw / (1.0 + (shift - 1.0) * raw)
+            ts = shifted * float(self.config.num_train_timesteps)
+            sig = np.concatenate([shifted, [0.0]])
+            self._reset_multistep_state(sig, ts, device)
+            return
+        if self.config.use_dynamic_shifting and mu is not None:
+            self.config.flow_shift = self._dynamic_shift_factor(mu)
+        super().set_timesteps(num_inference_steps, device=device, mu=None)
         self._require_finite_schedule()
 
     @property

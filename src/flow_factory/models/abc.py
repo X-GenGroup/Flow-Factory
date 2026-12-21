@@ -921,9 +921,7 @@ class BaseAdapter(ABC):
 
     differentiable_decode_fields: ClassVar[tuple[str, ...]] = ()
     differentiable_decode_modules: ClassVar[tuple[str, ...]] = ("vae",)
-    supported_scheduler_solvers: ClassVar[frozenset[str]] = frozenset({"pipeline"})
-    sharded_auxiliary_modules: ClassVar[frozenset[str]] = frozenset()
-    sharded_preprocessing_modules: ClassVar[frozenset[str]] = frozenset()
+    supported_scheduler_solvers: ClassVar[frozenset[str] | None] = None
 
     def decode_differentiable_state(self, state: LatentState, *, batch) -> dict[str, torch.Tensor]:
         """Decode live state under the generation precision policy and validate axes.

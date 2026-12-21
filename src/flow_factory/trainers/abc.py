@@ -1238,7 +1238,23 @@ class BaseTrainer(MultiRoleCheckpointingMixin, MultiRoleBackendValidationMixin, 
                 )
                 loaded = True
 
-        with deferred_preprocessing_modules(load_preprocessing_modules):
+        from contextlib import nullcontext
+
+        from ..data_utils.loader import coordinated_sharded_preprocessing
+        from ..models.auxiliary_fsdp import (
+            prepare_sharded_preprocessing,
+            sharded_preprocessing_roots,
+        )
+
+        sharded_roots = sharded_preprocessing_roots(self.adapter)
+        sharded_ctx = (
+            coordinated_sharded_preprocessing(
+                lambda: prepare_sharded_preprocessing(self.adapter, sharded_roots)
+            )
+            if sharded_roots
+            else nullcontext()
+        )
+        with sharded_ctx, deferred_preprocessing_modules(load_preprocessing_modules):
             build_train_dataloader = getattr(self, "_build_train_dataloader", None)
             if build_train_dataloader is None:
                 # A few lifecycle tests intentionally call this shared method on a
