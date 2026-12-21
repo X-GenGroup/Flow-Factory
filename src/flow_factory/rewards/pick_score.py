@@ -48,6 +48,7 @@ class PickScoreRewardModel(PointwiseRewardModel):
         input_fields=("image",), alternative_input_fields=(("video",),)
     )
     required_fields = ("prompt", "image", "video")
+    supports_fsdp2_sharded_execution = True
 
     def __init__(self, config: RewardArguments, accelerator: Accelerator):
         super().__init__(config, accelerator)

@@ -211,7 +211,10 @@ owners:
     requires: [repository.consistency, execution.contracts, scheduler.replay.contracts, scheduler.replay.coupled]
     reason: Configuration composition and shared replay validation need registry/config controls plus a prepared subset consumer.
   - paths: [src/flow_factory/hparams/training_args/_base.py]
-    symbols: ['<module>', TrainingArguments.validate_configuration, TrainingArguments.get_num_train_timesteps]
+    symbols: ['<module>', TrainingArguments.validate_configuration, TrainingArguments.get_num_train_timesteps,
+              TrainingArguments.validate_batch_geometry, TrainingArguments.validate_adapter_class,
+              TrainingArguments.auto_align_batch_geometry, TrainingArguments.fixed_auto_gradient_accumulation_steps,
+              TrainingArguments.fsdp1_activation_checkpointing_unsafe, TrainingArguments.supports_sharded_auxiliary_execution]
     requires: [execution.contracts, scheduler.replay.contracts]
     reason: The default validation hook and backward-term count preserve all registered argument classes; algorithm overrides own replay requirements.
   - paths: [src/flow_factory/hparams/training_args/grpo.py, src/flow_factory/hparams/training_args/dppo.py]
@@ -1828,7 +1831,8 @@ focused_owners:
     reason: Verify all registered adapters and unsupported checkpoints at admission.
   - paths:
     - src/flow_factory/hparams/training_args/sft.py
-    symbols: ['SFTTrainingArguments.__post_init__', 'SFTTrainingArguments.condition_dropout', '<import:math>']
+    symbols: ['SFTTrainingArguments.__post_init__', 'SFTTrainingArguments.condition_dropout',
+              'SFTTrainingArguments.validate_adapter_class', '<import:math>']
     requires: ['sft.dropout.core_contracts', 'sft.dropout.wan_continuation']
     reason: Reject invalid modes and record the new default in training and resume.
   - paths:

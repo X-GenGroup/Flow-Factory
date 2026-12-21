@@ -306,14 +306,9 @@ def load_trainer(config: Arguments) -> BaseTrainer:
             scheduler_args.solver,
             model_type=config.model_args.model_type,
         )
-    if trainer_type == "sft":
-        from ..models.sft_dropout import resolve_sft_dropout
-
-        resolve_sft_dropout(
-            adapter_cls,
-            config.model_args.model_name_or_path,
-            config.training_args.condition_dropout,
-        )
+    validate_adapter = getattr(config.training_args, "validate_adapter_class", None)
+    if validate_adapter is not None:
+        validate_adapter(adapter_cls, config)
     resolve_compute_precision_policy(adapter_cls, config)
     validate_context_parallel_config(config, adapter_cls, trainer_cls)
     if uses_execution_kernel:

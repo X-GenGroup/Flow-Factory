@@ -32,6 +32,7 @@ class ReFLTrainingArguments(TrainingArguments):
 
     execution_contract: ClassVar[ExecutionContract] = DIFFERENTIABLE_REWARD_EXECUTION_CONTRACT
     scheduler_requirement: ClassVar[SchedulerRequirement] = EULER_ODE_REPLAY_SCHEDULER_REQUIREMENT
+    supports_sharded_auxiliary_execution: ClassVar[bool] = True
     trainer_type: Literal["refl"] = field(default="refl")
     group_size: int = field(default=1)
     ema_decay: float = field(default=0.0)

@@ -270,7 +270,8 @@ class DiffusionOPDTrainingArguments(TrainingArguments):
                 teacher.guidance_scale = float(teacher.guidance_scale)
 
     def validate_configuration(self, args: Any) -> None:
-        """Validate DiffusionOPD student/teacher configuration before model loading."""
+        """Validate DiffusionOPD student/teacher and dataset routing before model loading."""
+        super().validate_configuration(args)
         if args.model_args.finetune_type not in ("lora", "full"):
             raise ValueError(
                 "DiffusionOPD supports model.finetune_type in ('lora', 'full'), received "
@@ -283,6 +284,30 @@ class DiffusionOPDTrainingArguments(TrainingArguments):
                         f"train.teachers[{i}].base_model_path is only used when merging a LoRA "
                         "teacher into a full-weight student (model.finetune_type='full')."
                     )
+        if not self.teachers:
+            return
+        train_names = {d.name for d in args.data_args.training_datasets}
+        if not train_names:
+            raise ValueError(
+                "DiffusionOPD requires `data.datasets` with at least one training dataset, "
+                "but none were found. Declare each teacher's dataset under `data.datasets`."
+            )
+        for i, teacher in enumerate(self.teachers):
+            unknown = [d for d in teacher.applicable_datasets if d not in train_names]
+            if unknown:
+                raise ValueError(
+                    f"DiffusionOPD teacher[{i}] (name={teacher.name!r}, path={teacher.path!r}) references "
+                    f"dataset(s) {unknown} not in training datasets {sorted(train_names)}. "
+                    "Each `applicable_datasets` entry must match a `data.datasets[*].name` whose `train` is enabled."
+                )
+        covered = {ds for t in self.teachers for ds in t.applicable_datasets}
+        uncovered = sorted(train_names - covered)
+        if uncovered:
+            raise ValueError(
+                f"DiffusionOPD training dataset(s) {uncovered} are not distilled by any teacher. "
+                f"Each `data.datasets[*].name` with `train.enabled` must appear in exactly one "
+                f"teacher's `applicable_datasets`. Declared teachers cover: {sorted(covered)}."
+            )
 
     def get_preprocess_guidance_scale(self) -> float:
         """Encode negative prompts if the student OR any teacher uses CFG > 1.

@@ -63,5 +63,15 @@ class SFTTrainingArguments(OfflineFlowMatchingTrainingArguments):
         """Return false because supervised flow matching has no reference branch."""
         return False
 
+    def validate_adapter_class(self, adapter_cls: type, config) -> None:
+        """Validate adapter-owned SFT condition-dropout compatibility pre-load."""
+        from ...models.sft_dropout import resolve_sft_dropout
+
+        resolve_sft_dropout(
+            adapter_cls,
+            config.model_args.model_name_or_path,
+            self.condition_dropout,
+        )
+
 
 __all__ = ["SFTTrainingArguments"]

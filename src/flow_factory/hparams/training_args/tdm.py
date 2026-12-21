@@ -125,6 +125,7 @@ class TDMTrainingArguments(DMD2TrainingArguments):
     """Configure deterministic few-step trajectory distribution matching."""
 
     scheduler_requirement: ClassVar[SchedulerRequirement] = MARKOV_ODE_SCHEDULER_REQUIREMENT
+    fixed_auto_gradient_accumulation_steps: ClassVar[int | None] = None
 
     gradient_step_per_epoch: int = field(
         default=1,
@@ -186,6 +187,17 @@ class TDMTrainingArguments(DMD2TrainingArguments):
         """
         del args
         return self.num_inference_steps
+
+    def validate_batch_geometry(self, args: Any) -> None:
+        """Require accumulation steps divisible by the trajectory boundary count."""
+        super().validate_batch_geometry(args)
+        accumulation_steps = self.gradient_accumulation_steps
+        if accumulation_steps % self.num_inference_steps:
+            raise ValueError(
+                f"{self.trainer_type} requires gradient_accumulation_steps to "
+                f"be divisible by num_inference_steps={self.num_inference_steps}; "
+                f"received gradient_accumulation_steps={accumulation_steps}"
+            )
 
     @staticmethod
     def _validate_replay_tolerance(value: object, field_name: str) -> float:
