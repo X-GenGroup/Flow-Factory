@@ -302,9 +302,13 @@ class PickScoreRankRewardModel(GroupwiseRewardModel):
                 all_scores.append(batch_scores)
             raw_scores = torch.cat(all_scores, dim=0)
 
-        # Rank-based rewards: (0, 1, ..., n-1) / n
-        ranks = raw_scores.argsort().argsort()
-        rewards = ranks.float() / group_size
+        if not torch.isfinite(raw_scores).all():
+            raise ValueError("PickScore_Rank requires finite raw scores")
+        # Equal scores share the mean zero-based rank of their interval [lo, hi).
+        ordered = raw_scores.sort().values
+        lo = torch.searchsorted(ordered, raw_scores)
+        hi = torch.searchsorted(ordered, raw_scores, right=True)
+        rewards = (lo + hi - 1).float() * 0.5 / group_size
 
         return RewardModelOutput(rewards=rewards, extra_info={})
 
