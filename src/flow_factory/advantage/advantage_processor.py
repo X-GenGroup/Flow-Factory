@@ -502,11 +502,10 @@ class AdvantageProcessor:
     def _global_mean_std(self, values: np.ndarray) -> tuple:
         """Compute global mean and std for *values*.
 
-        Rank-local arrays and subgroup gathers are all-reduced as
-        ``(count, sum, sum_sq)`` in a single call; identical subgroup copies
-        scale every term equally, so the statistics stay exact. An array
-        gathered across all ranks is reduced directly with NumPy — no
-        communication needed.
+        Rank-local arrays and subgroup gathers use two FP64 reductions:
+        first count and sum, then the sum of squared deviations from the
+        global mean. Identical subgroup copies scale both totals equally.
+        Fully gathered arrays need no communication.
 
         The reduction spans data-parallel replicas rather than launched ranks.
         A mean and a standard deviation would in fact survive the uniform
@@ -516,14 +515,16 @@ class AdvantageProcessor:
         saved explicitness. The ``count`` term is not invariant at all.
         """
         if self.group_on_same_rank or not self.group_coordinator.uses_global_collective:
-            t = torch.tensor(
-                [float(len(values)), float(np.sum(values)), float(np.sum(values**2))],
-                device=self.accelerator.device,
+            values = np.asarray(values, dtype=np.float64)
+            reduce_sum = self.group_coordinator.reduce_sum_across_replicas
+            totals = torch.tensor(
+                [values.size, values.sum()], dtype=torch.float64, device=self.accelerator.device
             )
-            t = self.group_coordinator.reduce_sum_across_replicas(t)  # 1 call, 3 scalars
-            n, s, ss = t[0].item(), t[1].item(), t[2].item()
-            mean = s / n
-            std = max((ss / n - mean**2) ** 0.5, 1e-6)
+            count, total = reduce_sum(totals).tolist()
+            mean = total / count
+            # Center before squaring to preserve small differences around a large mean.
+            squared = totals.new_tensor([np.square(values - mean).sum()])
+            std = max((reduce_sum(squared).item() / count) ** 0.5, 1e-6)
         else:
             mean = float(np.mean(values))
             std = max(float(np.std(values)), 1e-6)

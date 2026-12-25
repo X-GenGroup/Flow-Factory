@@ -3,10 +3,12 @@
 from itertools import permutations
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 from PIL import Image
 
+from flow_factory.advantage.advantage_processor import AdvantageProcessor
 from flow_factory.rewards.geneval import GenEvalRewardModel
 from flow_factory.rewards.pick_score import PickScoreRankRewardModel
 
@@ -65,3 +67,25 @@ def test_pickscore_tied_video_means():
 def test_pickscore_rejects_invalid_raw_scores(invalid):
     with pytest.raises(ValueError, match="finite"):
         _ranker()(["prompt"] * 2, image=[0, invalid])
+
+
+@pytest.mark.parametrize("rank_local", [False, True])
+@pytest.mark.parametrize("offset", [0.5, 1e6])
+def test_small_global_std_matches_gathered_values(rank_local, offset):
+    coord = SimpleNamespace(
+        groups_are_rank_local=rank_local,
+        uses_global_collective=False,
+        reduce_sum_across_replicas=lambda tensor: tensor * 2,
+    )
+    processor = AdvantageProcessor(
+        accelerator=SimpleNamespace(device="cpu"),
+        reward_weights={"score": {"default": 1}},
+        group_size=2,
+        group_coordinator=coord,
+    )
+    values = offset + np.array([-1, 1], dtype=np.float64) * 2**-13
+    mean, std = processor._global_mean_std(values)
+    assert mean == offset
+    assert std == pytest.approx(2**-13)
+    np.testing.assert_allclose((values - mean) / std, [-1, 1])
+    assert processor._global_mean_std(np.ones(2)) == (1.0, 1e-6)
