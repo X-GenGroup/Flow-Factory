@@ -31,7 +31,7 @@ from accelerate import Accelerator
 
 from ..rewards import RewardProcessor
 from ..samples import LEGACY_SOURCE_ID, BaseSample
-from ..utils.dist import global_tensor_stats_batch
+from ..utils.dist import gather_aligned_floating_tensors, global_tensor_stats_batch
 from ..utils.group_coordinator import GroupCoordinator
 from ..utils.logger_utils import setup_logger
 
@@ -499,36 +499,28 @@ class AdvantageProcessor:
             values = torch.as_tensor(values).to(self.accelerator.device)
         return values
 
-    def _global_mean_std(self, values: np.ndarray) -> tuple:
-        """Compute global mean and std for *values*.
+    def _global_mean_std(self, values: np.ndarray) -> tuple[float, float]:
+        """Pool the population moments in one gather of three FP64 scalars per DP replica.
 
-        Rank-local arrays and subgroup gathers use two FP64 reductions:
-        first count and sum, then the sum of squared deviations from the
-        global mean. Identical subgroup copies scale both totals equally.
-        Fully gathered arrays need no communication.
-
-        The reduction spans data-parallel replicas rather than launched ranks.
-        A mean and a standard deviation would in fact survive the uniform
-        duplication a tensor-parallel group produces, since every term scales
-        together — but these statistics normalize advantages, so resting the
-        objective on a cancellation that nothing enforces is not worth the
-        saved explicitness. The ``count`` term is not invariant at all.
+        Fully gathered rewards and single replicas already have all observations.
+        Equal-size subgroups repeat each summary equally, leaving both moments unchanged.
         """
-        if self.group_on_same_rank or not self.group_coordinator.uses_global_collective:
-            values = np.asarray(values, dtype=np.float64)
-            reduce_sum = self.group_coordinator.reduce_sum_across_replicas
-            totals = torch.tensor(
-                [values.size, values.sum()], dtype=torch.float64, device=self.accelerator.device
-            )
-            count, total = reduce_sum(totals).tolist()
-            mean = total / count
-            # Center before squaring to preserve small differences around a large mean.
-            squared = totals.new_tensor([np.square(values - mean).sum()])
-            std = max((reduce_sum(squared).item() / count) ** 0.5, 1e-6)
-        else:
-            mean = float(np.mean(values))
-            std = max(float(np.std(values)), 1e-6)
-        return mean, std
+        values = np.asarray(values, dtype=np.float64)
+        if self.group_coordinator.uses_global_collective:
+            return float(values.mean()), max(float(values.std()), 1e-6)
+
+        local_mean = values.mean() if values.size else 0.0
+        moments = torch.tensor(
+            [[values.size, local_mean, np.square(values - local_mean).sum()]],
+            dtype=torch.float64,
+            device=self.accelerator.device,
+        )
+        pooled = gather_aligned_floating_tensors(self.accelerator, {"moments": moments})
+        counts, means, local_m2 = pooled["moments"].cpu().numpy().T
+        mean = np.average(means, weights=counts)
+        # Add within-shard and between-shard variation without subtracting raw moments.
+        variance = (local_m2 + counts * np.square(means - mean)).sum() / counts.sum()
+        return float(mean), max(float(np.sqrt(variance)), 1e-6)
 
     # ------------------------------------------------------------------
     # Batched metric reduction (mode-aware)

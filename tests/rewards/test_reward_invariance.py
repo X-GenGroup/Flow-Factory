@@ -72,16 +72,17 @@ def test_pickscore_rejects_invalid_raw_scores(invalid):
 @pytest.mark.parametrize("rank_local", [False, True])
 @pytest.mark.parametrize("offset", [0.5, 1e6])
 def test_small_global_std_matches_gathered_values(rank_local, offset):
-    coord = SimpleNamespace(
-        groups_are_rank_local=rank_local,
-        uses_global_collective=False,
-        reduce_sum_across_replicas=lambda tensor: tensor * 2,
-    )
+    calls = []
+
+    def gather(tensor):
+        calls.append((tensor.numel(), tensor.dtype))
+        return torch.cat([tensor, tensor])
+
     processor = AdvantageProcessor(
-        accelerator=SimpleNamespace(device="cpu"),
+        accelerator=SimpleNamespace(device="cpu", num_processes=2, gather=gather),
         reward_weights={"score": {"default": 1}},
         group_size=2,
-        group_coordinator=coord,
+        sampler_type="rank_local" if rank_local else "global_batch",
     )
     values = offset + np.array([-1, 1], dtype=np.float64) * 2**-13
     mean, std = processor._global_mean_std(values)
@@ -89,3 +90,22 @@ def test_small_global_std_matches_gathered_values(rank_local, offset):
     assert std == pytest.approx(2**-13)
     np.testing.assert_allclose((values - mean) / std, [-1, 1])
     assert processor._global_mean_std(np.ones(2)) == (1.0, 1e-6)
+    assert calls == ([(3, torch.float64)] * 2 if rank_local else [])
+
+
+def test_global_std_combines_unequal_shards_and_between_rank_variance():
+    # The other rank has three identical observations, so its local M2 is zero.
+    def gather(tensor):
+        return torch.cat([tensor, tensor.new_tensor([3, 1e6 + 2**-12, 0]).reshape_as(tensor)])
+
+    processor = AdvantageProcessor(
+        accelerator=SimpleNamespace(device="cpu", num_processes=2, gather=gather),
+        reward_weights={"score": {"default": 1}},
+        group_size=2,
+        sampler_type="rank_local",
+    )
+    for local in (np.array([]), np.array([1e6, 1e6 + 2**-13])):
+        full = np.concatenate((local, np.full(3, 1e6 + 2**-12)))
+        mean, std = processor._global_mean_std(local)
+        assert mean == pytest.approx(full.mean(), rel=0, abs=2e-10)
+        assert std == pytest.approx(max(full.std(), 1e-6), rel=1e-6)
