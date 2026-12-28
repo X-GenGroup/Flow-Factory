@@ -336,7 +336,12 @@ class GenEvalRewardModel(PointwiseRewardModel):
 
         # Filter by base detection threshold
         mask = scores >= self._detection_threshold
-        return bboxes[mask], labels[mask], scores[mask]
+        bboxes, labels, scores = bboxes[mask], labels[mask], scores[mask]
+        # Mask2Former returns unsorted candidates. Break confidence ties by
+        # coordinates so every per-class slice uses the same reference box.
+        x1, y1, x2, y2 = bboxes.T
+        order = np.lexsort((y2, x2, y1, x1, -scores))
+        return bboxes[order], labels[order], scores[order]
 
     def _evaluate_single(
         self,

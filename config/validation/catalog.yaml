@@ -59,6 +59,82 @@ cases:
     environment:
       OMP_NUM_THREADS: '1'
     model_paths: []
+- id: reward-invariance
+  covers: [reward.invariance]
+  facets: [reward, feedback]
+  owners:
+  - src/flow_factory/rewards/geneval.py
+  - src/flow_factory/rewards/pick_score.py
+  - src/flow_factory/advantage/advantage_processor.py
+  command: [python3, -m, pytest, -q, tests/rewards/test_reward_invariance.py]
+  fixture: Permuted detections, tied image and video scores and near-constant FP64 shards.
+  fixture_kind: synthetic
+  qa: Q0
+  backend: cpu
+  topology: {nodes: 1, ranks_per_node: 1, dp_replicate: 1, dp_shard: 1, tp: 1, cp: 1, ep: 1}
+  oracle:
+    kind: assertions
+    description: Check box selection, midranks, non-finite rejection and pooled population moments.
+    reward: varying
+  artifacts: [tests/rewards/test_reward_invariance.py]
+  cost_seconds: 8
+  resources:
+    gpus: 0
+    packages: [pytest, torch, accelerate, numpy, Pillow, diffusers, transformers, peft]
+    environment: {CUDA_VISIBLE_DEVICES: '-1', OMP_NUM_THREADS: '1'}
+    model_paths: []
+- id: global-advantage-dp2
+  covers: [feedback.global_std.dp2]
+  facets: [feedback, distributed]
+  owners: [src/flow_factory/advantage/advantage_processor.py]
+  command:
+  - python3
+  - -m
+  - pytest
+  - -q
+  - tests/distributed/test_global_advantages.py::test_global_advantage_placement[2]
+  fixture: Two CPU/Gloo replicas with distinct reward distributions and complete local groups.
+  fixture_kind: synthetic
+  qa: Q0
+  backend: gloo
+  topology: {nodes: 1, ranks_per_node: 2, dp_replicate: 2, dp_shard: 1, tp: 1, cp: 1, ep: 1}
+  oracle:
+    kind: assertions
+    description: Compare rank-local and full-gather sum and GDPO to a population oracle and count summary collectives.
+    reward: varying
+  artifacts: [tests/distributed/test_global_advantages.py, tests/distributed/conftest.py]
+  cost_seconds: 12
+  resources:
+    gpus: 0
+    packages: [pytest, torch, accelerate, numpy, diffusers, transformers, peft]
+    environment: {CUDA_VISIBLE_DEVICES: '-1', OMP_NUM_THREADS: '1'}
+    model_paths: []
+- id: global-advantage-subgroups
+  covers: [feedback.global_std.subgroups]
+  facets: [feedback, distributed]
+  owners: [src/flow_factory/advantage/advantage_processor.py]
+  command:
+  - python3
+  - -m
+  - pytest
+  - -q
+  - tests/distributed/test_global_advantages.py::test_global_advantage_placement[4]
+  fixture: Four CPU/Gloo replicas form two distinct two-rank subgroups.
+  fixture_kind: synthetic
+  qa: Q0
+  backend: gloo
+  topology: {nodes: 1, ranks_per_node: 4, dp_replicate: 4, dp_shard: 1, tp: 1, cp: 1, ep: 1}
+  oracle:
+    kind: assertions
+    description: Require acquisition-wide sum and GDPO normalization across subgroup boundaries in one summary gather.
+    reward: varying
+  artifacts: [tests/distributed/test_global_advantages.py, tests/distributed/conftest.py]
+  cost_seconds: 15
+  resources:
+    gpus: 0
+    packages: [pytest, torch, accelerate, numpy, diffusers, transformers, peft]
+    environment: {CUDA_VISIBLE_DEVICES: '-1', OMP_NUM_THREADS: '1'}
+    model_paths: []
 - id: continuous-time-sampling-contracts
   covers: [time_sampling.continuous]
   facets: [objective, time_sampling]

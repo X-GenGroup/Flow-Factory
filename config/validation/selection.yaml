@@ -214,6 +214,14 @@ owners:
   - paths: [src/flow_factory/rewards/pick_score.py]
     requires: [feedback.differentiable.contracts, feedback.differentiable.pickscore]
     reason: Tensor preprocessing must preserve real pretrained scorer input derivatives and ordinary PIL score parity.
+  - paths: [src/flow_factory/rewards/pick_score.py]
+    symbols: [PickScoreRankRewardModel.__call__]
+    requires: [reward.invariance]
+    reason: Mixed scorer and ranking changes still need a tied-score witness.
+  - paths: [src/flow_factory/advantage/advantage_processor.py]
+    symbols: [AdvantageProcessor._global_mean_std]
+    requires: [reward.invariance, feedback.global_std.dp2, feedback.global_std.subgroups]
+    reason: Mixed changes must retain global normalization checks alongside streaming coverage.
   - paths: [src/flow_factory/contracts/replay.py, src/flow_factory/contracts/scheduler.py,
             src/flow_factory/hparams/scheduler_args.py, src/flow_factory/scheduler/registry.py,
             tests/hparams/test_scheduler_contracts.py]
@@ -1694,6 +1702,18 @@ reviewed_transitions:
     after_sha256: 41b40f8e339f296e1d6eafa2ed7413ce80742cb5b36b9536b3d40e0ee2274318
 
 focused_owners:
+  - paths: [src/flow_factory/rewards/geneval.py]
+    symbols: [GenEvalRewardModel._detect_objects]
+    requires: [reward.invariance]
+    reason: Permute detections with tied and distinct scores before selecting a spatial reference.
+  - paths: [src/flow_factory/rewards/pick_score.py]
+    symbols: [PickScoreRankRewardModel.__call__]
+    requires: [reward.invariance]
+    reason: Groupwise midranks consume detached scores independently of pointwise input derivatives.
+  - paths: [src/flow_factory/advantage/advantage_processor.py]
+    symbols: [AdvantageProcessor._global_mean_std, '<import:flow_factory.utils.dist.gather_aligned_floating_tensors>']
+    requires: [reward.invariance, feedback.global_std.dp2, feedback.global_std.subgroups]
+    reason: Only acquisition-wide normalization uses this helper. Streaming overlap requires global_std=false.
   - paths: [src/flow_factory/models/wan/wan2_i2v.py]
     symbols: [Wan2_I2V_Adapter.velocity_replay_mask_fields]
     requires: [algorithm.flowrdm.contracts, algorithm.art.contracts, algorithm.art.wan_composition]

@@ -4613,6 +4613,56 @@ def test_replay_policy_retains_all_factory_and_endpoint_sampling_controls():
     } <= set(native["artifacts"])
 
 
+def test_reward_invariance_routes_preserve_mixed_owner_coverage():
+    policy = yaml.safe_load((ROOT / planner.POLICY).read_text())
+    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
+    advantage = "src/flow_factory/advantage/advantage_processor.py"
+    pickscore = "src/flow_factory/rewards/pick_score.py"
+    geneval = "src/flow_factory/rewards/geneval.py"
+    semantic = {
+        advantage: [
+            "AdvantageProcessor._global_mean_std",
+            "<import:flow_factory.utils.dist.gather_aligned_floating_tensors>",
+        ],
+        pickscore: ["PickScoreRankRewardModel.__call__"],
+        geneval: ["GenEvalRewardModel._detect_objects"],
+    }
+
+    def obligations(symbols):
+        scope = {
+            "paths": list(symbols),
+            "semantic_symbols": symbols,
+            "scope_complete": True,
+            "facets": ["distributed", "feedback", "reward"],
+        }
+        return planner.infer_requirements(scope, policy, symbols)
+
+    selected, missing = planner.select_cases(catalog, obligations(semantic), [])
+    assert not missing
+    assert {case["id"] for case in selected if case["selected"]} == {
+        "repository-consistency",
+        "reward-invariance",
+        "global-advantage-dp2",
+        "global-advantage-subgroups",
+    }
+    for path in (geneval, pickscore):
+        assert set(obligations({path: semantic[path]})["obligations"]) == {
+            "repository.consistency",
+            "reward.invariance",
+        }
+
+    semantic[advantage].append("AdvantageProcessor._compute_streaming_group_advantages")
+    semantic[pickscore].append("PickScoreRewardModel.score_differentiable")
+    semantic[geneval].append("GenEvalRewardModel.__init__")
+    assert {
+        "feedback.global_std.subgroups",
+        "overlap.native.wan.subgroup_ready",
+        "reward.invariance",
+        "feedback.differentiable.pickscore",
+        f"review.owner:{geneval}",
+    } <= set(obligations(semantic)["obligations"])
+
+
 def test_differentiable_reward_admission_selects_focused_contracts():
     """Additive derivative declarations keep execution and gradient proof obligations."""
     policy = yaml.safe_load((ROOT / "config/validation/selection.yaml").read_text())
