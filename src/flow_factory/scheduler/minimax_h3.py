@@ -50,7 +50,7 @@ class MiniMaxH3SDEScheduler(SchedulerMixin, ConfigMixin, SDESchedulerMixin):
     order = 1
     accepts_explicit_sigma = True
     # Retention is serialized by SchedulerArguments, not the native solver config.
-    ignore_for_config = ["replay_steps"]
+    ignore_for_config = ["replay_steps", "num_replay_steps"]
 
     @register_to_config
     def __init__(
@@ -62,6 +62,7 @@ class MiniMaxH3SDEScheduler(SchedulerMixin, ConfigMixin, SDESchedulerMixin):
         seed: int = 42,
         dynamics_type: Literal["Flow-SDE", "Dance-SDE", "CPS", "ODE"] = "Flow-SDE",
         replay_steps: ReplaySteps = "auto",
+        num_replay_steps: int | None = None,
     ) -> None:
         """Initialize scheduler configuration and stochastic lifecycle state.
 
@@ -72,7 +73,8 @@ class MiniMaxH3SDEScheduler(SchedulerMixin, ConfigMixin, SDESchedulerMixin):
             num_sde_steps: Number of eligible indices selected per rollout.
             seed: Seed for stochastic transition selection.
             dynamics_type: Configured ODE or SDE dynamics.
-            replay_steps: Actual rollout transitions to retain independently of noise.
+            replay_steps: Candidate rollout transitions to retain independently of noise.
+            num_replay_steps: Optional number of candidates to replay per rollout.
         """
         self._validate_positive_number(shift, "shift")
         if not isinstance(noise_level, (int, float)) or isinstance(noise_level, bool):
@@ -98,7 +100,7 @@ class MiniMaxH3SDEScheduler(SchedulerMixin, ConfigMixin, SDESchedulerMixin):
         self.seed = seed
         self.dynamics_type = dynamics_type
         self._is_eval = False
-        self.set_replay_steps(replay_steps)
+        self.set_replay_steps(replay_steps, num_replay_steps)
         self.num_inference_steps: Optional[int] = None
         self.sigmas: Optional[torch.Tensor] = None
         self.timesteps: Optional[torch.Tensor] = None
@@ -259,19 +261,17 @@ class MiniMaxH3SDEScheduler(SchedulerMixin, ConfigMixin, SDESchedulerMixin):
         """Return stochastic transition indices selected by the current seed."""
         if self.num_sde_steps >= len(self.sde_steps):
             return self.sde_steps
-        generator = torch.Generator().manual_seed(self.seed)
-        selected = torch.randperm(len(self.sde_steps), generator=generator)[: self.num_sde_steps]
-        return self.sde_steps[selected]
+        return self.select_random_step_indices(self.sde_steps, self.num_sde_steps)
 
     def get_train_timesteps(self) -> torch.Tensor:
         """Return framework scheduler times selected for training."""
         self._require_schedule()
-        return self.timesteps[self.train_timesteps]
+        return self.timesteps[self.replay_step_indices]
 
     def get_train_sigmas(self) -> torch.Tensor:
         """Return sigma values selected for training."""
         self._require_schedule()
-        return self.sigmas[self.train_timesteps]
+        return self.sigmas[self.replay_step_indices]
 
     def get_noise_levels(self) -> torch.Tensor:
         """Return per-transition noise levels, non-zero only at ``current_sde_steps``."""

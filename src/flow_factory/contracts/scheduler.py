@@ -317,6 +317,11 @@ def validate_scheduler_contract(
         solver_label=f"scheduler.solver={solver!r}",
     )
 
+    if not requirement.require_replay_transitions and scheduler_args.num_replay_steps is not None:
+        raise ValueError(
+            f"{algorithm_name} does not use scheduler.num_replay_steps, "
+            f"received {scheduler_args.num_replay_steps!r}"
+        )
     if requirement.require_replay_transitions:
         scheduler_args.validate_replay_selection(
             training_args.num_inference_steps,

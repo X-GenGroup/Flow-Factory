@@ -22,7 +22,7 @@ LoRA or full-weight checkpoint routed to one or more training datasets
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, ClassVar, List, Literal, Optional, Tuple, Union
 
 from ...contracts.execution import (
@@ -47,9 +47,8 @@ def resolve_distill_step_band(
     Single source of truth for which trajectory steps DiffusionOPD distills:
     a bare float ``f`` means ``(0, f)``; ``(frac_lo, frac_hi)`` maps to
     ``[int(T*frac_lo), int(T*frac_hi))`` with ``T = num_inference_steps``,
-    clamped to at least one step. Used both by
-    :meth:`DiffusionOPDTrainingArguments.get_num_train_timesteps` (gradient-
-    accumulation math) and the trainer's per-step loop, so the two never drift.
+    clamped to at least one step. The scheduler uses this band as its automatic
+    candidate pool before applying any per-rollout count.
     """
     if isinstance(timestep_range, (int, float)):
         frac_lo, frac_hi = 0.0, float(timestep_range)
@@ -140,9 +139,12 @@ class DiffusionOPDTrainingArguments(TrainingArguments):
 
     def get_scheduler_requirement(self) -> SchedulerRequirement:
         """Require ODE step replay for velocity-derived targets; allow ODE/SDE for ``xt``."""
-        if self.loss_target in ("v", "x0"):
-            return ODE_STEP_REPLAY_SCHEDULER_REQUIREMENT
-        return STEP_STATE_REPLAY_SCHEDULER_REQUIREMENT
+        requirement = (
+            ODE_STEP_REPLAY_SCHEDULER_REQUIREMENT
+            if self.loss_target in ("v", "x0")
+            else STEP_STATE_REPLAY_SCHEDULER_REQUIREMENT
+        )
+        return replace(requirement, require_replay_transitions=True)
 
     teachers: List[TeacherConfig] = field(
         default_factory=list,
@@ -164,7 +166,7 @@ class DiffusionOPDTrainingArguments(TrainingArguments):
                 "1000->0. A float ``f`` means the band ``[0, f]`` (the first ``f``-fraction of "
                 "steps, skipping the near-clean tail); a tuple is an explicit ``[lo, hi]`` band. "
                 "Default 0.99 matches upstream DiffusionOPD's ``timestep_fraction``. "
-                "Dynamics-agnostic (does not use ``scheduler.replay_steps``)."
+                "This defines the automatic replay pool for both ODE and SDE."
             )
         },
     )
@@ -272,6 +274,11 @@ class DiffusionOPDTrainingArguments(TrainingArguments):
     def validate_configuration(self, args: Any) -> None:
         """Validate DiffusionOPD student/teacher and dataset routing before model loading."""
         super().validate_configuration(args)
+        if args.scheduler_args.replay_steps != "auto" and self.timestep_range != (0.0, 0.99):
+            raise ValueError(
+                "DiffusionOPD requires either train.timestep_range or explicit scheduler.replay_steps, "
+                f"received {self.timestep_range!r} and {args.scheduler_args.replay_steps!r}"
+            )
         if args.model_args.finetune_type not in ("lora", "full"):
             raise ValueError(
                 "DiffusionOPD supports model.finetune_type in ('lora', 'full'), received "
@@ -324,14 +331,11 @@ class DiffusionOPDTrainingArguments(TrainingArguments):
         ]
         return max(scales)
 
-    def get_num_train_timesteps(self, args: Any) -> int:
-        """Per-micro-batch backward count = number of distilled denoising steps.
-
-        The optimize loop runs one ``accelerator.backward`` per distilled step
-        (``timestep_range`` band), so the gradient-accumulation math must scale
-        by this count for ``gradient_step_per_epoch`` to hold (mirrors GRPO
-        returning ``num_sde_steps``). Without this override the base returns 1
-        and the trainer takes ``num_distill_steps``x too many optimizer steps.
-        """
+    def default_replay_steps(self) -> list[int]:
+        """Preserve the legacy distillation band, including for stochastic xt targets."""
         lo, hi = resolve_distill_step_band(self.num_inference_steps, self.timestep_range)
-        return hi - lo
+        return list(range(lo, hi))
+
+    def get_num_train_timesteps(self, args: Any) -> int:
+        """Count one backward per selected student transition."""
+        return args.scheduler_args.get_num_replay_steps(self.num_inference_steps)

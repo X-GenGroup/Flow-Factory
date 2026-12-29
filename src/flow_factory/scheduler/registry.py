@@ -50,6 +50,7 @@ def _build_pipeline_scheduler(pipeline_scheduler: Any, scheduler_args: Any) -> S
         if not key.startswith("_")
     }
     base_config.update(scheduler_args.to_dict())
+    base_config["replay_steps"] = scheduler_args.replay_candidates
     scheduler = sde_class(**base_config)
     logger.info(f"Loaded SDE scheduler: {sde_class.__name__}")
     return scheduler

@@ -64,6 +64,7 @@ class UniPCMultistepSDEScheduler(UniPCMultistepScheduler, SDESchedulerMixin):
         seed: int = 42,
         dynamics_type: Literal["Flow-SDE", "Dance-SDE", "CPS", "ODE"] = "Flow-SDE",
         replay_steps: ReplaySteps = "auto",
+        num_replay_steps: int | None = None,
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -79,7 +80,7 @@ class UniPCMultistepSDEScheduler(UniPCMultistepScheduler, SDESchedulerMixin):
         self.seed = seed
         self.dynamics_type = dynamics_type
         self._is_eval = False
-        self.set_replay_steps(replay_steps)
+        self.set_replay_steps(replay_steps, num_replay_steps)
 
     @property
     def is_eval(self):
@@ -129,12 +130,12 @@ class UniPCMultistepSDEScheduler(UniPCMultistepScheduler, SDESchedulerMixin):
         return self.select_random_step_indices(self.sde_steps, self.num_sde_steps)
 
     def get_train_timesteps(self) -> torch.Tensor:
-        """Return the timesteps at ``train_timesteps``."""
-        return self.timesteps[self.train_timesteps]
+        """Return the timesteps at ``replay_step_indices``."""
+        return self.timesteps[self.replay_step_indices]
 
     def get_train_sigmas(self) -> torch.Tensor:
-        """Return the sigmas at ``train_timesteps``."""
-        return self.sigmas[self.train_timesteps]
+        """Return the sigmas at ``replay_step_indices``."""
+        return self.sigmas[self.replay_step_indices]
 
     def get_noise_levels(self) -> torch.Tensor:
         """Return noise levels on all timesteps, non-zero only at ``current_sde_steps``."""

@@ -436,6 +436,7 @@ class Arguments(ArgABC):
         # from the same shared config.
         self._resolve_reward_dataset_ids()
         self._resolve_scheduler_sde_defaults()
+        self.scheduler_args._auto_replay_steps = self.training_args.default_replay_steps()
         validate_replay_steps(
             self.scheduler_args.replay_steps, self.training_args.num_inference_steps
         )

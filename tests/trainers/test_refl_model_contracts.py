@@ -170,9 +170,9 @@ def test_structured_refl_uses_stored_component_sigmas_direction_and_fixed_tokens
     trainer.optimize([sample])
     expected = {}
     for i, (name, value) in enumerate(x.items()):
-        # H3 velocities point toward data. Audio/video have distinct stored clocks.
+        # H3 exposes noise-ward velocity. Audio and video keep distinct stored sigmas.
         expected[name] = torch.where(
-            masks[name], value + times.sigma[name] * value * weights[i], value
+            masks[name], value - times.sigma[name] * value * weights[i], value
         )
         torch.testing.assert_close(clean_values[0].components[name], expected[name])
     oracle = -sum(value.square().mean() for value in expected.values())

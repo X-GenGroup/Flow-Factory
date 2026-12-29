@@ -18,7 +18,12 @@ from typing import Any, List, Literal, Optional
 # src/flow_factory/hparams/scheduler_args.py
 import yaml
 
-from ..contracts.replay import ReplaySteps, resolve_replay_steps, validate_replay_steps
+from ..contracts.replay import (
+    ReplaySteps,
+    replay_count,
+    resolve_replay_steps,
+    validate_replay_steps,
+)
 from ..contracts.scheduler import validate_solver_dynamics
 from .abc import ArgABC
 
@@ -58,18 +63,34 @@ class SchedulerArguments(ArgABC):
     replay_steps: ReplaySteps = field(
         default="auto",
         metadata={
-            "help": "Actual rollout transitions to retain and replay: 'auto' uses the selected "
-            "SDE steps or every ODE step; 'all' uses every step; a list selects explicit "
+            "help": "Candidate rollout transitions to retain and replay: 'auto' uses the selected "
+            "SDE steps or every ODE step unless the trainer defines a pool (OPD). "
+            "'all' uses every step; a list selects explicit "
             "0-based transitions; null or [] retains no transitions. Endpoint-only objectives "
             "keep their required final latent and sample training times through train.* instead."
         },
     )
+    num_replay_steps: int | None = field(
+        default=None,
+        metadata={
+            "help": "Draw this many distinct replay positions per rollout. Null uses the entire replay pool."
+        },
+    )
+    _auto_replay_steps: list[int] | None = field(default=None, init=False, repr=False)
+
     seed: int = field(
         default=42,
         metadata={"help": "Random seed for selecting train steps."},
     )
 
     solver: str = "pipeline"
+
+    @property
+    def replay_candidates(self) -> ReplaySteps:
+        """Resolve an objective-specific auto pool without changing the serialized recipe."""
+        if self.replay_steps == "auto" and self._auto_replay_steps is not None:
+            return self._auto_replay_steps
+        return self.replay_steps
 
     def __post_init__(self):
         validate_solver_dynamics(self.solver, self.dynamics_type)
@@ -83,15 +104,16 @@ class SchedulerArguments(ArgABC):
 
     def get_num_replay_steps(self, num_steps: int) -> int:
         """Count configured replay terms without selecting positions or drawing RNG."""
-        if self.replay_steps == "auto":
-            if self.dynamics_type == "ODE":
-                return num_steps
-            if self.num_sde_steps is not None:
-                return self.num_sde_steps
-            return len(self.sde_steps) if self.sde_steps is not None else num_steps - 1
-        if self.replay_steps == "all":
-            return num_steps
-        return len(self.replay_steps or [])
+        candidates = self.replay_candidates
+        if candidates == "auto" and self.dynamics_type != "ODE":
+            size = self.num_sde_steps
+            if size is None:
+                size = len(self.sde_steps) if self.sde_steps is not None else num_steps - 1
+        elif candidates in ("auto", "all"):
+            size = num_steps
+        else:
+            size = len(candidates or [])
+        return replay_count(size, self.num_replay_steps)
 
     def validate_replay_selection(
         self, num_steps: int, *, require_stochastic: bool = False
@@ -102,7 +124,7 @@ class SchedulerArguments(ArgABC):
         SDE selection, use ``auto``; explicit positions require every candidate
         to receive noise. Validation never draws a stochastic selection.
         """
-        validate_replay_steps(self.replay_steps, num_steps)
+        validate_replay_steps(self.replay_candidates, num_steps)
         if self.get_num_replay_steps(num_steps) < 1:
             raise ValueError(
                 "This objective requires at least one scheduler.replay_steps transition; "
@@ -133,6 +155,8 @@ class SchedulerArguments(ArgABC):
     def to_dict(self) -> dict[str, Any]:
         result = super().to_dict()
         # Automatic selection preserves the existing execution identity/default.
+        if self.num_replay_steps is None:
+            result.pop("num_replay_steps")
         if self.solver == "pipeline":
             result.pop("solver", None)
         if self.replay_steps == "auto":

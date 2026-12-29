@@ -40,6 +40,7 @@ train:
 scheduler:
   dynamics_type: ODE
   replay_steps: [30, 31, 32, 33, 34, 35, 36, 37, 38, 39]
+  num_replay_steps: 1  # Share one late position per rollout. Omit for a fresh draw per microbatch.
 rewards:
 - name: alignment
   reward_model: pickscore

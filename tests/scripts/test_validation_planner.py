@@ -4575,6 +4575,7 @@ def test_replay_initialization_focus_keeps_objective_changes_broad(symbol):
     [
         ("TrainingArguments.validate_configuration", True),
         ("TrainingArguments.get_num_train_timesteps", True),
+        ("TrainingArguments.default_replay_steps", True),
         ("TrainingArguments.__post_init__", False),
     ],
 )

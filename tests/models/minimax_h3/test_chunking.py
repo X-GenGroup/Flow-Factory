@@ -75,6 +75,7 @@ class BlockFake(nn.Module):
         super().__init__()
         self.attn = nn.Module()
         self.attn.heads = 1
+        self.attn.head_dim = 5
         self.attn.fused_projections = False
         self.attn.to_q = nn.Linear(5, 5, bias=False)
         self.attn.to_k = nn.Linear(5, 5, bias=False)

@@ -7,7 +7,7 @@ timestep does not imply using the same latent or the same objective.
 | Choice | Configuration | What it controls |
 |---|---|---|
 | Rollout exploration | `scheduler.dynamics_type`, `noise_level`, `sde_steps`, `num_sde_steps` | Where the sampler injects SDE noise |
-| Actual transition replay | `scheduler.replay_steps` | Which recorded transitions ART/GRPO/Guard/DPPO optimize |
+| Actual transition replay | `scheduler.replay_steps`, `num_replay_steps` | Which real transitions are available to GRPO/Guard/DPPO, ART, FlowRDM, ReFL and DiffusionOPD |
 | Endpoint re-noising | `train.time_sampling_strategy`, `timestep_range`, `time_shift`, `num_train_timesteps` | How NFT/AWM/DGPO/CRD draw training coordinates and construct new noisy states |
 
 ## Shift continuous training timesteps
@@ -37,14 +37,27 @@ at that position is `750`.
 
 | Value | Replay selection | Stored states |
 |---|---|---|
-| `auto` (default) | The realized SDE steps, or every step for ODE | Both endpoints of each selected transition |
+| `auto` (default) | The realized SDE steps, or every step for ODE. OPD uses its distillation band | Both endpoints of each selected transition |
 | `all` | All `T` transitions | All `T+1` states |
 | `[0, 3, 7]` | Those transitions, in the given replay order | The union of their endpoints |
 | `null` or `[]` | No transitions | None, unless the objective separately needs a terminal state |
 
-Selection does not change the noise schedule, consume a new RNG draw, or force an
-optimizer update count. Automatic gradient accumulation uses the selected number
-of loss terms; explicitly configured accumulation keeps its existing precedence.
+The table describes the candidate pool. Leave `scheduler.num_replay_steps` unset
+or `null` to use that entire pool in its existing order. A positive integer
+smaller than the pool size draws that many positions without replacement and
+replays them in chronological order. A count larger than the available pool fails
+at configuration time.
+
+The rollout seed determines one shared draw across ranks, modalities, examples,
+optimizer windows and inner epochs. The next rollout draws again. The replay
+generator is independent of SDE selection and per-sample noise. To compare
+objectives, keep the seed, input identities, schedule and rollout counter aligned.
+Record the selected indices alongside sample IDs. Equal seeds do not imply equal
+generated images once the policies have diverged.
+
+Automatic gradient accumulation uses the number of loss terms the trainer
+consumes. Explicit accumulation keeps its existing precedence. The count is
+accepted only for trainers that consume this shared replay selection.
 
 ### GRPO, Guard and DPPO: start with `auto`
 
@@ -159,6 +172,22 @@ Also, `num_sde_steps: null` means all candidates, whereas omitting it keeps the
 default count of one. ODE generation and an empty replay selection cannot supply
 the stochastic transition likelihoods these trainers require.
 
+### Explore four transitions and optimize two
+
+```yaml
+scheduler:
+  dynamics_type: Flow-SDE
+  sde_steps: [0, 1, 2, 3, 4]
+  num_sde_steps: 4
+  replay_steps: auto
+  num_replay_steps: 2
+```
+
+If the sampler perturbs positions 0, 1, 3 and 4, replay can select 1 and 4.
+It cannot select 2. The second draw only changes which transitions are retained
+and optimized. FlowRDM can also replay deterministic positions under stochastic
+generation because its loss uses stored velocities.
+
 ### ART: select ODE transitions
 
 For ART, `auto` selects every ODE transition. An explicit list can reduce stored
@@ -178,6 +207,39 @@ pool, zero noisy steps and zero noise; `num_sde_steps` does not limit ART replay
 These are payload requirements, not restrictions on the number of optimizer
 updates or inner epochs.
 
+### ART-Flash
+
+```yaml
+train:
+  trainer_type: art
+  num_inference_steps: 10
+  gradient_accumulation_steps: auto
+scheduler:
+  dynamics_type: ODE
+  replay_steps: [0, 1, 2, 3]
+  num_replay_steps: 2
+```
+
+This follows the [ART-Flash high-noise policy](https://github.com/vanzll/DiffusionART/blob/main/docs/art-flash.md).
+Generation still runs ten steps. If the pair is 0 and 3, training replays
+`0 → 1` and `3 → 4` with their original velocities and time intervals. Both
+updates use the same pair and share the original terminal latent. The random
+sequence is specific to Flow-Factory. Start a fresh run when changing the
+replay policy for a comparison.
+
+### ReFL and DiffusionOPD
+
+- **ReFL** draws one retained position per training microbatch. With the
+  [SD3.5 recipe](../../examples/refl/lora/sd3_5/pickscore.yaml),
+  `num_replay_steps: 1` retains a single late position for the entire rollout.
+  Omit the count to let microbatches draw independently from all ten candidates.
+  Both modes perform one backward per microbatch.
+- **DiffusionOPD** uses `train.timestep_range` as its automatic pool under both
+  ODE and stochastic generation. At ten steps, the default `0.99` selects
+  positions 0 through 8. Set `num_replay_steps: 2` to draw two positions from
+  this band. For a custom list or `all`, omit `train.timestep_range`.
+  Collection, the teacher cache and student updates share one ordered selection.
+
 ## Re-noise a terminal state
 
 NFT, AWM and DGPO save the final latent and construct a new state
@@ -194,7 +256,7 @@ For example, NFT can train at ten grid-sampled coordinates while retaining only
 one final latent. Setting `replay_steps: null` does not discard that required
 terminal state. Evaluation already requests no trajectory recording explicitly.
 
-Distillation objectives retain their existing requirements: OPD selects a band of
-real transitions through `train.timestep_range`; DMD2/TDM retain the boundaries
-their later queries need. This release does not reinterpret those controls as
-endpoint re-noising or silently replace their objective-specific selection.
+DMD2 samples a boundary per replay unit and perturbs a projected clean state.
+TDM and TDM-R1 consume all trajectory boundaries. These algorithms own their
+query schedules. DRaFT and DRTune control gradient paths through the sampler
+with their own backpropagation settings.
