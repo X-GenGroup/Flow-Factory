@@ -48,3 +48,15 @@ def resolve_replay_steps(
     if selection == "all":
         return list(range(num_steps))
     return list(selection or [])
+
+
+def replay_count(pool_size: int, count: int | None) -> int:
+    """Validate the draw against the realized candidate count, without touching RNG."""
+    if count is None:
+        return pool_size
+    if type(count) is not int or not 1 <= count <= pool_size:
+        raise ValueError(
+            f"scheduler.num_replay_steps must be null or an integer in [1, {pool_size}], "
+            f"received {count!r}"
+        )
+    return count

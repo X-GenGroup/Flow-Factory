@@ -95,7 +95,7 @@ def test_two_pass_teacher_cache_is_owned_and_replay_is_immutable():
     trainer._available_sources = set(trainer._source_to_teacher)
     samples = _samples(["dataset_a", "dataset_b"], [1.0, 1.0], 2)
     before = copy.deepcopy(samples)
-    steps = trainer._select_train_step_indices(2, (0.0, 1.0))
+    steps = trainer.adapter.get_train_step_indices()
     trainer._precompute_teacher_targets(samples, steps)
     caches = [sample.extra_kwargs["teacher_target"]["latent"] for sample in samples]
     assert not torch.equal(*caches)

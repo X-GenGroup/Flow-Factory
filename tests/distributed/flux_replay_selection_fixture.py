@@ -41,7 +41,8 @@ def make_config(root, result_dir, options):
         dynamics_type="Flow-SDE",
         sde_steps=[0, 1, 2],
         num_sde_steps=None,
-        replay_steps=[1, 0],
+        replay_steps="auto",
+        num_replay_steps=2,
         seed=17,
     )
     assert config.training_args.get_num_train_timesteps(config) == 2

@@ -20,8 +20,16 @@ from typing import Any, ClassVar, Dict, List, Literal, Optional, Union
 import torch
 from diffusers.utils.outputs import BaseOutput
 
-from ..contracts.replay import ReplaySteps, resolve_replay_steps, validate_replay_steps
+from ..contracts.replay import (
+    ReplaySteps,
+    replay_count,
+    resolve_replay_steps,
+    validate_replay_steps,
+)
 from ..contracts.scheduler import PIPELINE_SOLVER_CAPABILITIES, SolverCapabilities
+from ..utils.base import create_generator, stable_text_id
+
+_REPLAY_STREAM = stable_text_id("rollout/replay-positions/v1")
 
 
 def stable_mean_except_batch(values: torch.Tensor) -> torch.Tensor:
@@ -120,6 +128,7 @@ class SDESchedulerMixin(ABC):
     dynamics_type: Literal["Flow-SDE", "Dance-SDE", "CPS", "ODE"]
     _is_eval: bool
     replay_steps: ReplaySteps = "auto"
+    num_replay_steps: int | None = None
 
     # ==================== Mode Management ====================
     @property
@@ -149,10 +158,11 @@ class SDESchedulerMixin(ABC):
         ...
 
     # ==================== Step Selection ====================
-    def set_replay_steps(self, selection: ReplaySteps) -> None:
+    def set_replay_steps(self, selection: ReplaySteps, count: int | None = None) -> None:
         """Bind an independent copy of the shared rollout transition selection."""
         validate_replay_steps(selection)
         self.replay_steps = list(selection) if isinstance(selection, list) else selection
+        self.num_replay_steps = count
 
     def select_random_step_indices(
         self,
@@ -160,6 +170,7 @@ class SDESchedulerMixin(ABC):
         num_steps: int,
         *,
         seed_offset: int = 0,
+        generator: torch.Generator | None = None,
     ) -> torch.Tensor:
         """Select scheduler steps reproducibly under ``set_seed``.
 
@@ -172,6 +183,7 @@ class SDESchedulerMixin(ABC):
             eligible_steps: Non-empty rank-1 integer step indices.
             num_steps: Number of distinct indices to draw.
             seed_offset: Deterministic draw counter within the current scheduler seed.
+            generator: A separate local stream for an independent selection.
 
         Returns:
             Selected indices in seeded random order.
@@ -198,7 +210,8 @@ class SDESchedulerMixin(ABC):
             )
         if not isinstance(seed_offset, int) or isinstance(seed_offset, bool) or seed_offset < 0:
             raise ValueError(f"expected non-negative int seed_offset, received {seed_offset!r}")
-        generator = torch.Generator().manual_seed(int(self.seed) + seed_offset)
+        if generator is None:
+            generator = torch.Generator().manual_seed(int(self.seed) + seed_offset)
         selected = torch.randperm(eligible_steps.numel(), generator=generator)[:num_steps]
         return eligible_steps[selected]
 
@@ -239,17 +252,29 @@ class SDESchedulerMixin(ABC):
         ...
 
     @property
-    def train_timesteps(self) -> torch.Tensor:
-        """Actual replay indices; selecting them never changes rollout noise."""
+    def replay_step_indices(self) -> torch.Tensor:
+        """Actual rollout positions shared by every rank, component and replay pass."""
         num_steps = len(self.timesteps)
         default = (
             list(range(num_steps))
             if self.dynamics_type == "ODE"
             else self.current_sde_steps.tolist()
         )
-        return torch.tensor(
+        candidates = torch.tensor(
             resolve_replay_steps(self.replay_steps, num_steps, default), dtype=torch.int64
         )
+        count = replay_count(len(candidates), self.num_replay_steps)
+        if count == len(candidates):
+            return candidates
+        # The acquisition driver has already folded in the rollout iteration. Never mix
+        # per-sample identity, rank, optimizer step or the objective into this shared draw.
+        generator = create_generator(self.seed, _REPLAY_STREAM)
+        return self.select_random_step_indices(candidates, count, generator=generator).sort().values
+
+    @property
+    def train_timesteps(self) -> torch.Tensor:
+        """Compatibility alias for zero-based replay positions (not time values)."""
+        return self.replay_step_indices
 
     @abstractmethod
     def get_train_timesteps(self) -> torch.Tensor:

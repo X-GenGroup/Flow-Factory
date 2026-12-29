@@ -289,7 +289,15 @@ def _make_config(root: Path, save_dir: Path, options: dict) -> Arguments:
                 "teacher_param_device": "cpu",
                 "teachers": _teacher_entries(root, options["teacher_spec"]),
             },
-            "scheduler": {"dynamics_type": "ODE", "noise_level": 0.0},
+            "scheduler": {
+                "dynamics_type": "ODE",
+                "noise_level": 0.0,
+                **(
+                    {"replay_steps": [0, 1, 2], "num_replay_steps": 2}
+                    if options["teacher_spec"] == "mixed_full_lora"
+                    else {}
+                ),
+            },
             "acceleration": (
                 {"shared": [{"name": "attention_backend", "params": {"backend": "native"}}]}
                 if cp_size > 1
@@ -374,9 +382,7 @@ def _backend_worker(rank: int, store_path: str, result_dir: str, options: dict) 
         trainer.adapter.rollout()
         samples = trainer.sample()
         trainer.adapter.train()
-        steps = trainer._select_train_step_indices(
-            trainer.training_args.num_inference_steps, trainer.training_args.timestep_range
-        )
+        steps = trainer.adapter.get_train_step_indices()
         trainer._precompute_teacher_targets(samples, steps)
 
         standalone_models = {}

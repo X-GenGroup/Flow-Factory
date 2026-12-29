@@ -22,10 +22,8 @@ target space is configurable as the one-step transition mean (``xt``), velocity
 self-normalization. The transition-mean target supports ODE and SDE dynamics;
 velocity-derived targets are ODE-only.
 
-The distilled denoising steps are selected by ``train.timestep_range`` (a
-fraction band of the trajectory step indices; default 0.99 = upstream
-``timestep_fraction``), independently of ``scheduler.replay_steps``.
-See ``_select_train_step_indices``.
+The scheduler selects the same replay positions for collection and both training
+passes. Automatic selection starts from the legacy ``train.timestep_range`` band.
 
 Design (2-pass, per epoch):
   sample()    -> student rolls out on-policy trajectories (tagged by source),
@@ -51,7 +49,7 @@ import math
 import os
 from collections import defaultdict
 from functools import partial
-from typing import Any, ClassVar, Dict, List, Mapping, Optional, Tuple, Union, cast
+from typing import Any, ClassVar, Dict, List, Mapping, Optional, Tuple, cast
 
 import torch
 import tqdm as tqdm_
@@ -67,7 +65,6 @@ from ....contracts.execution import (
     ExecutionContract,
 )
 from ....hparams import DiffusionOPDTrainingArguments
-from ....hparams.training_args.opd import resolve_distill_step_band
 from ....models.full_parameter_loading import detect_teacher_checkpoint_type
 from ....samples import (
     BaseSample,
@@ -294,14 +291,9 @@ class DiffusionOPDTrainer(BaseTrainer):
     def sample(self) -> List[BaseSample]:
         """Roll out on-policy student trajectories over the multi-source dataloader.
 
-        Stores only the trajectory positions needed for the distilled step band
-        (``timestep_range``): current + next latents for each step in the band.
-        Rewards are not used by the distillation loss, so no reward buffer is
-        attached; reward monitoring is left to :meth:`evaluate`.
+        Store both endpoints of every selected transition. Only evaluation uses rewards.
         """
-        train_step_indices = self._select_train_step_indices(
-            self.training_args.num_inference_steps, self.training_args.timestep_range
-        )
+        train_step_indices = self.adapter.get_train_step_indices()
         trajectory_indices = compute_trajectory_indices(
             train_timestep_indices=train_step_indices,
             num_inference_steps=self.training_args.num_inference_steps,
@@ -326,11 +318,7 @@ class DiffusionOPDTrainer(BaseTrainer):
         # Train-mode dynamics for BOTH passes (scheduler.is_eval=False) so the SDE
         # transition means are computed consistently for teacher and student.
         self.adapter.train()
-        # Distilled denoising-step band from `timestep_range` (see `_select_train_step_indices`).
-        # Same indices the rollout stored in `sample()`, so the replay aligns.
-        train_timesteps = self._select_train_step_indices(
-            self.training_args.num_inference_steps, self.training_args.timestep_range
-        )
+        train_timesteps = self.adapter.get_train_step_indices()
 
         self._precompute_teacher_targets(samples, train_timesteps)
         self._distill(samples, train_timesteps)
@@ -536,27 +524,6 @@ class DiffusionOPDTrainer(BaseTrainer):
             metrics["grad_norm"] = grad_norm
 
         self.log_data({f"train/{k}": v for k, v in metrics.items()}, step=self.step)
-
-    @staticmethod
-    def _select_train_step_indices(
-        num_inference_steps: int,
-        timestep_range: Union[float, Tuple[float, float]],
-    ) -> torch.Tensor:
-        """Trajectory step indices to distill on, from ``timestep_range``.
-
-        ``timestep_range=(frac_lo, frac_hi)`` (a bare float ``f`` is treated as
-        ``(0, f)``) selects the contiguous band of denoising transitions
-        ``[int(T*frac_lo), int(T*frac_hi))`` where ``T = num_inference_steps``.
-        Default ``0.99`` reproduces upstream DiffusionOPD's ``timestep_fraction``
-        (distill the first 99% of steps, ``int(10*0.99)=9`` -> indices ``[0..8]``,
-        skipping the near-clean tail). Deterministic and dynamics-agnostic, so it
-        does NOT use ``scheduler.replay_steps``,
-        and gives identical indices in ``sample()`` and ``optimize()``. The band
-        comes from :func:`resolve_distill_step_band`, the same resolver
-        ``get_num_train_timesteps`` uses for the gradient-accumulation count.
-        """
-        lo, hi = resolve_distill_step_band(num_inference_steps, timestep_range)
-        return torch.arange(lo, hi, dtype=torch.long)
 
     def _teacher_index_for_sample(self, sample: BaseSample) -> int:
         """Resolve a sample's teacher index from its dataset (``sample.source``).

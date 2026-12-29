@@ -165,6 +165,10 @@ class TrainingArguments(ArgABC):
 
         return type(self).sampler_selection_contract
 
+    def default_replay_steps(self) -> list[int] | None:
+        """Override the scheduler's automatic pool for an objective with its own step band."""
+        return None
+
     def get_scheduler_requirement(self) -> SchedulerRequirement:
         """Return the algorithm's mathematical scheduler requirement for this configuration."""
         return type(self).scheduler_requirement

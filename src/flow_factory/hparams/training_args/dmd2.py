@@ -25,7 +25,7 @@ from ...contracts.execution import (
     ExecutionContract,
 )
 from ...contracts.scheduler import (
-    STEP_STATE_REPLAY_SCHEDULER_REQUIREMENT,
+    ODE_STEP_REPLAY_SCHEDULER_REQUIREMENT,
     SchedulerRequirement,
 )
 from ..optimizer_args import AdamWOptimizerArguments, OptimizerArguments
@@ -58,7 +58,7 @@ class DMD2TrainingArguments(TrainingArguments):
     """Configure data-free DMD2 distribution matching."""
 
     execution_contract: ClassVar[ExecutionContract] = ONLINE_NO_FEEDBACK_EXECUTION_CONTRACT
-    scheduler_requirement: ClassVar[SchedulerRequirement] = STEP_STATE_REPLAY_SCHEDULER_REQUIREMENT
+    scheduler_requirement: ClassVar[SchedulerRequirement] = ODE_STEP_REPLAY_SCHEDULER_REQUIREMENT
     auto_align_batch_geometry: ClassVar[bool] = False
     fixed_auto_gradient_accumulation_steps: ClassVar[Optional[int]] = 1
     # Roles whose `optimizers[*].update_frequency` may exceed 1. The generator (and the

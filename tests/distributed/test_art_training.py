@@ -53,6 +53,7 @@ def _config(root, output, options):
     from flow_factory.hparams import Arguments
 
     flux = options["model"] == "flux"
+    flash = options.get("flash", False)
     return Arguments.from_dict(
         {
             "mixed_precision": "bf16",
@@ -95,7 +96,7 @@ def _config(root, output, options):
                 "per_device_batch_size": 1,
                 "resolution": [64, 64] if flux else [32, 32],
                 **({} if flux else {"num_frames": 5, "frame_rate": 4}),
-                "num_inference_steps": 3,
+                "num_inference_steps": 5 if flash else 3,
                 "guidance_scale": 3.5 if flux else 1.0,
                 "group_size": 2,
                 "unique_sample_num_per_epoch": 4,
@@ -105,7 +106,11 @@ def _config(root, output, options):
                 "shuffle_samples": True,
                 "advantage_aggregation": "sum",
             },
-            "scheduler": {"dynamics_type": "ODE", "seed": 17},
+            "scheduler": {
+                "dynamics_type": "ODE",
+                "seed": 17,
+                **({"replay_steps": [0, 1, 2, 3], "num_replay_steps": 2} if flash else {}),
+            },
             "rewards": [
                 {
                     "name": "score",
@@ -203,6 +208,7 @@ def _worker(rank, store_path, result_dir, options):
             # Use the actual trainer's old callbacks; audit before any new update.
             cycle = {
                 "samples": [int(s.sampling_sample_id) for s in samples],
+                "positions": trainer.adapter.get_train_step_indices().tolist(),
                 "training": [],
                 "anchors": [],
             }
@@ -321,7 +327,7 @@ def _worker(rank, store_path, result_dir, options):
             dist.destroy_process_group()
 
 
-def _run(path, fixture, model, tp=1, cp=1, resume=None, common_state=None, train=None):
+def _run(path, fixture, model, tp=1, cp=1, resume=None, common_state=None, train=None, flash=False):
     options = {
         "fixture": str(fixture),
         "model": model,
@@ -330,6 +336,7 @@ def _run(path, fixture, model, tp=1, cp=1, resume=None, common_state=None, train
         "resume": resume,
         "common_state": common_state,
         "train": train or {},
+        "flash": flash,
     }
     results = run_gloo_ranks(_worker, path, 2 * tp * cp, options, timeout=600)
     assert all("error" not in r for r in results), results
@@ -337,6 +344,9 @@ def _run(path, fixture, model, tp=1, cp=1, resume=None, common_state=None, train
         torch.load(path / f"observations-{r}.pt", weights_only=False) for r in range(2 * tp * cp)
     ]
     for record in records[1:]:
+        assert [c["positions"] for c in record["cycles"]] == [
+            c["positions"] for c in records[0]["cycles"]
+        ]
         _compare(record["final"]["parameters"], records[0]["final"]["parameters"], exact=True)
     if resume is None and common_state is None:
         for record in records:
@@ -367,18 +377,29 @@ def _compare_float32_continuation(actual, expected):
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two CUDA devices")
-@pytest.mark.parametrize("updates,inner_epochs", [(2, 1), (3, 2)])
-def test_art_flux_ddp_resume(tmp_path, updates, inner_epochs):
+@pytest.mark.parametrize("updates,inner_epochs,flash", [(2, 1, False), (3, 2, False), (2, 1, True)])
+def test_art_flux_ddp_resume(tmp_path, updates, inner_epochs, flash):
     fixture = tmp_path / "fixture"
     _build_fixture(fixture, "flux")
     train = {"gradient_step_per_epoch": updates, "num_inner_epochs": inner_epochs}
     if inner_epochs > 1:
         train["kl_threshold"] = 1e6  # Isolate scheduling from separately tested mask branches.
-    baseline = _run(tmp_path / "baseline", fixture, "flux", train=train)
+    baseline = _run(tmp_path / "baseline", fixture, "flux", train=train, flash=flash)
     checkpoints = list((tmp_path / "baseline" / "saves").rglob("checkpoint-1"))
     assert len(checkpoints) == 1
-    resumed = _run(tmp_path / "resumed", fixture, "flux", resume=str(checkpoints[0]), train=train)
+    resumed = _run(
+        tmp_path / "resumed", fixture, "flux", resume=str(checkpoints[0]), train=train, flash=flash
+    )
     for original, continued in zip(baseline, resumed, strict=True):
+        if flash:
+            for cycle in original["cycles"]:
+                positions = cycle["positions"]
+                assert (
+                    len(positions) == 2
+                    and positions == sorted(set(positions))
+                    and max(positions) < 4
+                )
+            assert continued["cycles"][0]["positions"] == original["cycles"][1]["positions"]
         _compare(continued["loaded"], original["saved"][1], exact=True)
         if inner_epochs == 1:
             _compare(

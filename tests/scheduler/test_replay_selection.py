@@ -287,3 +287,160 @@ def test_direct_scheduler_construction_and_native_identity(cls):
         )
 
     assert identity(selected) == identity(legacy)
+
+
+@pytest.mark.parametrize("cls", SCHEDULERS)
+def test_independent_replay_draw_is_shared_and_preserves_exploration(cls):
+    pool = [0, 1, 2, 3, 4]
+    settings = dict(dynamics_type="Flow-SDE", sde_steps=pool, num_sde_steps=4)
+    baseline = load_scheduler(cls(), SchedulerArguments(**settings))
+    selected = load_scheduler(cls(), SchedulerArguments(**settings, num_replay_steps=2))
+    for scheduler_instance in (baseline, selected):
+        scheduler_instance.set_timesteps(6)
+    rng = torch.random.get_rng_state()
+    pairs = []
+    for seed in (42, 43, 44, 45, 42):
+        baseline.set_seed(seed)
+        selected.set_seed(seed)
+        expected = torch.randperm(5, generator=torch.Generator().manual_seed(seed))[:4]
+        assert torch.equal(selected.current_sde_steps, expected)
+        assert torch.equal(baseline.get_noise_levels(), selected.get_noise_levels())
+        pair = selected.replay_step_indices.tolist()
+        assert pair == sorted(set(pair)) and len(pair) == 2
+        assert set(pair) <= set(expected.tolist())
+        assert selected.train_timesteps.tolist() == pair
+        pairs.append(tuple(pair))
+    assert pairs[0] == pairs[-1] and len(set(pairs)) > 1
+    assert torch.equal(rng, torch.random.get_rng_state())
+
+
+def test_art_flash_draw_and_accumulation_share_one_count():
+    args = parse(selection=[0, 1, 2, 3], num_replay_steps=2)
+    assert (
+        args.training_args.gradient_accumulation_steps
+        == parse(selection=[0, 2]).training_args.gradient_accumulation_steps
+    )
+    assert SchedulerArguments.from_dict(args.scheduler_args.to_dict()).num_replay_steps == 2
+    assert "num_replay_steps" not in SchedulerArguments().to_dict()
+    pairs = []
+    for cls in SCHEDULERS:
+        sched = load_scheduler(cls(), args.scheduler_args)
+        sched.set_timesteps(6)
+        sched.set_seed(42)
+        pairs.append(sched.replay_step_indices.tolist())
+        assert sched.current_sde_steps.numel() == 0
+        assert sched.timesteps.numel() == 6
+    assert pairs[0] == pairs[1] == pairs[2]
+    assert len(set(pairs[0])) == 2 and set(pairs[0]) <= set(range(4))
+
+
+@pytest.mark.parametrize("count", [0, -1, 3, True, 0.5, "2"])
+def test_bad_replay_counts_fail_before_loading_even_with_manual_accumulation(count):
+    with pytest.raises(ValueError, match="num_replay_steps"):
+        parse(
+            selection=[1, 3],
+            num_replay_steps=count,
+            training_values={"gradient_accumulation_steps": 1},
+        )
+
+
+def test_random_replay_does_not_relax_likelihood_or_rename_renoising():
+    with pytest.raises(ValueError, match="num_replay_steps"):
+        parse("grpo", "auto", num_sde_steps=1, num_replay_steps=2)
+    with pytest.raises(ValueError, match="stochastic"):
+        parse("grpo", [0, 2], num_sde_steps=2, num_replay_steps=1)
+    with pytest.raises(ValueError, match="num_replay_steps"):
+        parse("nft", "all", num_replay_steps=1)
+
+
+def _opd_config(dynamics, selection, count, band=0.99):
+    return Arguments.from_dict(
+        {
+            "train": {
+                "trainer_type": "diffusion-opd",
+                "loss_target": "xt",
+                "num_inference_steps": 10,
+                "timestep_range": band,
+                "teachers": [
+                    {"name": "t", "path": "local/model", "applicable_datasets": ["prompts"]}
+                ],
+            },
+            "data": {
+                "datasets": [
+                    {
+                        "name": "prompts",
+                        "dataset_dir": "data",
+                        "train": {"enabled": True, "weight": 1},
+                    }
+                ]
+            },
+            "scheduler": {
+                "dynamics_type": dynamics,
+                "replay_steps": selection,
+                "num_replay_steps": count,
+            },
+            "log": {"save_dir": ".scratch/opd-replay"},
+        }
+    )
+
+
+@pytest.mark.parametrize("dynamics", ["ODE", "Flow-SDE"])
+def test_opd_auto_preserves_legacy_band_and_allows_sharing_a_subset(dynamics):
+    legacy = _opd_config(dynamics, "auto", None)
+    assert legacy.scheduler_args.replay_candidates == list(range(9))
+    assert "replay_steps" not in legacy.scheduler_args.to_dict()
+    band = _opd_config(dynamics, "auto", 2, (0.25, 0.79))
+    explicit = _opd_config(dynamics, [2, 3, 4, 5, 6], 2)
+    draws = []
+    for args in (band, explicit):
+        assert args.training_args.get_num_train_timesteps(args) == 2
+        scheduler = load_scheduler(FlowMatchEulerDiscreteSDEScheduler(), args.scheduler_args)
+        scheduler.set_timesteps(10)
+        scheduler.set_seed(41)
+        draws.append(scheduler.replay_step_indices.tolist())
+    assert draws[0] == draws[1] and len(set(draws[0])) == 2
+    assert set(draws[0]) <= set(range(2, 7))
+    assert (
+        legacy.training_args.gradient_accumulation_steps * 2
+        == band.training_args.gradient_accumulation_steps * 9
+    )
+    with pytest.raises(ValueError, match="num_replay_steps"):
+        _opd_config(dynamics, "auto", 3, 0.2)
+    with pytest.raises(ValueError, match="timestep_range"):
+        _opd_config(dynamics, [0, 2], None, 0.5)
+    with pytest.raises(ValueError, match="at least one"):
+        _opd_config(dynamics, None, None)
+
+
+def test_refl_rollout_draw_does_not_multiply_the_microbatch_backward_count():
+    from pathlib import Path
+
+    import yaml
+
+    config = yaml.safe_load(Path("examples/refl/lora/sd3_5/pickscore.yaml").read_text())
+    config["log"]["save_dir"] = ".scratch/refl-replay"
+    args = Arguments.from_dict(config)
+    assert args.scheduler_args.num_replay_steps == 1
+    assert args.training_args.get_num_train_timesteps(args) == 1
+    sched = load_scheduler(FlowMatchEulerDiscreteSDEScheduler(), args.scheduler_args)
+    sched.set_timesteps(40)
+    assert len(sched.replay_step_indices) == 1
+    assert sched.replay_step_indices.item() in range(30, 40)
+    config["scheduler"].pop("num_replay_steps")
+    previous = Arguments.from_dict(config)
+    assert previous.scheduler_args.get_num_replay_steps(40) == 10
+    assert (
+        previous.training_args.gradient_accumulation_steps
+        == args.training_args.gradient_accumulation_steps
+    )
+
+
+def test_dmd2_rejects_stochastic_generation_before_allocating_roles():
+    with pytest.raises(ValueError, match="ODE"):
+        Arguments.from_dict(
+            {
+                "train": {"trainer_type": "dmd2", "gradient_step_per_epoch": 1},
+                "scheduler": {"dynamics_type": "Flow-SDE"},
+                "log": {"save_dir": ".scratch/dmd-replay"},
+            }
+        )

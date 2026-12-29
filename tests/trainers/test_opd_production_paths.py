@@ -421,6 +421,8 @@ def _trainer(
     events = events if events is not None else adapter.events
     trainer = object.__new__(DiffusionOPDTrainer)
     trainer.adapter = adapter
+    for _, scheduler in adapter.scheduler_group.items():
+        scheduler.train_timesteps = torch.arange(num_inference_steps)
     trainer.training_args = TrainingArgsFake(
         seed=5,
         guidance_scale=3.0,
@@ -636,9 +638,7 @@ def test_optimize_matches_each_sample_to_its_own_routed_teacher_target() -> None
 
 
 def _cached_batch(trainer: DiffusionOPDTrainer, samples: List[BaseSample]) -> Any:
-    train_steps = trainer._select_train_step_indices(
-        trainer.training_args.num_inference_steps, trainer.training_args.timestep_range
-    )
+    train_steps = trainer.adapter.get_train_step_indices()
     trainer._precompute_teacher_targets(samples, train_steps)
     return BaseSample.stack(samples)
 
