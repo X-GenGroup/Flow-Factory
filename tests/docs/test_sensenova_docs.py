@@ -68,11 +68,10 @@ def test_internal_docs_distinguish_sensenova_from_bagel_packing() -> None:
     conventions = _text(".agents/knowledge/topics/adapter_conventions.md")
 
     assert "ordered variable-count references" in architecture
-    assert "rather than Bagel-style NaViT packing" in architecture
+    assert "independent B=1 prefixes" in architecture
     assert "SenseNova ragged I2I is per-sample, not NaViT-packed" in conventions
     assert "SenseNovaI2ISample" in conventions
-    assert "all 14 adapters" in conventions
-    assert "SD3.5, Z-Image, SenseNova" in conventions
+    assert "| SD3.5, Z-Image, SenseNova | CONV |" in conventions
 
 
 def test_project_guides_include_sensenova_components_and_examples() -> None:

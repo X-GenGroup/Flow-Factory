@@ -46,16 +46,21 @@ and seed dispatch, and its immutable names must equal `trajectory_component_orde
 ### 6. Execution Contract and Stage Order
 Every trainer and its training arguments declare the same immutable acquisition/feedback
 `ExecutionContract`. Generation + runtime reward preserves Data Preprocessing → K-Repeat →
-Trajectory Generation → Reward → Advantage → Policy Optimization. Dataset + no feedback exhausts
+Trajectory Generation → Reward → Advantage → Policy Optimization. Generation with
+differentiable feedback scores inside the objective. Generation with no feedback
+skips training rewards and advantages. Dataset + no feedback exhausts
 the finite loader through `optimize_batch()` and must not call rollout/reward stages. Do not infer
 either axis from batch fields or make it user-configurable independently of `trainer_type`.
 
 ### 7. Coupled vs Decoupled Paradigm
 - **Coupled** (GRPO, GRPO-Guard, DPPO): Training timesteps are coupled with SDE-based sampling. Requires log-probability computation. Must use SDE dynamics (`Flow-SDE`, `Dance-SDE`, `CPS`).
 - **Decoupled** (SFT, offline DPO, online DPO, NFT, AWM, DGPO, CRD, TDM-R1): Training timesteps are decoupled from sampling. They may use ODE subject to algorithm-specific rules; TDM-R1 requires ODE.
-- **Distillation** (`diffusion-opd`, DMD2, TDM): Generated acquisition with no runtime reward/advantage stage. DiffusionOPD supports ODE or SDE; DMD2 and TDM require ODE.
+- **Generated distillation** (`diffusion-opd`, DMD2, TDM): Generated acquisition with no runtime reward/advantage stage. DiffusionOPD supports ODE or SDE; DMD2 and TDM require ODE. SwD instead uses dataset acquisition with no feedback.
 
-Mixing paradigms (e.g., using `ODE` dynamics with `GRPO`) will produce incorrect gradients silently.
+Validate [solver requirements](../../src/flow_factory/contracts/scheduler.py) before
+loading. GRPO with ODE fails during configuration because it requires stochastic
+transition likelihoods. See the [workflow](../../guidance/training/workflow.md#overview)
+for feedback and acquisition independently of these objective examples.
 
 ### 8. Component Offloading Lifecycle
 Text and condition encoders are loaded for preprocessing, then may be offloaded before the
@@ -69,7 +74,7 @@ All target components (trainable **and** frozen-but-shardable) are bundled into 
 ### 9a. Sampler Geometric Constraints
 Generation sampler geometry is owned by `SamplerLayoutContract` and realized by one immutable
 `SamplingPlan`; alignment must not branch on sampler class names. Let U=unique groups, K=group
-size, W=world size, and B=per-device batch size. Every layout closes complete rank batches.
+size, W=logical data-parallel size, and B=per-device batch size. Every layout closes complete rank batches.
 `rank_local` additionally requires U to be a multiple of `W*B/gcd(B,K)`; `global_batch` requires
 `K <= W*B` and `(W*B) % K == 0`; `global_tile` closes in `K/gcd(W*B,K)` batches; and
 `subgroup_tile` with R ranks per subgroup requires `W % R == 0`, closes in
@@ -95,8 +100,7 @@ Checkpoints are written and read for **trainable members only** — components w
 ### 9c. Reward/Optimization Overlap
 Reward/optimization overlap is a trainer capability below `ExecutionContract`, never another
 acquisition or feedback mode. Every rank selects the same globally ready tile before entering
-optimizer collectives. GRPO, GRPO-Guard, DPPO, NFT, AWM, CRD, online DPO, DGPO, and TDM-R1
-declare the capability. Per-sample group-relative objectives accept rank-local, global-batch,
+optimizer collectives. Use the [trainer support table](../../guidance/training/workflow/reward_optimization_overlap.md#supported-trainers) for admitted layouts. Per-sample group-relative objectives accept rank-local, global-batch,
 global-tile, or subgroup-tile work units; online DPO overlap requires rank-local groups; DGPO requires complete
 groups in each global microbatch; TDM-R1 accepts rank-local or global-batch groups. Cross-rank
 overlap supports async pointwise rewards only. All modes require async-only CPU reward clients,
@@ -143,8 +147,7 @@ and `TDMR1Trainer → TDMTrainer`; TDM-R1 reuses TDM's deterministic trajectory 
 runtime while restoring runtime reward feedback. Trainer-to-trainer inheritance creates fragile
 coupling; when in doubt, inherit from `BaseTrainer` and extract shared logic into helper methods.
 Every runtime-reward trainer delegates advantage computation to `AdvantageProcessor`. Trainers
-with feedback `none` (`diffusion-opd`, DMD2, and TDM) bypass reward/advantage structurally; their
-no-op `prepare_feedback()` overrides are compatibility shims, not the execution mechanism.
+with feedback `none` bypass training reward and advantage processing structurally.
 
 ### 11a. Four-Axis Orthogonality (Algorithms × Models × Finetune/Backend × Parallelism)
 Algorithms, models, finetune/backend execution, and model parallelism (`TP`/`SP`/`CP`) are four
@@ -278,7 +281,9 @@ component mapping iteration never defines scheduler RNG order.
 
 ## Configuration System (15–17)
 
-### 15. Pydantic Hparams Synchronization
+<a id="15-pydantic-hparams-synchronization"></a>
+
+### 15. Hparams Synchronization
 All config dataclasses live in `hparams/`. The top-level `Arguments` aggregates `DataArguments`, `ModelArguments`, `TrainingArguments`, `RewardArguments`, `LogArguments`, etc. Field changes MUST be reflected in:
 1. The dataclass definition
 2. ALL YAML configs under `examples/` (renames/removals: search-replace; new user-facing fields: add with defaults and `# Options:` comments)
@@ -293,7 +298,9 @@ The correct subclass is resolved by `get_training_args_class()`; adding an algor
 corresponding subclass and registry entry.
 
 ### 17. YAML Config Structure
-Config keys must exactly match Pydantic field names. Typos fail silently with default values. See `examples/` for canonical config templates; structure defined in `hparams/args.py`.
+Check [argument parsing](../../src/flow_factory/hparams/args.py) and the selected
+dataclass. Strict blocks reject unknown keys. Extensible blocks may forward
+`extra_kwargs`. Verify the intended consumer and the resolved configuration.
 
 ---
 

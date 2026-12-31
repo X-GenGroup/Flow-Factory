@@ -37,6 +37,11 @@ Set `use_tensor_inputs` deliberately:
 
 Condition media retains nested per-sample item structure.
 
+For [differentiable scoring](../../../../guidance/training/rewards.md#input-gradient-capabilities),
+declare `gradient_capability` and implement `score_differentiable`. Test input gradients,
+frozen scorer parameters, detached-output rejection and tail batches. Keep the
+observation-only `no_grad` example below separate from this path.
+
 ## 2. Implement the Model
 
 ```python

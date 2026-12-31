@@ -291,6 +291,7 @@ def main() -> int:
         command.add_argument("--all-files", action="store_true")
     commands.add_parser("push-check")
     commands.add_parser("cpu")
+    commands.add_parser("docs")
     for name in ("validation", "acceptance"):
         validation = commands.add_parser(name)
         validation.add_argument("arguments", nargs=argparse.REMAINDER)
@@ -325,6 +326,8 @@ def main() -> int:
             "validation_plan.py" if args.command == "validation" else "validation_acceptance.py"
         )
         return run([python(), "scripts/" + script, *args.arguments])
+    if args.command == "docs":
+        return run([python(), "-m", "pytest", "-q", "tests/docs/test_sensenova_docs.py"])
     if args.command == "cpu":
         return run(
             [
@@ -334,6 +337,7 @@ def main() -> int:
                 "-q",
                 "tests/docs/test_agent_harness.py",
                 "tests/docs/test_docstring_hygiene.py",
+                "tests/docs/test_sensenova_docs.py",
                 "tests/tools/test_quality.py",
                 "tests/tools/test_repository_consistency.py",
                 "tests/tools/test_registry_access.py",

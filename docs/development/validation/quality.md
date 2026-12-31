@@ -113,6 +113,11 @@ cancellation. They never commit or push repairs, execute privileged `pull_reques
 request GPU runners. PR titles use the existing `[modules] type: description` convention; commit
 messages are not gated. Dependency updates must retain the Python 3.11/3.12 checks.
 
+The quality job runs `python3 scripts/quality.py docs` on every PR and main push,
+including documentation-only changes. This checks the SenseNova examples and ordered
+reference inputs in the isolated quality environment. The same checks run under
+`make test-cpu`.
+
 After this workflow is green on main, a maintainer should require **quality** and **cpu-contracts**
 in the repository's main-branch ruleset/protection settings. Creating the workflow does not enable
 server-side required checks. Keep these workflows free of top-level path filters so a required

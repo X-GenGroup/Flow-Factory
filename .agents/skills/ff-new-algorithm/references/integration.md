@@ -14,7 +14,7 @@ Read `../../../../guidance/training/algorithms.md`, `../../../../guidance/traini
 Decide these independent properties before writing code:
 
 - **Acquisition**: generated collection or finite dataset (`generation` / `dataset`).
-- **Feedback**: runtime reward/advantage or none (`runtime_reward` / `none`).
+- **Feedback**: runtime scores, input gradients or none (`runtime_reward` / `differentiable_reward` / `none`).
 - **Paradigm**: `coupled`, `decoupled`, or `distillation`.
 - **Dynamics**: coupled objectives require SDE transition densities; decoupled/distillation
   objectives are solver-agnostic unless their own math narrows the choice.
@@ -27,8 +27,9 @@ Use a predefined immutable contract when it matches:
 | Composition | Constant | Examples |
 |---|---|---|
 | `generation + runtime_reward` | `ONLINE_EXECUTION_CONTRACT` | GRPO, online DPO |
+| `generation + differentiable_reward` | `DIFFERENTIABLE_REWARD_EXECUTION_CONTRACT` | ReFL, DRaFT-K, DRTune |
 | `generation + none` | `ONLINE_NO_FEEDBACK_EXECUTION_CONTRACT` | DiffusionOPD, DMD2, TDM |
-| `dataset + none` | `OFFLINE_EXECUTION_CONTRACT` | SFT, offline DPO |
+| `dataset + none` | `OFFLINE_EXECUTION_CONTRACT` | SFT, offline DPO, Pyramid-Flow, SwD |
 
 Do not infer these axes from batch fields or expose them as user-configurable fields. A genuinely new
 composition requires an explicit execution-contract/driver design, not a trainer-local branch.
@@ -69,8 +70,9 @@ class MyAlgoTrainingArguments(OfflineFlowMatchingTrainingArguments):
             raise ValueError("MyAlgoTrainingArguments requires trainer_type='my-algo'")
 ```
 
-Dataset algorithms inherit `OfflineFlowMatchingTrainingArguments` so finite-loader cadence,
-explicit accumulation, and offline flow-matching fields remain shared. Generated algorithms
+SFT and offline DPO share `OfflineFlowMatchingTrainingArguments`. For distinct
+finite objectives see Pyramid-Flow and SwD, which declare the offline contract
+on `TrainingArguments` subclasses. Generated algorithms
 inherit `TrainingArguments` and use the corresponding online contract constant. If an
 optimize/reference branch uses stronger CFG than rollout, override
 `get_preprocess_guidance_scale()` so negative conditions are encoded. Keep algorithm-owned
@@ -121,6 +123,11 @@ class MyOnlineTrainer(BaseTrainer):
 Prefer `generate_samples()` because it owns rollout mode, source/metadata propagation, reward
 buffering, acceleration context, and loader iteration. Override acquisition internals only when the
 algorithm truly needs a different collection shape and preserve those contracts.
+
+For differentiable feedback, use ReFL as a reference. Keep the training reward
+buffer out of acquisition. Preserve gradients through the clean prediction,
+decoder and scorer in optimization. Test frozen parameter ownership and finite,
+nonzero policy gradients. See [input gradients](../../../../guidance/training/rewards.md#input-gradient-capabilities).
 
 Generated no-feedback trainers select `ONLINE_NO_FEEDBACK_EXECUTION_CONTRACT`, pass no training
 reward buffer, and do not simulate absent feedback with reward no-ops. Override `_run_training_step`

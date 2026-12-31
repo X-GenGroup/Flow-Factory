@@ -29,7 +29,10 @@
 
 ## Overview
 
-Flow-Factory uses a **model adapter** pattern that wraps [diffusers](https://github.com/huggingface/diffusers) pipelines into a unified interface for online and offline fine-tuning. Each adapter maps a diffusers pipeline to a consistent API that the training loop can call without knowing model-specific details.
+The [training architecture](../architecture/README.md) puts model-specific calls behind
+a common adapter. The examples below use excerpts and pseudocode for a single-component
+Diffusers pipeline. Custom runtimes expose the same logical interfaces. Use the
+[admission checklist](#checklist) for the full set of responsibilities.
 
 The relationship is straightforward:
 
@@ -228,7 +231,7 @@ Override only when your model deviates — for example, [Wan I2V](../../src/flow
 
 Override the encoders your model consumes. The default `BaseAdapter` implementation of every per-modality encoder is a no-op `pass` that returns `None`; the default [`preprocess_func` in `BaseAdapter`](../../src/flow_factory/models/abc.py) dispatches to all four encoders and skips any that return `None`:
 
-```python
+```text
 preprocess_func(prompt, images, videos, audios, **kwargs):
     results = {}
     for inputs, encoder in [
@@ -253,7 +256,7 @@ the output-state codec. There is no need to add stub `pass` overrides for unused
 
 #### `encode_prompt`
 
-```python
+```text
 def encode_prompt(
     self,
     prompt: List[str],               # Batched text prompts
@@ -351,7 +354,7 @@ This is the core generation method, analogous to `diffusers:Pipeline.__call__()`
 
 **The method must accept both raw inputs and pre-encoded inputs** — raw inputs are used when preprocessing is disabled; pre-encoded inputs come from the cached dataset during normal training.
 
-```python
+```text
 @torch.no_grad()
 def inference(
     self,
@@ -488,11 +491,15 @@ def inference(
 
 ### Step 6: Implement `forward()`
 
-This method wraps a **single denoising step** — the body of the `for i, t in enumerate(timesteps)` loop from the *diffusers pipeline*. It calls the transformer and the scheduler.
+This example predicts velocity and uses a scheduler to advance one transition.
+Match the requested output fields. A velocity-only prediction can finish before a
+scheduler step and must preserve RNG cadence. For example, [MiniMax H3](../../src/flow_factory/models/minimax_h3/workflow.py)
+returns a `MultiModalStepOutput` with per-component velocities in that path.
 
-```python
+```text
 def forward(
     self,
+    *,
     # Timestep info
     t: torch.Tensor,                # Current timestep (scalar tensor)
     t_next: Optional[torch.Tensor] = None,  # Next timestep
@@ -837,7 +844,7 @@ BagelPseudoPipeline (pipeline.py)         BagelAdapter (bagel.py)
 
 #### 1. Create the Pseudo-Pipeline
 
-```python
+```text
 # src/flow_factory/models/my_model/pipeline.py
 
 class MyModelPseudoPipeline:
@@ -1017,7 +1024,12 @@ Before submitting a new model adapter, verify:
 - [ ] **`encode_audio()`** — Override only if your model consumes audio; handles `MultiAudioBatch` input format (text/image/video-only models inherit the no-op default)
 - [ ] **`decode_latents()`** — Required (abstract in `BaseAdapter`); returns floating `[0, 1]` media for samples and rewards
 - [ ] **`inference()`** — Accepts both raw and pre-encoded inputs; returns `List[Sample]`
-- [ ] **`forward()`** — Single denoising step; ends with `self.scheduler.step()`; returns `SDESchedulerOutput`
+- [ ] **`forward()`** — Return the requested fields for the declared components. Test replay and velocity-only requests, including RNG and active masks.
+- [ ] **Differentiable reward** — Declare `differentiable_decode_fields` and `differentiable_decode_modules`. Verify a gradient reaches the policy through the frozen decoder and scorer.
+- [ ] **Parallelism** — Declare `tensor_parallel_plan`, `sequence_parallel_plan` and `context_parallel_capability`. Validate the realized module and composed sequence boundaries. Check [parallel ownership](model-parallelism.md) and sharded target materialization.
+- [ ] **Feature extraction** — Describe hookable stacks, streams, masks, grid and token placement in [BackboneFeatureSurface](../../src/flow_factory/models/backbone_features.py). Test [tap selection and input gradients](../../tests/trainers/test_flowrdm.py).
+- [ ] **Multi-scale execution** — Declare [MultiScaleSurface](../../src/flow_factory/models/multiscale.py). Validate stage geometry and per-stage conditioning, including `initial_state_only` for progressive sampling. Exercise [scale transitions](../../tests/models/test_multiscale_surface.py) and preserve fixed coordinates.
+- [ ] **Admission** — Exercise the [cross-registry contracts](../../tests/hparams/test_execution_contracts.py). Reject unsupported combinations before loading, document the specific limitation and cover it with a negative test.
 - [ ] **Pipeline I/O contract** — Declares exact input/output media, rate, geometry, and batch semantics before enabling offline training
 - [ ] **Effective checkpoint contract (when needed)** — `_resolve_pipeline_io_contract()` narrows a class-level superset without changing public dataset or algorithm code
 - [ ] **SFT conditioning dropout** — Declare `sft_condition_dropout_policy` and exercise it through cached and raw SFT. Record each checkpoint/task's eligible conditions, protected targets, recipe evidence and cached/on-demand realization. Identify tasks outside SFT scope. Follow the [P23 model admission checklist](../../roadmap/milestones/v0.6x-sft.md#new-model-admission).

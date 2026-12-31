@@ -58,6 +58,8 @@ jobs:
           HEAD_REF: ${{ github.sha }}
         run: |
           python3 scripts/quality.py check --base "$BASE_REF" --head "$HEAD_REF"
+      - name: Check public documentation contracts
+        run: python3 scripts/quality.py docs
 
   cpu-contracts:
     if: github.event_name != 'workflow_dispatch'

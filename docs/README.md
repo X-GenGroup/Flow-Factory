@@ -5,6 +5,7 @@ implementation contracts and validation/release procedures for contributors and 
 
 | Task | Entry point |
 |---|---|
+| Trace a training run | [Training architecture](architecture/README.md) |
 | Add a model | [Model integration](development/new-model.md) |
 | Change preparation or parameter ownership | [Preparation](development/model-preparation.md) · [Parameter state](development/parameter-state.md) |
 | Set up local checks and CI | [Quality workflow](development/validation/quality.md) |
@@ -17,6 +18,7 @@ implementation contracts and validation/release procedures for contributors and 
 ## Documentation ownership
 
 - `guidance/`: readable concepts, configuration choices and user-facing support boundaries.
+- `docs/architecture/` maps shared runtime ownership and data flow.
 - `docs/development/`: contributor procedures and shared implementation contracts.
 - `docs/reference/parallelism/`: exact model/algorithm layouts, numerical obligations and evidence links.
 - `roadmap/`: work items and historical source-bound handoffs. Historical execution identities stay intact.

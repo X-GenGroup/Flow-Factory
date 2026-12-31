@@ -17,7 +17,9 @@ Decide before implementation:
 - eager Diffusers, lazy modular, or explicit pseudo component runtime;
 - canonical logical components, physical ownership roots, optional components, and aliases;
 - legacy single-component or structured multi-component trajectory;
-- online-only or lossless SFT/offline-DPO output-state support;
+- lossless offline encoding and explicit pre-load blockers for incompatible inputs,
+- [feature taps and multi-scale geometry](../../../../docs/development/new-model.md#checklist),
+  including token masks, scale context and progressive initial-state handling,
 - class-level I/O superset and any checkpoint-realized specialization;
 - supported finetune types, batch semantics, dtype policy, and FSDP2 capabilities;
 - **four-axis orthogonality (`constraints.md #11a`)**: plan full compatibility with every

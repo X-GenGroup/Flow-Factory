@@ -2,68 +2,18 @@
 
 ## Module Dependency Graph
 
-```
-                         ┌──────────┐
-                         │ cli.py   │
-                         │ train.py │
-                         └────┬─────┘
-                              │
-                    ┌─────────▼─────────┐
-                    │     Arguments     │  (hparams/)
-                    │  Top-level config │
-                    └──┬────┬────┬──────┘
-                       │    │    │
-          ┌────────────┘    │    └────────────┐
-          ▼                 ▼                  ▼
-   ┌──────────────┐  ┌──────────────┐  ┌──────────────┐
-   │  BaseTrainer  │  │ BaseAdapter  │  │BaseRewardModel│
-   │  (trainers/)  │  │  (models/)   │  │  (rewards/)  │
-   └──┬───┬───┬───┘  └──┬───┬───┬──┘  └──┬───┬───┬───┘
-      │   │   │         │   │   │         │   │   │
-      ▼   ▼   ▼         ▼   ▼   ▼         ▼   ▼   ▼
-    GRPO SFT DPO     Flux SD3 Wan     PickScore CLIP OCR
-```
-
-### Key Dependency Rules
-
-| Module | Depends On | Depended By |
-|--------|-----------|-------------|
-| `hparams/` | (standalone) | Everything |
-| `contracts/` | (standalone) | `utils/`, `data_utils/`, `models/`, `trainers/` |
-| `models/abc.py` | `hparams`, `contracts`, `samples`, `ema`, `scheduler`, `utils` | All model adapters, `trainers/abc.py` |
-| `trainers/abc.py` | `hparams`, `contracts`, `models/abc.py`, `rewards/`, `advantage/`, `data_utils/`, `logger/` | All trainer subclasses |
-| `advantage/` | `hparams`, `rewards/`, `samples/` | `trainers/abc.py` |
-| `rewards/abc.py` | `hparams` | All reward models, `trainers/abc.py` |
-| `data_utils/` | `hparams`, `contracts`, `utils` | `trainers/abc.py` |
-| `scheduler/` | (standalone) | `models/abc.py` |
-| `samples/` | `utils/` | `models/`, `rewards/`, `advantage/`, `trainers/` |
-| `ema/` | `utils/` | `models/abc.py` |
-| `logger/` | `hparams` | `trainers/abc.py` |
-| `utils/` | `contracts/` | Most modules |
-
----
+Follow the [public training architecture](../../docs/architecture/README.md) for
+entry points, execution owners and checkpoint boundaries. The repository checker
+enforces [dependency direction](../../docs/development/validation/repository-consistency.md).
 
 ## Execution Pipelines
 
-> Authoritative reference: `guidance/training/workflow.md` (async rewards and reward/optimization overlap
-> in `guidance/training/workflow/async_reward.md` and `guidance/training/workflow/reward_optimization_overlap.md`)
-
-`ExecutionContract` separates acquisition (`generation` or `dataset`) from feedback
-(`runtime_reward` or `none`). `PipelineIOContract` independently owns model input/output media,
-rates, geometry, and batching. Its role-specific input rules and output sequence compose the same
-dependency-neutral `MediaFormat`; `MediaRepresentation` owns physical
-container/layout/dtype/channel/color/range facts, while `MediaGeometry` owns resolved dimensions
-and clocks.
-
-| Composition | Driver | Optimization entry | Cycle counter |
-|---|---|---|---|
-| Generation + runtime reward | K-repeat → inference → reward → advantage | `optimize(samples)` | `rollout_iteration` |
-| Generation + no feedback | Generation/distillation path | `optimize(samples)` | `rollout_iteration` |
-| Dataset + no feedback | Finite official `DistributedSampler` traversal | `optimize_batch(batch)` | `data_epoch` |
-
-`optimizer_step` advances independently. A dataset epoch advances only after clean loader
-exhaustion; offline output media is decoded and encoded on the fly, while only prompt/input
-conditions enter the preprocessing cache.
+The trainer and its arguments declare the same immutable
+[execution contract](../../src/flow_factory/contracts/execution.py). Consult the
+[four training paths](../../guidance/training/workflow.md#overview) before editing
+an acquisition driver. Generation with `differentiable_reward` computes the score
+during optimization and bypasses runtime score buffering. A finite dataset calls
+`optimize_batch` and advances `data_epoch` only after clean exhaustion.
 
 Generated runtime-feedback trainers may separately declare a
 `RewardOptimizationOverlapContract`. `BaseTrainer` then seals the async `RewardBuffer`, builds
@@ -78,9 +28,9 @@ work-unit boundaries. `SamplingPlan` assigns group/member/sample identity before
 `GroupCoordinator` scopes only group-relative collectives while global optimizer symmetry remains
 unchanged. An `AcquisitionManifest` preserves canonical `(source_id, unique_id)`
 identity and original rollout microbatch boundaries for pack-composition-dependent adapters such
-as Bagel. Rank-local objectives close groups and GAS per work unit; TDM-R1 may close one role
-accumulation window across all work units. This capability does not change `ExecutionContract`;
-dataset and no-feedback compositions remain structurally bypassed.
+as Bagel. The trainer declares the accumulation scope. ART and FlowRDM consume
+complete rank-local groups while accumulating across tiles. This capability does not change `ExecutionContract`;
+dataset acquisition and differentiable or absent feedback bypass streamed rewards.
 Generated cycles also publish distributed critical-path timings from `BaseTrainer`: generic stage
 durations use the top-level `timing/` namespace, streamed-reward diagnostics use
 `timing/reward_overlap/`, and algorithm loss/reward metrics remain under `train/`.
@@ -96,89 +46,14 @@ because Accelerate does not persist the device RNG needed for exact continuation
 
 ## Registry System
 
-All five registries map string keys → lazy import paths. Resolution: registry lookup → fallback to direct Python path → dynamic import. See `trainers/registry.py`, `models/registry.py`, `rewards/registry.py`, `acceleration/registry.py`, `prompt_enhance/registry.py` for implementation.
+Check the [registry specifications](../../scripts/repo_checks/registries.py)
+and the selected resolver for supported keys and direct import behavior.
 
 ### Registered Components
 
-**Trainers** (`trainers/registry.py`):
-
-| Key | Class | Paradigm | Base Class |
-|-----|-------|----------|------------|
-| `sft` | `SFTTrainer` | Decoupled, dataset | `BaseTrainer` |
-| `offline-dpo` | `OfflineDPOTrainer` | Decoupled, dataset | `BaseTrainer` |
-| `grpo` | `GRPOTrainer` | Coupled | `BaseTrainer` |
-| `grpo-guard` | `GRPOGuardTrainer` | Coupled | `GRPOTrainer` |
-| `dppo` | `DPPOTrainer` | Coupled | `GRPOTrainer` |
-| `dpo` | `DPOTrainer` | Decoupled | `BaseTrainer` |
-| `dgpo` | `DGPOTrainer` | Decoupled | `BaseTrainer` |
-| `nft` | `DiffusionNFTTrainer` | Decoupled | `BaseTrainer` |
-| `awm` | `AWMTrainer` | Decoupled | `BaseTrainer` |
-| `crd` | `CRDTrainer` | Decoupled | `BaseTrainer` |
-| `diffusion-opd` | `DiffusionOPDTrainer` | Distillation, generation + no feedback | `BaseTrainer` |
-| `dmd2` | `DMD2Trainer` | Distillation, generation + no feedback, ODE | `BaseTrainer` |
-| `tdm` | `TDMTrainer` | Distillation, generation + no feedback, ODE | `BaseTrainer` |
-| `tdm-r1` | `TDMR1Trainer` | Decoupled, generation + runtime reward, ODE | `TDMTrainer` |
-
-**Flat hierarchy**: New trainers inherit from `BaseTrainer` directly. The sanctioned existing
-extensions are `GRPOGuardTrainer → GRPOTrainer`, `DPPOTrainer → GRPOTrainer`, and
-`TDMR1Trainer → TDMTrainer`; see constraint #11.
-
-**Model Adapters** (`models/registry.py`):
-| Key | Class | Task |
-|-----|-------|------|
-| `sd3-5` | `SD3_5Adapter` | Text-to-Image |
-| `flux1` | `Flux1Adapter` | Text-to-Image |
-| `flux1-kontext` | `Flux1KontextAdapter` | Image-to-Image |
-| `flux2` | `Flux2Adapter` | Text-to-Image & Image(s)-to-Image |
-| `flux2-klein` | `Flux2KleinAdapter` | Text-to-Image & Image(s)-to-Image |
-| `flux3` | `Flux3Adapter` | Text-to-Image & Image(s)-to-Image |
-| `qwen-image` | `QwenImageAdapter` | Text-to-Image |
-| `qwen-image-edit-plus` | `QwenImageEditPlusAdapter` | Image(s)-to-Image |
-| `qwen-image-2.1` | `QwenImage21Adapter` | Text-to-Image & Image(s)-to-Image |
-| `z-image` | `ZImageAdapter` | Text-to-Image |
-| `wan2_t2v` | `Wan2_T2V_Adapter` | Text-to-Video |
-| `wan2_i2v` | `Wan2_I2V_Adapter` | Image-to-Video |
-| `ltx2_t2av` | `LTX2_T2AV_Adapter` | Text-to-Audio-Video |
-| `ltx2_i2av` | `LTX2_I2AV_Adapter` | Image-to-Audio-Video |
-| `minimax-h3-t2va` | `MiniMaxH3T2VAAdapter` | Text-to-Video-Audio |
-| `minimax-h3-fl2va` | `MiniMaxH3FL2VAAdapter` | Sparse First/Last-Frame-to-Video-Audio |
-| `minimax-h3-ref2va` | `MiniMaxH3Ref2VAAdapter` | Ordered-Reference-to-Video-Audio |
-| `bagel` | `BagelAdapter` | Text-to-Image & Image(s)-to-Image (T2I & I2I both batched via NaViT packing; subset-round packing handles variable I2I reference-image count, no per-sample fallback — see `topics/adapter_conventions.md`) |
-| `sensenova` | `SenseNovaAdapter` | Text-to-Image & Image(s)-to-Image (SenseNova-U1 1.0/1.5; ordered variable-count references remain grouped in `images` and preserve within-type order; independent samples use B=1 prefixes rather than Bagel-style NaViT packing) |
-
-**Reward Models** (`rewards/registry.py`):
-| Key | Class | Type |
-|-----|-------|------|
-| `pickscore` | `PickScoreRewardModel` | Pointwise |
-| `pickscore_rank` | `PickScoreRankRewardModel` | Groupwise |
-| `clip` | `CLIPRewardModel` | Pointwise |
-| `clap` | `CLAPRewardModel` | Pointwise |
-| `imagebind` | `ImageBindRewardModel` | Pointwise |
-| `ocr` | `OCRRewardModel` | Pointwise |
-| `vllm_evaluate` | `VLMEvaluateRewardModel` | Pointwise |
-| `rational_rewards_t2i` | `RationalRewardsT2IRewardModel` | Pointwise |
-| `rational_rewards_edit` | `RationalRewardsEditRewardModel` | Pointwise |
-| `geneval` | `GenEvalRewardModel` | Pointwise |
-| `geneval2_soft_tifa` | `GenEval2SoftTIFARewardModel` | Pointwise |
-| `hpsv2` | `HPSv2RewardModel` | Pointwise |
-| `qwen_image_bench` | `QwenImageBenchRewardModel` | Pointwise |
-
-**Accelerators** (`acceleration/registry.py`):
-| Key | Class | Safety | Stage | Notes |
-|-----|-------|--------|-------|-------|
-| `attention_backend` | `AttentionBackendAccelerator` | lossless | both | Sets the diffusers attention backend on every transformer (requires a `backend` param). Listed as a `shared` entry (before `torch_compile`); this is the single code path for backend selection (the old `BaseAdapter._set_attention_backend` and the `model.attn_backend` knob were both removed — a config still setting `model.attn_backend` fails fast). Bagel forces flash_attention_2 at load and does not use it. |
-| `torch_compile` | `CompileAccelerator` | lossy | both | `torch.compile` of the shared transformer (`auto` default: regional when `_repeated_blocks` is available, otherwise full; explicit regional/full overrides); applied in-place after `post_init` so checkpoint keys / param identity stay stable. Marked `lossy` because it is applied symmetrically but is **not bit-exact across rollout vs training** (Inductor's grad/no-grad graph split → intermittent ~1e-5 on-policy residual, within `clip_range`); still allowed on coupled algos, validator warns. |
-| `diffusers_cache` | `DiffusersCacheAccelerator` | lossy | rollout | Diffusers `CacheMixin` feature caching (first_block/faster/pyramid/taylorseer/magcache), gated before mutation by `supports_diffusers_cache` plus the optional `supported_diffusers_cache_policies` whitelist. MiniMax H3 T2VA/FL2VA/Ref2VA internally bridge diffusers 0.40.0 for `first_block` only and reject combination with Flow-Factory `torch_compile`. |
-
-**Prompt Enhancers** (`prompt_enhance/registry.py`), used only by `ff-prompt-enhance`, never by training:
-| Key | Class | Model |
-|-----|-------|-------|
-| `flux2` | `Flux2PromptEnhancer` | FLUX.2-dev Mistral3 text encoder (`Flux2Pipeline.upsample_prompt`) |
-| `ltx2` | `LTX2PromptEnhancer` | LTX-2 Gemma3 text encoder or LTX-2.5 Gemma4 `prompt_enhancer` (`LTX2Pipeline.enhance_prompt`) |
-| `flux3` | `Flux3PromptEnhancer` | `black-forest-labs/flux-3-image-klein-pup` |
-| `qwen-image-2.1-t2i` | `QwenImage21T2IPromptEnhancer` | `Qwen/Qwen-Image-2.1-PE-T2I` (prompt-only rows) |
-| `qwen-image-2.1-i2i` | `QwenImage21I2IPromptEnhancer` | `Qwen/Qwen-Image-2.1-PE-I2I` (image-editing rows) |
-| `openai-compatible` | `OpenAICompatiblePromptEnhancer` | Any served chat model (vLLM / OpenAI-style API) |
+- Match [trainer](../../src/flow_factory/trainers/registry.py) and [argument](../../src/flow_factory/hparams/training_args/_registry.py) keys. Check [algorithm coverage](../../guidance/parallelism/algorithms.md).
+- Resolve [model adapters](../../src/flow_factory/models/registry.py) and read the [layout table](../../guidance/parallelism/models.md). SenseNova keeps ordered variable-count references in independent B=1 prefixes. See [adapter conventions](topics/adapter_conventions.md) for ragged input handling.
+- Check [rewards](../../guidance/training/rewards.md), [acceleration](../../guidance/configuration/acceleration.md) and [prompt enhancement](../../guidance/training/prompt-enhance.md) at their respective entry points.
 
 Training feeds every dataset `prompt` to the model verbatim; prompt enhancement is a separate offline step that writes a new dataset (`guidance/training/prompt-enhance.md`).
 
@@ -202,7 +77,7 @@ Configured via the `acceleration:` block (`hparams/acceleration_args.py`): two o
 Timesteps are `[0, 1000]` (scheduler scale); sigmas are `[0, 1]` (flow-matching noise level). Details: `topics/timestep_sigma.md`.
 
 ### Adapter Pattern (Models)
-Each model adapter wraps a diffusers pipeline into the `BaseAdapter` interface:
+Adapters expose Diffusers pipelines or custom components through the `BaseAdapter` interface:
 - `preprocess_func()` — prompt/input-condition preprocessing and cache projection
 - `pipeline_io_contract` — model-neutral input/output modality and geometry declaration
 - `effective_pipeline_io_contract` — checkpoint-realized specialization of the class contract
@@ -302,19 +177,12 @@ Details: `topics/component_variants.md`.
 `AdvantageProcessor` (`advantage/advantage_processor.py`): communication-aware, consumes a
 `GroupCoordinator` to select rank-local, subgroup, or global collection. Strategies: `"sum"`
 (GRPO) and `"gdpo"`. Runtime-reward trainers delegate to
-`self.advantage_processor.compute_advantages()`. Feedback-`none` trainers (`diffusion-opd`, DMD2,
-and TDM) bypass reward and advantage stages structurally.
+`self.advantage_processor.compute_advantages()`. Trainers with feedback `none` bypass reward and advantage stages structurally.
 
 ### Configuration Hierarchy
-```
-Arguments (top-level)
-├── ModelArguments        # model_type, model_path, finetune_type, LoRA config
-├── TrainingArguments     # Algorithm-specific (SFT/offline-DPO/GRPO/DPO/etc.)
-├── SchedulerArguments    # dynamics_type, timestep_range, num_inference_steps
-├── DataArguments         # dataset, preprocessing, resolution, sampler_type
-├── MultiRewardArguments  # reward_model configs (list of RewardArguments)
-├── MultiOptimizerArguments  # YAML `optimizers:`, one entry per variant (AdamW or Muon)
-├── AccelerationArguments # YAML `acceleration:`, compile / attention backend / caching
-├── LogArguments          # logger type, verbose, project name
-└── EvaluationArguments   # evaluation settings
-```
+
+Use [Arguments.from_dict](../../src/flow_factory/hparams/args.py) to trace YAML
+blocks. `model.model_name_or_path` selects the checkpoint. Training and evaluation
+own their resolution and inference step count. The objective owns optional
+`train.timestep_range`. The scheduler owns dynamics, solver and replay selection.
+`parallelism` defines topology and `component_execution` declares auxiliary placement.
