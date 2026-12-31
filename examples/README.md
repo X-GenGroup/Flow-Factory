@@ -140,7 +140,17 @@ T2VA default scores with the `clap` and `imagebind` rewards, and FL2VA and Ref2V
 ## Offline multi-scale training
 
 These recipes use [V2 demonstrations](../guidance/training/datasets.md#offline-v2-records).
-Check the input paths, target media and launch geometry before training.
+Supply one target per record. The trainer derives the stage resolutions from that target.
+Set each `data.datasets` entry's `dataset_dir` to a manifest directory with accessible media.
+The two records in `dataset/sft_sd3_5/train.jsonl` illustrate the format only. Prepare your
+own video or audio-video dataset for the Wan and LTX2 paths.
+
+Each data replica needs a positive number of batches divisible by
+`train.gradient_accumulation_steps`. For the launch settings below, a dataset size that
+is a positive multiple of `DP × per_device_batch_size × gradient_accumulation_steps`
+gives complete windows without padding. For example, use 32 records for one window of
+SD3.5 Pyramid-Flow (4 × 2 × 4), or 16 for either SD3.5 SwD recipe (4 × 1 × 4).
+Recalculate when changing the launch or batch settings.
 
 | Objective | Recipes |
 |---|---|
