@@ -223,10 +223,13 @@ Progress uses three independent counters:
 |---|---|---|
 | `rollout_iteration` | One generation acquisition completes. | Online rollout cadence and its compatibility `epoch`. |
 | `data_epoch` | One finite offline dataloader traversal completes. | Offline epoch, sampler shuffle epoch, save/eval boundaries. |
-| `optimizer_step` | The primary role completes a successful optimizer update. | Training metrics and optimizer-step state. |
+| `optimizer_step` | The single-role step runs at a sync boundary, or the primary role of a multi-role run updates successfully. | Training metrics and optimizer-step state. |
 
-Single-role offline training advances `optimizer_step` once per successful optimizer update.
-With multiple roles, each optimizer tracks its own updates. In the
+In the shared single-role offline path, the trainer calls `optimizer.step()` at a gradient
+synchronization boundary, invokes the EMA hook and advances `optimizer_step`. It does this
+even when the mixed-precision scaler skips the underlying weight update.
+
+With multiple roles, the coordinator tracks successful updates per role. In the
 [four-step SwD recipe](../../examples/swd/lora/sd3_5/default_4step.yaml), the primary role
 is `generator`. Starting from a fresh run with no skipped steps, five complete accumulation
 windows produce five `fake` updates and one `generator` update in the fifth window.
