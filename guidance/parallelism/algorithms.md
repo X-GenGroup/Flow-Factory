@@ -1,6 +1,6 @@
 # Algorithm coverage
 
-The table covers all **19 registered trainers**. Trainers that declare the shared CP
+The table covers all **22 registered trainers**. Trainers that declare the shared CP
 training contract compute objectives from the adapter's complete prediction. The common
 backward boundary applies the CP normalization. TP/SP remain model-owned. The combination still
 has to satisfy the [model layout](models.md), [backend configuration](configuration.md), tuning
@@ -35,13 +35,15 @@ The registry keys below are the values of `train.trainer_type`.
 | `tdm` | Generated trajectories, no training rewards | Stored trajectory boundaries, conditional noise and fake-before-generator updates |
 | `tdm-r1` | Generated trajectories and runtime rewards | Fake, surrogate and generator phases with complete reward-group identity |
 | `sft` | Finite dataset, no training rewards | Target encoding, finite data partitioning and complete accumulation windows |
+| `pyramid-flow` | Finite demonstrations, no training rewards | Stage geometry, jump noise and conditioning across scales |
+| `swd` | Finite demonstrations, no training rewards | Feature masks, stage schedule and optional fake role and discriminator state |
 | `offline-dpo` | Finite preference dataset, no training rewards | Chosen/rejected arms, a frozen reference and shared forward-process noise/time |
 
 Offline training does not generate a training rollout. Reward-free distillation can use evaluation
 rewards without adding them to the training objective. See the
 [algorithm guide](../training/algorithms.md) for losses, tuning modes and recipe settings.
 
-DMD2, TDM, TDM-R1 and iTDM keep their roles in one prepared model/optimizer bundle and update them in
+DMD2, TDM, TDM-R1, iTDM and multi-role SwD keep their roles in one prepared model/optimizer bundle and update them in
 separate phases. Frozen references, EMA and teacher snapshots retain their own ownership.
 Adding TP or CP does not turn these into independent data replicas or change role cadence.
 
@@ -63,15 +65,8 @@ Packed models can depend on which samples share a forward call. Bagel and Flux3 
 pack composition during replay. Shuffling individual records out of those packs would change
 model computation even with the same weights and noise.
 
-[Reward/optimization overlap](../training/workflow/reward_optimization_overlap.md) has its own
-admission table:
-
-| Trainers | Admitted overlap sampler layouts |
-|---|---|
-| `grpo`, `grpo-guard`, `dppo`, `nft`, `awm`, `crd` | `rank_local`, `global_batch`, `global_tile`, `subgroup_tile` |
-| `dgpo` | `global_batch` |
-| `dpo`, `art`, `flowrdm` | `rank_local` |
-| `tdm-r1` | `rank_local`, `global_batch` |
+Check the [overlap support table](../training/workflow/reward_optimization_overlap.md#supported-trainers)
+for the sampler layouts each trainer can consume.
 
 These paths require asynchronous CPU rewards, tile-local statistics (`global_std: false`), one
 inner epoch, no sample shuffling, and the algorithm's complete group/accumulation windows.

@@ -15,6 +15,8 @@
      - [GRPO-Guard](#grpo-guard)
 - [DPPO](#dppo)
 - [SFT](#sft)
+- [Pyramid-Flow](pyramid_flow.md)
+- [SwD](swd.md)
 - [Offline DPO](#offline-dpo)
 - [DPO](#dpo)
    - [Core Parameters](#core-parameters)

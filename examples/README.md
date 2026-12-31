@@ -137,6 +137,26 @@ T2VA default scores with the `clap` and `imagebind` rewards, and FL2VA and Ref2V
 - [`wan2_i2v` video recipe](flowrdm/lora/wan2_i2v/default.yaml) — 3D spatiotemporal `adaptive_grid` with automatic `boundary_ratio` routing and first-frame masking.
 - [`ltx2_t2av` joint audio-video recipe](flowrdm/lora/ltx2_t2av/default.yaml) — joint `video` + `audio` taps with multi-component VJP.
 
+## Offline multi-scale training
+
+These recipes use [V2 demonstrations](../guidance/training/datasets.md#offline-v2-records).
+Supply one target per record. The trainer derives the stage resolutions from that target.
+Set each `data.datasets` entry's `dataset_dir` to a manifest directory with accessible media.
+The two records in `dataset/sft_sd3_5/train.jsonl` illustrate the format only. Prepare your
+own video or audio-video dataset for the Wan and LTX2 paths.
+
+Each data replica needs a positive number of batches divisible by
+`train.gradient_accumulation_steps`. For the launch settings below, a dataset size that
+is a positive multiple of `DP × per_device_batch_size × gradient_accumulation_steps`
+gives complete windows without padding. For example, use 32 records for one window of
+SD3.5 Pyramid-Flow (4 × 2 × 4), or 16 for either SD3.5 SwD recipe (4 × 1 × 4).
+Recalculate when changing the launch or batch settings.
+
+| Objective | Recipes |
+|---|---|
+| [Pyramid-Flow](../guidance/training/pyramid_flow.md) | [SD3.5](pyramid_flow/lora/sd3_5/default.yaml) · [Wan](pyramid_flow/lora/wan2_t2v/default.yaml) · [LTX2](pyramid_flow/lora/ltx2_t2av/default.yaml) |
+| [SwD](../guidance/training/swd.md) | [SD3.5 four-step](swd/lora/sd3_5/default_4step.yaml) · [SD3.5 six-step](swd/lora/sd3_5/default_6step.yaml) · [Flux](swd/lora/flux1/default.yaml) · [Wan](swd/lora/wan2_t2v/default.yaml) |
+
 ## Contributing
 
 We welcome community contributions! Here's what you can contribute and how:

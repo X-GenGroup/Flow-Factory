@@ -56,8 +56,7 @@ The trainer validates these conditions when the config loads, before any model i
 - there is at least one training reward, and every training reward sets `async_reward: true`;
 - every training reward sets `device: cpu`, so reward CUDA work cannot contend with optimization;
 - the advantage reducer closes within complete groups, which for the built-in `sum` and `gdpo`
-  aggregations means `train.global_std: false` (every trainer defaults it to `true`, so set it
-  explicitly);
+  aggregations means `train.global_std: false`. Set this explicitly when overriding a recipe;
 - `train.num_inner_epochs: 1` and `train.shuffle_samples: false`;
 - each rank's acquisition forms complete groups, complete microbatches, and complete gradient
   accumulation windows.
@@ -72,14 +71,14 @@ An async groupwise reward additionally needs every group on one rank, so it work
 | `grpo`, `grpo-guard`, `dppo`, `nft`, `awm`, `crd` | `rank_local`, `global_batch`, `global_tile`, `subgroup_tile` |
 | `dgpo` | `global_batch` |
 | `dpo` (online DPO) | `rank_local` |
-| `art` | `rank_local` |
+| `art`, `flowrdm` | `rank_local` |
 | `tdm-r1` | `rank_local`, `global_batch` |
 
 `global_random` and `contiguous_shard` place group members anywhere, so they are rejected. SFT,
-offline DPO, DiffusionOPD, DMD2, and reward-free TDM have no runtime reward to overlap and keep
+offline DPO, Pyramid-Flow, SwD, DiffusionOPD, DMD2, and reward-free TDM have no runtime reward to overlap and keep
 their ordinary execution path. ReFL, DRaFT-K and DRTune consume a differentiable reward inside
-their objective, and iTDM scores rollout endpoints before its role phases, so neither overlaps a
-pending request either. All supported trainers accept both scheduling modes.
+their objective, and iTDM scores rollout endpoints before its role phases, so these trainers do
+not overlap optimization with pending scores. All supported trainers accept both scheduling modes.
 
 ## Configuration
 

@@ -4,6 +4,8 @@
 finite offline demonstration dataset (`OFFLINE_EXECUTION_CONTRACT`). Select
 `train.trainer_type: pyramid-flow`.
 
+Start with the [offline multi-scale recipes](../../examples/README.md#offline-multi-scale-training) and [V2 demonstration schema](datasets.md#offline-v2-records).
+
 ## Generalized Jump-Point Renoising (`SeparableJump`)
 
 Instead of restricting stage ratios to integer 2x nearest upsampling, Flow-Factory

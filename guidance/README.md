@@ -8,6 +8,9 @@ checks that the model, algorithm and resource layout can work together.
 | [Feature overview](overview.md) | Choose models, paradigms, algorithms, tuning and backend responsibilities |
 | [Installation](installation.md) · [Loading and resume](configuration/loading-and-resume.md) | Choose a compatible environment and migrate checkpoints |
 | [Training workflow](training/workflow.md) | Follow data preparation, generation, feedback and optimization |
+| [Sampling and replay](training/sampling.md) | Choose exploration, replay positions and fresh training noise |
+| [Pyramid-Flow](training/pyramid_flow.md) · [SwD](training/swd.md) | Train across resolutions on offline demonstrations |
+| [ReFL](training/refl.md) · [DRaFT-K](training/draft.md) · [DRTune](training/drtune.md) | Optimize through a differentiable scorer |
 | [SFT condition dropout](training/sft-conditioning.md) | Choose a probability or model recipe and check which references are preserved |
 | [Algorithms](training/algorithms.md) | Choose online learning, offline training or distillation |
 | [Datasets](training/datasets.md) · [Rewards](training/rewards.md) | Configure training inputs and feedback |
@@ -22,5 +25,3 @@ checks that the model, algorithm and resource layout can work together.
 Start from a nearby [example](../examples/README.md) and use the guides to understand its choices.
 Implementation contracts and detailed numerical evidence live in the
 [developer documentation](../docs/README.md).
-
-For reward-gradient policy training, see [ReFL](training/refl.md).
