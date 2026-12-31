@@ -24,4 +24,4 @@ checks that the model, algorithm and resource layout can work together.
 
 Start from a nearby [example](../examples/README.md) and use the guides to understand its choices.
 Implementation contracts and detailed numerical evidence live in the
-[developer documentation](../docs/README.md).
+[developer documentation](../docs/README.md). Follow the [architecture map](../docs/architecture/README.md) to trace a training run in the source.

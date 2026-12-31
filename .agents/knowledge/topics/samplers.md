@@ -18,7 +18,7 @@ Generation acquisition has four separate concerns:
    statistic reductions to one rank, one subgroup, or the full world without changing global DDP
    optimization.
 
-Dataset acquisition is separate: SFT and offline DPO use PyTorch's official
+Dataset acquisition is separate. Finite loaders use PyTorch's official
 `DistributedSampler`, never the grouped generation planner.
 
 The sampling plan, not prompt content, owns generated-sample identity. Every assignment carries:
@@ -171,7 +171,8 @@ sampler classes in trainer logic.
 | DGPO | `global_batch` only |
 | TDM-R1 | `rank_local` or `global_batch`, with complete groups in every optimizer microbatch |
 | DMD2 / TDM and other generation-without-feedback paths | flexible layout, subject to their manual geometry contract |
-| SFT / offline DPO | grouped sampler is bypassed; official finite `DistributedSampler` |
+| ART / FlowRDM | complete rank-local groups, acquisition-wide accumulation during overlap |
+| SFT / offline DPO / Pyramid-Flow / SwD | grouped sampler is bypassed; official finite `DistributedSampler` |
 
 An explicit incompatible layout fails during config parsing. `auto` walks the algorithm's ordered
 placement preferences; it never rewrites an explicit choice. `subgroup_tile` is explicit and

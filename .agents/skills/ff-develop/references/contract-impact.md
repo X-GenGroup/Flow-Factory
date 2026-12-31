@@ -154,9 +154,10 @@ knowledge updates atomically; do not split it merely to minimize file count.
 4. Verify only the affected matrix, choosing representatives from:
    - coupled generated feedback: GRPO, plus GRPO-Guard/DPPO if loss behavior changed;
    - decoupled generated feedback: online DPO or NFT/AWM/DGPO/CRD;
+   - differentiable feedback: ReFL or a differentiable Euler unroll,
    - generated no-feedback: DiffusionOPD or DMD2/TDM;
    - dataset no-feedback: SFT and offline DPO;
-   - multi-role: DMD2/TDM/TDM-R1;
+   - multi-role: DMD2/TDM/TDM-R1, iTDM or offline SwD for auxiliary heads,
    - legacy single-component and structured multimodal adapters.
 5. Cover DDP, ZeRO-2, and FSDP2 only where the changed abstraction reaches those backends. Add
    Muon positive/negative coverage when optimizer selection is touched.

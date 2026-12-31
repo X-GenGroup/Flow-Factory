@@ -8,13 +8,20 @@ Adapters retain precision, attention and activation-checkpoint capabilities.
 | Order | Owner and operation |
 |---|---|
 | 1 | Adapter: load targets, freeze weights, inject base LoRA, apply dtype policy |
-| 2 | Trainer and variant registry: materialize every role, restore role weights, align dtypes |
+| 2 | Trainer and variant registry: materialize every role, restore role weights, align dtypes and initialize trainer-owned trainable heads |
 | 3 | Preparation: synchronize FSDP2 replicated initial state; apply TP/SP; select native attention and install declared CP hooks and any SP boundary bridge, once per physical root |
 | 4 | Trainer: construct optimizer groups from the resulting parameters |
 | 5 | Preparation: check exact optimizer membership; ask the existing loading backend to prepare one `ModelBundle`; rebind registry parameters |
 | 6 | Trainer: validate prepared role/backend ownership; preparation installs canonical routing proxies |
 | 7 | Trainer: load auxiliary inference components, initialize adapter/algorithm snapshots and restore runtime state |
 | 8 | Trainer: apply remaining shared acceleration entries in configured order, including attention selection before compilation |
+
+Before parallel transforms, the trainer calls `_init_auxiliary_modules()`. The
+[SwD hook](../../src/flow_factory/trainers/distillation/swd.py) registers its optional
+discriminator with the fake role. The head shares the prepared root, optimizer membership
+checks and training checkpoint lifecycle. It is replicated across model peers. Keep it
+separate from frozen decoders and scorers and omit it from the
+[student inference export](../../guidance/training/swd.md#backbone-feature-extraction--gan-head).
 
 Full variants have distinct module routes. Named LoRA variants share a module and have disjoint
 parameter ownership; TP therefore de-duplicates by physical module identity. Frozen bundled
