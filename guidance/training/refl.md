@@ -27,7 +27,7 @@ input conditions, supported batch sizes and parallel layouts continue to apply.
 | SenseNova-U1 | Image | Normalized pixel-state conversion |
 | Wan T2V, Wan I2V | Video | Video VAE normalization and native frame ordering |
 | LTX2 T2AV, LTX2 I2AV | Video and audio | Separate component clocks, video VAE, audio VAE and vocoder |
-| MiniMax H3 T2VA, FL2VA, Ref2VA | Video and stereo audio | Data-directed velocity, stored component sigmas and target-only native decode blocks |
+| MiniMax H3 T2VA, FL2VA, Ref2VA | Video and stereo audio | The adapter negates native data-directed video and audio outputs. ReFL projects the canonical velocity (`noise - clean`) with stored component sigmas and decodes only target blocks. |
 
 Image tensors use BCHW, video tensors use BFCHW, and audio waveforms use BCS.
 Native decoder precision follows the generation autocast policy. Model-specific

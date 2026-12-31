@@ -193,7 +193,8 @@ For cached and on-demand SFT, see [model-specific condition dropout](sft-conditi
 
 SFT, offline DPO, Pyramid-Flow and SwD use strict V2 JSONL manifests described in the
 [dataset guide](datasets.md#offline-v2-records). Their finite loader is constructed with PyTorch's
-official `DistributedSampler`, even for `num_replicas=1`, and is not prepared by Accelerator:
+`DistributedSampler` or its `OfflineConditionSampler` subclass, even for `num_replicas=1`.
+The loader stays outside Accelerator preparation:
 
 ```text
 sampler.set_epoch(data_epoch)
@@ -222,12 +223,19 @@ Progress uses three independent counters:
 |---|---|---|
 | `rollout_iteration` | One generation acquisition completes. | Online rollout cadence and its compatibility `epoch`. |
 | `data_epoch` | One finite offline dataloader traversal completes. | Offline epoch, sampler shuffle epoch, save/eval boundaries. |
-| `optimizer_step` | One optimizer update completes. | Training metrics and optimizer-step state. |
+| `optimizer_step` | The primary role completes a successful optimizer update. | Training metrics and optimizer-step state. |
 
-Offline EMA updates on optimizer-step cadence because one data epoch may contain many optimizer
-updates. Online algorithms retain their rollout-cycle EMA cadence. Similarly,
-`num_train_timesteps` means independently sampled flow-matching terms averaged inside one offline
-microbatch; it neither advances `optimizer_step` nor multiplies gradient accumulation.
+Single-role offline training advances `optimizer_step` once per successful optimizer update.
+With multiple roles, each optimizer tracks its own updates. In the
+[four-step SwD recipe](../../examples/swd/lora/sd3_5/default_4step.yaml), the primary role
+is `generator`. Starting from a fresh run with no skipped steps, five complete accumulation
+windows produce five `fake` updates and one `generator` update in the fifth window.
+Only that generator update advances `optimizer_step` and triggers the EMA callback when enabled.
+Online algorithms retain their rollout-cycle EMA cadence.
+
+For SFT and offline DPO, `num_train_timesteps` counts independently sampled flow-matching
+terms averaged inside a microbatch. It does not advance `optimizer_step` or multiply
+gradient accumulation.
 
 `log.save_freq` saves `checkpoint-{N}` on multiples of the active counter: online before the
 rollout of cycle `N`, offline after data epoch `N`. When `train.max_epochs` is reached, the final
@@ -683,9 +691,12 @@ then apply these role contracts:
 
 - TARGET-owned logical routes enter the prepared DDP/DeepSpeed/FSDP bundle;
   auxiliary movement of a containing physical root excludes those routes.
-- AUXILIARY and REWARD resources remain full per-rank replicas. FSDP auxiliary
-  roots receive a cached sampled-fingerprint check; reward loaders receive an
-  isolated replicated-load scope.
+- AUXILIARY and REWARD resources default to per-rank replicas. For replicated
+  resources, FSDP auxiliary roots receive a cached sampled-fingerprint check and
+  reward loaders use an isolated replicated-load scope. With an explicit
+  [component execution policy](../configuration/loading-and-resume.md#auxiliary-component-execution),
+  eligible frozen auxiliaries and synchronous differentiable training scorers can
+  use FSDP2 sharding. Evaluation scorers stay replicated.
 - HOST roots such as tokenizers, processors, and schedulers are never sharded.
 - FSDP2 CPU-efficient loading is enabled only for adapters that explicitly
   declare compatible selective component loading.
@@ -808,13 +819,14 @@ during sampling, so the step mostly waits for the remaining requests. With
 [reward/optimization overlap](workflow/reward_optimization_overlap.md), `prepare_feedback()` and
 `optimize()` are replaced by one tile loop; that guide shows the overlapped epoch.
 
-SFT and offline DPO use a finite data epoch. SwD can also schedule multiple role updates within its finite traversal.
+This example follows SFT and offline DPO. Pyramid-Flow and SwD also exhaust a finite loader.
+For SwD's role-specific updates see [offline training](#offline-dataset-training).
 
 ```text
 Data epoch N
 ├── DistributedSampler.set_epoch(N)
 ├── Exhaust every rank-local dataloader batch
-│   ├── Reuse cached prompt/input condition
+│   ├── Use cached or on-demand conditioning
 │   ├── Decode target or chosen/rejected media from source
 │   ├── Encode output state on the fly
 │   ├── Compute SFT or offline-DPO loss

@@ -322,14 +322,28 @@ def test_untracked_file_cannot_satisfy_link_and_escape_is_rejected(repo):
     assert len(view.findings) == 2
 
 
+def _check_matching_recipe(train, trainer, unused, path):
+    assert train["trainer_type"] == trainer, path
+    for options in (train, train.get("extra_kwargs", {})):
+        assert unused not in options, f"{path}: {trainer} does not consume train.{unused}"
+
+
+@pytest.mark.parametrize("trainer,unused", [("awm", "kl_weight"), ("nft", "clip_range")])
+@pytest.mark.parametrize("nested", [False, True])
+def test_matching_recipe_rejects_unused_loss_options(trainer, unused, nested):
+    options = {unused: 0.5}
+    train = {"trainer_type": trainer, **({"extra_kwargs": options} if nested else options)}
+    with pytest.raises(AssertionError, match=f"does not consume train[.]{unused}"):
+        _check_matching_recipe(train, trainer, unused, "fixture.yaml")
+
+
 @pytest.mark.parametrize("trainer,unused", [("awm", "kl_weight"), ("nft", "clip_range")])
 def test_matching_recipes_use_the_selected_objective(trainer, unused):
     recipes = sorted((ROOT / "examples" / trainer).rglob("*.yaml"))
     assert recipes
     for path in recipes:
         train = yaml.safe_load(path.read_text())["train"]
-        assert train["trainer_type"] == trainer, path
-        assert unused not in train, f"{path}: {trainer} does not consume train.{unused}"
+        _check_matching_recipe(train, trainer, unused, path)
 
 
 def item(name, dependencies="none", status="planned"):
