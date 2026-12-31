@@ -4,6 +4,8 @@
 (ICLR 2026) over an offline finite teacher/real demonstration dataset
 (`OFFLINE_EXECUTION_CONTRACT`). Select `train.trainer_type: swd`.
 
+Start with the [offline multi-scale recipes](../../examples/README.md#offline-multi-scale-training) and [V2 demonstration schema](datasets.md#offline-v2-records).
+
 ## Composable Objectives (`L_MMD + L_DMD + L_GAN`)
 
 All three objectives are independently toggleable and validated pre-load:

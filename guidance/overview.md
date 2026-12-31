@@ -9,10 +9,12 @@ then select a GPU layout. Adding parallelism does not change the intended learni
 | Your inputs | Training path | Algorithms to explore |
 |---|---|---|
 | Target images, videos or audio-video demonstrations | Offline supervised matching; no training rollout or reward service | SFT |
+| Demonstrations at multiple scales | Fit a progressive flow or distill a short sampler | [Pyramid-Flow](training/pyramid_flow.md), [SwD](training/swd.md) |
+| Conditions and a differentiable scorer | Backpropagate through decoding and scoring | [ReFL](training/refl.md), [DRaFT-K](training/draft.md), [DRTune](training/drtune.md) |
 | Chosen/rejected target pairs | Offline preference optimization with a reference | Offline DPO |
-| Conditions and a scoring function | Generate samples, collect feedback, optimize | GRPO, GRPO-Guard, DPPO, NFT, AWM, DGPO, online DPO, CRD |
+| Conditions and a scoring function | Generate samples, collect feedback, optimize | GRPO, GRPO-Guard, DPPO, NFT, AWM, DGPO, online DPO, CRD, ART, FlowRDM |
 | Teacher predictions or trajectories | Generate training inputs and distill without a training reward service | DiffusionOPD, DMD2, TDM |
-| Teacher/trajectory training plus reward feedback | Reward-guided multi-role training | TDM-R1 |
+| Teacher/trajectory training plus reward feedback | Reward-guided multi-role training | TDM-R1, iTDM |
 
 Distillation and online acquisition are not opposites: a distillation algorithm can generate its
 own inputs. Evaluation rewards are also separate from training rewards. The

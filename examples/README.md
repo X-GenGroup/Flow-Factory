@@ -137,6 +137,16 @@ T2VA default scores with the `clap` and `imagebind` rewards, and FL2VA and Ref2V
 - [`wan2_i2v` video recipe](flowrdm/lora/wan2_i2v/default.yaml) — 3D spatiotemporal `adaptive_grid` with automatic `boundary_ratio` routing and first-frame masking.
 - [`ltx2_t2av` joint audio-video recipe](flowrdm/lora/ltx2_t2av/default.yaml) — joint `video` + `audio` taps with multi-component VJP.
 
+## Offline multi-scale training
+
+These recipes use [V2 demonstrations](../guidance/training/datasets.md#offline-v2-records).
+Check the input paths, target media and launch geometry before training.
+
+| Objective | Recipes |
+|---|---|
+| [Pyramid-Flow](../guidance/training/pyramid_flow.md) | [SD3.5](pyramid_flow/lora/sd3_5/default.yaml) · [Wan](pyramid_flow/lora/wan2_t2v/default.yaml) · [LTX2](pyramid_flow/lora/ltx2_t2av/default.yaml) |
+| [SwD](../guidance/training/swd.md) | [SD3.5 four-step](swd/lora/sd3_5/default_4step.yaml) · [SD3.5 six-step](swd/lora/sd3_5/default_6step.yaml) · [Flux](swd/lora/flux1/default.yaml) · [Wan](swd/lora/wan2_t2v/default.yaml) |
+
 ## Contributing
 
 We welcome community contributions! Here's what you can contribute and how:

@@ -16,7 +16,7 @@ Choose an objective and a model first, then a compatible tuning method and GPU l
 |---|---|---|
 | Model and modality | SD3.5, FLUX, Qwen Image, Z-Image, Wan, LTX-2, Bagel, SenseNova and MiniMax H3 families | [Model catalog](#-supported-models) |
 | Training paradigm | Offline demonstrations/preferences, online reward optimization, differentiable feedback, and distillation | [Feature overview](guidance/overview.md) |
-| Algorithm | 20 registered trainers, including SFT, DPO, GRPO/Guard, FlowRDM, DiffusionART, iTDM, ReFL, DRaFT-K and DRTune | [Algorithm catalog](#-supported-algorithms) |
+| Algorithm | 22 registered trainers, including SFT, DPO, GRPO/Guard, FlowRDM, DiffusionART, iTDM, ReFL, DRaFT-K and DRTune | [Algorithm catalog](#-supported-algorithms) |
 | Tuning | Full weights or LoRA, within the selected algorithm/model contract | [Algorithm guide](guidance/training/algorithms.md) |
 | Training backend | DDP, DeepSpeed ZeRO-2 and FSDP2 | [Choose a backend](guidance/overview.md#choose-a-training-backend) |
 | Parallel layout | Model-owned TP/SP and Ulysses CP, composed with FSDP2 | [4/4/8-GPU quickstart](guidance/parallelism/quickstart.md) |
@@ -164,6 +164,8 @@ acceleration:
 | Algorithm      | `trainer_type` | Reference / objective |
 |----------------|----------------|-------|
 | SFT            | sft            | Supervised flow matching over V2 demonstrations |
+| Pyramid-Flow   | pyramid-flow   | [Multi-scale flow matching](guidance/training/pyramid_flow.md) over demonstrations |
+| SwD            | swd            | [Scale-wise distillation](guidance/training/swd.md) over demonstrations |
 | Offline DPO    | offline-dpo    | [Diffusion-DPO](https://arxiv.org/abs/2311.12908) over V2 preference pairs |
 | Online DPO     | dpo            | [Diffusion-DPO](https://arxiv.org/abs/2311.12908) with generated, reward-ranked pairs |
 | GRPO           | grpo           | [Flow-GRPO](https://arxiv.org/abs/2505.05470) / [Dance-GRPO](https://arxiv.org/abs/2505.07818) |
@@ -186,7 +188,7 @@ acceleration:
 
 See the [Algorithm guide](guidance/training/algorithms.md) for objectives and configuration.
 
-Models and algorithms are decoupled at the framework interface. Ready-to-run recipes are indexed in
+Models and algorithms are decoupled at the framework interface. Browse selected recipes in
 [`examples/README.md`](examples/README.md).
 
 # Parallel Training
@@ -276,7 +278,7 @@ ff-train examples/offline_dpo/lora/sd3_5/default.yaml
 ```
 
 [`examples/sft/lora/wan2_t2v/wan22_ti2v5b.yaml`](examples/sft/lora/wan2_t2v/wan22_ti2v5b.yaml)
-expects a V2 video demonstration dataset that you prepare first. All recipes are indexed in
+expects a V2 video demonstration dataset that you prepare first. A curated selection of recipes is available in
 [`examples/README.md`](examples/README.md).
 
 # 📖 Guidance
