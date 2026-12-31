@@ -21,6 +21,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -319,6 +320,16 @@ def test_untracked_file_cannot_satisfy_link_and_escape_is_rejected(repo):
     view = Repository(repo)
     check_documents(view)
     assert len(view.findings) == 2
+
+
+@pytest.mark.parametrize("trainer,unused", [("awm", "kl_weight"), ("nft", "clip_range")])
+def test_matching_recipes_use_the_selected_objective(trainer, unused):
+    recipes = sorted((ROOT / "examples" / trainer).rglob("*.yaml"))
+    assert recipes
+    for path in recipes:
+        train = yaml.safe_load(path.read_text())["train"]
+        assert train["trainer_type"] == trainer, path
+        assert unused not in train, f"{path}: {trainer} does not consume train.{unused}"
 
 
 def item(name, dependencies="none", status="planned"):

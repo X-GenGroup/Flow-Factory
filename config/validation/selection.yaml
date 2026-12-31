@@ -274,6 +274,9 @@ owners:
     requires: [logging.contracts]
     reason: Every backend shares one background writer, media snapshot and budget-fitting path; logging never
       changes training numerics.
+  - paths: [examples/awm/**/*.yaml, examples/nft/**/*.yaml]
+    requires: [repository.consistency, harness.contracts]
+    reason: Check recipe registry references, declared objective and unused loss options in CPU tests.
   - paths: [examples/art/**]
     requires: [repository.consistency, algorithm.art.contracts]
     reason: Parse the user ART recipe through production arguments and verify its logical update geometry.
