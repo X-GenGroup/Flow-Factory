@@ -4873,3 +4873,17 @@ def test_classify_snapshot_does_not_add_deleted_paths_to_serialized_scope():
     }
     scope, _ = planner.classify_snapshot(snapshot, rules)
     assert "deleted_paths" not in scope
+
+
+@pytest.mark.parametrize("trainer", ["awm", "nft"])
+def test_matching_recipes_select_cpu_checks_and_preserve_unknown_owners(trainer):
+    policy = yaml.safe_load((ROOT / planner.POLICY).read_text())
+    path = f"examples/{trainer}/lora/sd3_5/default.yaml"
+    scope = {"paths": [path], "facets": ["scope"], "scope_complete": True}
+    obligations = planner.infer_requirements(scope, policy, {})["obligations"]
+    assert set(obligations) == {"repository.consistency", "harness.contracts"}
+
+    other = f"examples/{trainer}/custom.py"
+    scope["paths"].append(other)
+    obligations = planner.infer_requirements(scope, policy, {})["obligations"]
+    assert f"review.owner:{other}" in obligations

@@ -27,7 +27,7 @@ input conditions, supported batch sizes and parallel layouts continue to apply.
 | SenseNova-U1 | Image | Normalized pixel-state conversion |
 | Wan T2V, Wan I2V | Video | Video VAE normalization and native frame ordering |
 | LTX2 T2AV, LTX2 I2AV | Video and audio | Separate component clocks, video VAE, audio VAE and vocoder |
-| MiniMax H3 T2VA, FL2VA, Ref2VA | Video and stereo audio | Data-directed velocity, stored component sigmas and target-only native decode blocks |
+| MiniMax H3 T2VA, FL2VA, Ref2VA | Video and stereo audio | The adapter negates native data-directed video and audio outputs. ReFL projects the canonical velocity (`noise - clean`) with stored component sigmas and decodes only target blocks. |
 
 Image tensors use BCHW, video tensors use BFCHW, and audio waveforms use BCS.
 Native decoder precision follows the generation autocast policy. Model-specific
@@ -99,13 +99,13 @@ shared timestep selection and updates through both sharded denoisers.
 - `scheduler.replay_steps` selects retained rollout transitions. ReFL draws one candidate
   per global optimization microbatch. Epoch, inner epoch and microbatch position seed
   the draw, so all shards choose the same conditional denoiser and drained resumes agree.
-- ODE generation supports the Euler flow solver and MiniMax H3's native flow solver.
+- Choose a scheduler with first-order Euler ODE replay. See the [replay guide](sampling.md).
 - `num_inner_epochs`, update count and gradient accumulation remain configurable. The
   accumulation count uses one backward term per microbatch, independently of candidate count.
 - Decoder components must be frozen policy auxiliaries. Their names are declared by each adapter.
 - Scoring runs synchronously on the optimization thread with `async_reward: false`.
 - Policy training uses existing DDP/FSDP2 and declared TP/SP/CP layouts. Reward and decoder
-  components are replicated auxiliaries. P20 introduces more flexible component preparation.
+  components default to replication. See [sharded auxiliaries](#sharded-auxiliaries) for data-only FSDP2.
 
 Continuation uses drained acquisition checkpoints. Reward revisions, preprocessing,
 input capabilities, objective parameters, replay positions and precision participate

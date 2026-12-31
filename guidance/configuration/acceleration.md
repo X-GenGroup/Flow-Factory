@@ -188,15 +188,15 @@ FLUX.2, SD3.5, Z-Image, Bagel, and Qwen-Image 2.1 are not feature-cache-ready. Q
 instead enables its exact native KV cache by default. Validate the reward distribution before and
 after enabling lossy feature caching on a supported model.
 
-MiniMax H3 support bridges a missing diffusers 0.40.0 transformer-block registry entry with the
+MiniMax H3 supplies the
 FirstBlockCache metadata required by the main block stack. It registers the actual runtime block
 class, including an FSDP2-generated subclass, before enabling the cache. Each independent B=1
 inference resets state once; every denoising forward reuses a workflow-specific context while the
 call itself continues through the prepared component route (`transformer_ref` for Ref2VA).
 Invalid policies and configurations fail before cache enablement. H3 FirstBlockCache cannot be
-combined with Flow-Factory's `torch_compile`: its forced-grad rollout path would make diffusers
-0.40.0 retain cross-step autograd graphs, so that combination fails fast. This path has exact
-diffusers-0.40.0 CPU lifecycle coverage, including a real cache hit and reset. Because
+combined with Flow-Factory's `torch_compile`. Its forced-grad rollout path could retain
+cross-step autograd graphs. Historical CPU lifecycle checks on Diffusers 0.40.0 included
+a real cache hit and reset. See [installation](../installation.md) for current requirements. Because
 FirstBlockCache is lossy and its threshold is workload-dependent, tune `threshold` and recheck
 reward/quality on the target prompt distribution and hardware.
 

@@ -101,7 +101,9 @@ under a changed TP/CP topology. The [configuration guide](configuration.md) expl
 ReFL, DRaFT-K, and DRTune use optimization-stage differentiable feedback across all
 19 registered image, video and audiovisual adapters. The policy retains each model's
 existing parallel layouts (TP/SP/CP and DDP/FSDP2/DeepSpeed ZeRO-1/2). Reward and
-decoder components are replicated and frozen, with their input gradients enabled.
+decoder components are frozen and retain input gradients. Replication is the default.
+[Sharded auxiliary placement](../configuration/loading-and-resume.md#auxiliary-component-execution)
+requires data-only FSDP2 and explicit component support.
 Selected evidence includes native SD3.5 DDP/FSDP2 continuation, FLUX.1 ZeRO-2 LoRA,
 FLUX.1 TP/SP/CP gradient controls, Wan2 T2V and MiniMax-H3 T2VA DDP Full, and
 eight-GPU LTX2 I2AV FSDP2 TP2/SP/CP2/DP2 joint video/audio training.
