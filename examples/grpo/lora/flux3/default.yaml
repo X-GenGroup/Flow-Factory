@@ -1,6 +1,5 @@
-# FLUX.3 currently requires the bundled Diffusers submodule:
-#   git submodule update --init
-#   pip install -e ./diffusers
+# Install Flow-Factory with `pip install -e .` to get the released `diffusers>=0.42.1`
+# dependency for FLUX.3. See docs/reference/parallelism/models/flux3.md.
 
 # Environment Configuration
 launcher: "accelerate"

@@ -118,8 +118,8 @@ in the [Acceleration guide](../guidance/configuration/acceleration.md).
 - [`flux3` text-to-image & multi-reference editing GRPO](grpo/lora/flux3/default.yaml)
 
 Supports both `black-forest-labs/flux-3-image-klein-base` (true CFG) and
-`black-forest-labs/flux-3-image-klein` (step-distilled flow map, no CFG) via the bundled
-Diffusers submodule.
+`black-forest-labs/flux-3-image-klein` (step-distilled flow map, no CFG) through the released
+`diffusers>=0.42.1` package installed by `pip install -e .`.
 
 ## MiniMax H3 recipes
 
