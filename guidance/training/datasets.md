@@ -103,7 +103,7 @@ record
 Every V2 media object uses `type` as its only public discriminator. The accepted values are
 `image`, `video`, and `audio`:
 
-```json
+```jsonl
 {"type":"image","path":"images/source.png"}
 {"type":"image","path":"images/end.png","slot":"last_frame"}
 {"type":"video","path":"videos/clip.mp4","fps":24.0}
@@ -274,7 +274,7 @@ train:
   accumulation window or silently flushes one.
 - PyTorch's official `DistributedSampler` owns cross-rank tail handling. With its default
   `drop_last=False`, it may repeat tail indices when the global dataset size is not divisible by
-  world size so every rank traverses the same number of samples. This is standard sampler behavior;
+  the number of logical data replicas (DP) so every replica traverses the same number of samples. This is standard sampler behavior;
   an offline epoch is the resulting complete dataloader traversal, not a global uniqueness claim.
 - The offline loader is already rank-sharded and is not passed to `Accelerator.prepare()`.
 - `num_train_timesteps` controls independently sampled Monte Carlo loss terms averaged inside a

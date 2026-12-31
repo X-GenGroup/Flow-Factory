@@ -68,7 +68,9 @@ Replicated auxiliaries inherit offload, loading and precision. Model dtype setti
 `rewards[*].dtype` continue to determine precision. Explicit replication preserves cache and
 checkpoint compatibility.
 
-SD3.5 ReFL admits `placement: fsdp2` with `shard_group: data` for its VAE and synchronous
+Sharding a training scorer requires a differentiable-reward trainer and a scorer that declares
+FSDP2 support. Use synchronous scoring on the launch device. Evaluation scorers stay replicated.
+For example, SD3.5 ReFL admits `placement: fsdp2` with `shard_group: data` for its VAE and synchronous
 training PickScore. Use a data-only FSDP2 launch and one training source for sharded scoring.
 When evaluation is enabled, configure a distinct replicated scorer. CLIP towers and projections
 are sharded, and the scalar score scale stays replicated. The VAE's native `decode` enters the
@@ -91,7 +93,17 @@ original cache fingerprint.
 |---|---|
 | Continue training state exactly | Same physical world size/rank order, DP/TP/CP geometry, placements, roles, algorithm, precision and saved runtime contract |
 | Start new training from saved model weights | Canonical model weights and compatible model configuration; initialize new optimizer/scheduler state |
-| Restore while changing topology | Use weights-only restart; topology-changing optimizer continuation is outside v0.5 |
+| Restore while changing topology | Use weights-only restart; optimizer state requires the original topology |
+
+Use the configuration saved with your run for exact resume. Resolved training options
+include extension keys, even when the objective ignores them. For example, if an older
+AWM recipe set `train.kl_weight` or an NFT recipe set `train.clip_range`, preserve
+those keys for continuation. Fresh runs can use the cleaned examples.
+
+Keep the original scheduler and replay settings for exact continuation. For older
+continuous time sampling configurations, read the [time-shift migration](../training/sampling.md#shift-continuous-training-timesteps)
+before restarting. Changing a non-neutral legacy shift requires a new run or the original
+software for exact continuation.
 
 Current TP runtime identities fingerprint tensor placements as well as canonical names and shapes.
 Older TP training-state checkpoints without that fingerprint require a weights-only restart or

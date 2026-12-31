@@ -69,7 +69,6 @@ train:
   clip_range: 1  # PPO/GRPO clipping range
   adv_clip_range: 1.0  # Advantage clipping range
   # KL div
-  kl_weight: 'Uniform'
   kl_type: 'v-based'
   kl_beta: 0 # KL divergence beta
   ref_param_device: 'cuda' # Options: cpu, cuda

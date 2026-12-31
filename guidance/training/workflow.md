@@ -1,14 +1,8 @@
 # Training Workflow
 
-This guide follows one training cycle through its six stages, from data preprocessing to policy
-optimization. Two opt-in execution modes move reward work off the critical path; each has its own
-guide in this directory:
-
-- [Async rewards](workflow/async_reward.md): rewards are computed in worker threads during rollout.
-- [Reward/optimization overlap](workflow/reward_optimization_overlap.md): rewards stay asynchronous through
-  optimization, which consumes complete reward tiles as they become ready.
-
-Both modes are off by default, and with both off every section below describes the run as written.
+Start with the source of a training batch and the feedback the objective needs.
+The six numbered stages below follow GRPO with runtime scoring. Other objectives
+reuse the same drivers and skip or replace specific stages.
 
 ## Table of Contents
 
@@ -26,23 +20,18 @@ Both modes are off by default, and with both off every section below describes t
 
 ## Overview
 
-Flow-Factory has one training kernel with orthogonal execution contracts. An algorithm declares
-where examples come from and whether they need runtime feedback:
+The trainer and its arguments declare an execution contract. Choose the algorithm
+with `train.trainer_type`. Evaluation has its own generation and scoring settings.
 
-| Contract axis | Value | Runtime behavior |
-|---|---|---|
-| Acquisition | `generation` | Run adapter inference to create a rollout collection. |
-| Acquisition | `dataset` | Fetch and optimize every batch from a finite dataloader. |
-| Feedback | `runtime_reward` | Compute rewards and advantages before optimization. |
-| Feedback | `none` | Pass acquired examples directly to the objective. |
+| Acquisition | Feedback | Training cycle | Examples |
+|---|---|---|---|
+| `generation` | `runtime_reward` | Generate samples, score groups, compute advantages and optimize | GRPO, NFT, ART, FlowRDM, iTDM |
+| `generation` | `differentiable_reward` | During optimization, differentiate through frozen decoding and scoring to the policy | [ReFL](refl.md), [DRaFT-K](draft.md), [DRTune](drtune.md) |
+| `generation` | `none` | Train on generated states without a training reward or advantage stage | DiffusionOPD, DMD2, TDM |
+| `dataset` | `none` | Optimize finite batches of demonstrations or preference pairs | SFT, offline DPO, [Pyramid-Flow](pyramid_flow.md), [SwD](swd.md) |
 
-This produces three currently useful compositions:
-
-```text
-online RL                 generation + runtime_reward
-generation distillation   generation + none
-SFT / offline DPO         dataset    + none
-```
+See [algorithm coverage](../parallelism/algorithms.md) for each trainer's requirements.
+In particular, distillation can use either generated states or a demonstration dataset.
 
 Acquisition is not a model concern, and feedback is not inferred from a batch shape. The trainer,
 its algorithm-specific arguments, and the shared driver must declare the same immutable contract.
@@ -50,7 +39,7 @@ Pipeline I/O is a separate adapter contract that validates input modalities, ord
 output modality/rates, geometry ownership, and batch capability. The data schema therefore does
 not need model-specific tensor names, while the objective does not need file-format branches.
 
-The familiar online RL path still executes six stages:
+The GRPO example follows six stages.
 
 ```
 ┌─────────────────────────────────────────────────────────────────────────────────┐
@@ -90,13 +79,11 @@ def start(self):
             self._run_periodic_cycle_boundaries()  # offline: save/evaluate after an epoch
 ```
 
-Generation acquisition retains the familiar sequence:
-
-```python
-samples = self.sample()            # Stages 2 + 3
-self.prepare_feedback(samples)     # Stages 4 + 5 (rewards + advantages)
-self.optimize(samples)             # Stage 6 (DPO: pair formation + loss here)
-```
+On the ordinary runtime-reward path, `sample()` produces a collection,
+`prepare_feedback(samples)` finalizes scores and advantages, then `optimize(samples)`
+updates the policy. With overlap enabled, the last two operations interleave by tile.
+The other generation paths bypass runtime feedback. For example, ReFL selects a
+saved state in `optimize()` and scores a differentiable clean prediction there.
 
 Dataset acquisition never calls `sample()` or `adapter.inference()` for training. It calls
 `optimize_batch(batch)` for every loader batch and advances the data epoch only after exhaustion.
@@ -105,14 +92,14 @@ offline algorithm, without teaching online trainers about offline batch formats.
 
 ## Execution Modes
 
-Generation acquisition runs Stages 2–6 in order by default. Two opt-in modes overlap reward work
-with the other stages:
+These two opt-in modes apply to runtime scoring. Both are off by default.
+[Input-gradient scoring](rewards.md#input-gradient-capabilities) runs inside the objective.
 
 | Mode | Enable | Rewards run | Optimization starts |
 |---|---|---|---|
 | Synchronous (default) | — | After rollout, on the training process | After every reward and advantage is ready |
 | [Async rewards](workflow/async_reward.md) | `async_reward: true` on a reward entry | In per-reward worker threads during rollout | After every reward and advantage is ready |
-| [Reward/optimization overlap](workflow/reward_optimization_overlap.md) | `train.reward_optimization_overlap: true`; every training reward async on CPU | In worker threads during rollout and optimization | When the first complete reward tile is ready on every rank |
+| [Reward/optimization overlap](workflow/reward_optimization_overlap.md) | `train.reward_optimization_overlap: true`; every training reward async on CPU | In worker threads during rollout and optimization | After rollout, when the next eligible tile is ready on every rank |
 
 ```text
 Synchronous     | rollout ========== | rewards ===== | adv | optimize ========== |
@@ -161,7 +148,7 @@ def _preprocess_batch(self, batch, image_dir, video_dir, audio_dir):
 
 The preprocess function is model-specific. For example, Flux.2 encodes prompts via its text encoder and images via its VAE:
 
-```python
+```text
 # src/flow_factory/models/flux/flux2.py — Flux2Adapter.preprocess_func()
 def preprocess_func(self, prompt, images, ...):
     batch = self.encode_prompt(prompt=prompt, ...)       # → prompt_embeds, prompt_ids
@@ -204,7 +191,7 @@ data:
 
 For cached and on-demand SFT, see [model-specific condition dropout](sft-conditioning.md).
 
-SFT and offline DPO use strict V2 JSONL manifests described in the
+SFT, offline DPO, Pyramid-Flow and SwD use strict V2 JSONL manifests described in the
 [dataset guide](datasets.md#offline-v2-records). Their finite loader is constructed with PyTorch's
 official `DistributedSampler`, even for `num_replicas=1`, and is not prepared by Accelerator:
 
@@ -310,13 +297,18 @@ with the finite-loader path above and enters its objective through `optimize_bat
 
 ### How It Works
 
+Count logical data replicas when sizing training batches. With TP and CP,
+`D = dp_replicate_size × dp_shard_size = world_size / (tp_size × cp_size)`.
+SP reuses TP. For eight ranks with TP2 and CP2, D is two. At one sample per
+replica, a global tile for a group of four spans two microbatches.
+
 Every K-repeat sampler is a `PlannedGroupSampler`. For each epoch it builds one deterministic
 `SamplingPlan` (`data_utils/sampling_plan.py`): select $M$ unique prompts, repeat each $K$ times,
 place the members according to the sampler's layout, and validate the result. Each rank then
 yields its own batches of `SampleAssignment` indices. `DistributedKRepeatSampler` is the
 `global_random` layout, which shuffles all $M \times K$ members globally before rank sharding:
 
-```python
+```text
 # src/flow_factory/data_utils/sampler.py — PlannedGroupSampler.__iter__()
 def __iter__(self):
     while True:
@@ -336,7 +328,7 @@ def __iter__(self):
   independent datasets from sharing reward context.
 - **Group-preserving layouts** (`data.sampler_type`): `rank_local` puts every K-group on one
   rank; `global_batch` closes groups in every global microbatch; `global_tile` closes them in the
-  smallest `K / gcd(world_size * per_device_batch_size, K)`-microbatch window; and `subgroup_tile`
+  smallest `K / gcd(D * per_device_batch_size, K)`-microbatch window; and `subgroup_tile`
   closes them inside contiguous groups of `data.sampler_subgroup_size` ranks. The legacy names
   `group_contiguous`, `group_distributed`, and `group_tiled` remain aliases of the first three.
   `global_random` (`distributed_k_repeat`) and `contiguous_shard` place group members anywhere.
@@ -365,7 +357,7 @@ train:
 | | Description |
 |---|---|
 | **Input** | Batched **raw input** (`prompt`, `images`) or **encoded tensors** (`prompt_embeds`, `image_latents`) from the dataloader. |
-| **Output** | `List[BaseSample]` — each sample contains: generated image/video, denoising trajectory (`all_latents`), log-probabilities (`log_probs`), timestep schedule, and prompt info |
+| **Output** | `List[BaseSample]` — the adapter packages generated media, conditioning and the state, transition and callback fields requested by the objective |
 
 ### How It Works
 
@@ -388,12 +380,12 @@ def sample(self) -> List[BaseSample]:
     )
 ```
 
-Inside `adapter.inference()`, the model runs a multi-step denoising loop (SDE or ODE), collecting latents and computing log-probabilities at each step. The result is packaged into `BaseSample` dataclass instances:
+Inside `adapter.inference()`, the model runs a multi-step denoising loop (SDE or ODE), retaining selected states and computing log probabilities when requested. The result is packaged into `BaseSample` dataclass instances:
 
-```python
+```text
 # Example: src/flow_factory/models/flux/flux1.py — Inference result
 BaseSample(
-    timesteps=timesteps,                # (T+1,) schedule
+    timesteps=timesteps,                # T transition times for this Flux example
     all_latents=stacked_latents,        # (num_stored, seq_len, C) — selectively stored
     log_probs=stacked_log_probs,        # (num_stored,) — per-step log π(a|s)
     latent_index_map=latent_index_map,  # (T+1,) maps step → storage index
@@ -413,7 +405,7 @@ Sample media are validated at construction: `image`, `video`, and condition medi
 
 | Algorithm | `compute_log_prob` | `trajectory_indices` | Notes |
 |-----------|-------------------|---------------------|-------|
-| **GRPO** | `True` | Only train timesteps | Needs log-prob for policy ratio; selective storage saves memory. |
+| **GRPO** | `True` | Both endpoints of selected transitions | Needs log-prob for policy ratio; selective storage saves memory. |
 | **DiffusionNFT** | `False` | `[-1]` (final only) | Only needs final clean latent $x_1$; log-prob not required |
 | **AWM** | `False` | `[-1]` (final only) | Same as NFT; log-prob computed later during optimization |
 | **DGPO** | `False` | `[-1]` (final only) | Same trajectory policy as NFT/AWM; optimization uses fresh `TimeSampler` timesteps |
@@ -421,7 +413,7 @@ Sample media are validated at construction: `image`, `video`, and condition medi
 
 ### Key Points
 
-- **Selective trajectory recording**: `trajectory_indices` controls which denoising steps are stored. For GRPO, only steps corresponding to `train_timesteps` are kept to reduce memory.
+- **Selective trajectory recording**: `trajectory_indices` controls which denoising steps are stored. For GRPO, a replay position i needs states i and i+1 and the old log probability for transition i. See [sampling and replay](sampling.md) for the candidate pool (`replay_steps`) and optional subset (`num_replay_steps`).
 - **SDE dynamics for exploration**: GRPO injects noise during sampling via SDE formulation, enabling the log-probability computation required for policy gradients. `scheduler.sde_steps` chooses the noisy transitions; see [Mixing SDE and ODE](algorithms.md#mixing-sde-and-ode) for the rules checked at config load. NFT, AWM, DGPO, and CRD use decoupled sampling (typically ODE) with `compute_log_prob=False`.
 - **Off-policy sampling**: NFT optionally uses EMA parameters for sampling (`off_policy: true`), while the current policy is optimized — stabilizing training.
 
@@ -552,44 +544,28 @@ train:
 
 ### How It Works (GRPO)
 
-Stages 4–5 run in `prepare_feedback()` (reward buffer finalize, then `AdvantageProcessor`). Stage 6 is `optimize()` only:
+For synchronous GRPO, `prepare_feedback()` finalizes the reward buffer and computes
+advantages. The following pseudocode shows how [GRPO](../../src/flow_factory/trainers/rl/grpo.py)
+consumes them. The adapter resolves sparse positions and component order for both
+[trajectory formats](#structured-multimodal-trajectories).
 
-```python
-# Stages 4-5 - src/flow_factory/trainers/abc.py - BaseTrainer.prepare_feedback()
-# (concrete; a distillation trainer such as diffusion-opd overrides it to a no-op)
-def prepare_feedback(self, samples):
-    rewards = self.reward_buffer.finalize(store_to_samples=True, split='all')
-    self.compute_advantages(samples, rewards, store_to_samples=True)
-    # ... log advantage metrics ...
-
-# Stage 6 — GRPOTrainer.optimize()
-def optimize(self, samples):
-    for inner_epoch in range(num_inner_epochs):
-        # Shuffle and re-batch
-        shuffled = permute(samples)
-        batches = [BaseSample.stack(chunk) for chunk in chunks(shuffled)]
-
-        self.adapter.train()
-        for batch in batches:
-            # Iterate through train timesteps
-            for timestep_index in self.adapter.get_train_step_indices():
-                with accelerator.accumulate(*trainable_components):
-                    # 1. Get old log-prob from trajectory
-                    old_log_prob = batch['log_probs'][log_prob_idx]
-                    # 2. Forward pass → new log-prob
-                    output = self.adapter.forward(latents=x_t, t=t, ...)
-                    # 3. PPO-style clipped loss
-                    ratio = exp(output.log_prob - old_log_prob)
-                    unclipped = -adv * ratio
-                    clipped   = -adv * clamp(ratio, 1-ε, 1+ε)
-                    loss = mean(max(unclipped, clipped))
-                    # 4. Optional KL regularization
-                    if enable_kl_loss:
-                        loss += kl_beta * KL(current || reference)
-                    # 5. Backward + optimizer step
-                    accelerator.backward(loss)
-                    optimizer.step()
+```text
+for each inner epoch and ordered microbatch:
+    for position in adapter.get_train_step_indices():
+        with self.accumulate_gradients():
+            replay = adapter.get_replay_step(batch, position)
+            old_log_prob = self._require_replay_log_prob(replay, position)
+            with self.autocast():
+                output = self._replay_forward(batch, replay, return_fields)
+            compute the clipped policy loss from the log-probability ratio and advantages
+            add the optional reference KL penalty
+            self._backward_full_output_loss(loss)
+            if self.accelerator.sync_gradients:
+                self._apply_optimizer_step(loss_info)
 ```
+
+The shared backward helper accounts for CP when the loss uses a complete prediction.
+Apply this correction once. A parameter-only penalty has a different reduction boundary.
 
 > **`shuffle_samples` and on-policy ratio**: the optimize loop reorders `samples` each inner epoch (`train.shuffle_samples: true`, the default). Batch-invariant adapters shuffle individual samples. Adapters whose batched `forward()` is *pack-composition-dependent* (Bagel NaViT packing, FLUX.3 batching only prompts that share an 80-token window count) declare `requires_preserved_replay_batch_composition`; for them the loop shuffles whole rollout packs, keeping each pack's samples and order, so every micro-batch replays one rollout pack and the on-policy `ratio == 1`. `shuffle_samples: false` keeps the rollout order for every adapter. See the train-inference consistency topic doc.
 
@@ -792,13 +768,13 @@ incompatible parameters; use DDP or FSDP2.
 ### Key Points
 
 - **Generation inner epochs**: Generated samples can be reused for multiple optimization passes (`num_inner_epochs`), amortizing rollout cost. Offline `max_epochs` instead counts full loader traversals.
-- **Gradient accumulation**: The `accelerator.accumulate()` context handles gradient accumulation across timesteps and micro-batches, with optimizer steps only at sync boundaries.
+- **Gradient accumulation**: The trainer's `accumulate_gradients()` context handles gradient accumulation across timesteps and micro-batches, with optimizer steps only at sync boundaries.
 - **KL regularization**: Optional penalty keeping the policy close to a reference model (or EMA model for AWM), preventing reward hacking.
 - **Per-timestep iteration**: GRPO iterates over each stored trajectory timestep, computing loss at each. NFT, AWM, DGPO, and CRD sample fresh timesteps independently of the sampling trajectory.
 
 ## Putting It All Together
 
-A complete epoch with GRPO on a 8×GPU cluster:
+One GRPO rollout iteration on eight data replicas (TP1, CP1), with synchronous rewards:
 
 ```
 Epoch N
@@ -832,7 +808,7 @@ during sampling, so the step mostly waits for the remaining requests. With
 [reward/optimization overlap](workflow/reward_optimization_overlap.md), `prepare_feedback()` and
 `optimize()` are replaced by one tile loop; that guide shows the overlapped epoch.
 
-A complete offline epoch is a different acquisition shape:
+SFT and offline DPO use a finite data epoch. SwD can also schedule multiple role updates within its finite traversal.
 
 ```text
 Data epoch N

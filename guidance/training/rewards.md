@@ -23,6 +23,7 @@ Flow-Factory provides a flexible reward model system that supports both built-in
   - [Advantage Aggregation](#advantage-aggregation)
 - [Reward Metrics](#reward-metrics)
 - [Decoupling Training and Evaluation Reward Models](#decoupling-training-and-evaluation-reward-models)
+- [Input-gradient capabilities](#input-gradient-capabilities)
 - [Async Reward Computation](#async-reward-computation)
 - [Remote Reward Server](#remote-reward-server)
   - [Architecture](#architecture)
@@ -281,9 +282,14 @@ class MyGroupwiseRewardModel(GroupwiseRewardModel):
 
         raw_scores = torch.cat(all_scores, dim=0)
 
-        # Convert to rank-based rewards: [0, 1, ..., n-1] / n
-        ranks = raw_scores.argsort().argsort()
-        rewards = ranks.float() / group_size
+        if not torch.isfinite(raw_scores).all():
+            raise ValueError("Expected finite group scores")
+        # Average zero-based ranks within ties, then divide by group size.
+        # [1, 1, 3] gives [1/6, 1/6, 2/3]. Permuting inputs permutes rewards.
+        ordered = raw_scores.sort().values
+        lo = torch.searchsorted(ordered, raw_scores)
+        hi = torch.searchsorted(ordered, raw_scores, right=True)
+        rewards = (lo + hi - 1).float() * 0.5 / group_size
 
         return RewardModelOutput(rewards=rewards)
 ```

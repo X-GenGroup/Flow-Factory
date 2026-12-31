@@ -66,22 +66,26 @@ Two execution dimensions are separate from the mathematical paradigm:
 | Acquisition | `generation`, `dataset` | Generate a rollout collection or fetch every batch from a finite dataloader. |
 | Feedback | `runtime_reward`, `differentiable_reward`, `none` | Runtime reward/advantage, optimization-stage input gradients, or reward-free optimization. |
 
-GRPO and online DPO use `generation + runtime_reward`. Generation-based distillation uses
-`generation + none`. SFT and offline DPO use `dataset + none`: their sampling stage is the dataset
-acquisition driver, so `adapter.inference()` and `sample()` are not called for training. This keeps
-online/offline selection out of model adapters and loss functions.
+[Training workflow](workflow.md#overview) maps these axes to the four implemented
+combinations. For the objective itself, first decide what the update consumes.
 
-At a high level, the supported algorithms fall into three paradigms:
+- **Transition likelihoods** — GRPO, GRPO-Guard and DPPO replay stochastic transitions.
+- **Fresh noisy states** — NFT, AWM, DGPO and CRD re-noise a terminal state.
+- **Retained predictions** — ART and FlowRDM regress against cached rollout velocities.
+- **Input gradients** — ReFL differentiates a selected prediction. DRaFT-K and DRTune
+  differentiate through selected steps of an Euler trajectory.
+- **Teacher or learned score targets** — DiffusionOPD uses teacher snapshots. DMD2
+  and TDM train a fake score before the generator. SwD can combine several objectives
+  on demonstrations.
 
-- **Coupled paradigm (GRPO and variants)**: Training timesteps are coupled with the SDE-based sampling dynamics, requiring tractable log-probability computation for policy gradient optimization.
-- **Decoupled paradigm (SFT, offline DPO, online DPO, DiffusionNFT, AWM, DGPO, CRD, TDM-R1, iTDM)**: Training timesteps are decoupled from the actual sampling dynamics, allowing objective-specific timestep sampling. ART uses the same non-likelihood execution category but replays actual Euler ODE trajectories; it is not solver-agnostic.
-- **Distillation paradigm (DiffusionOPD, DMD2, TDM)**: Students match flow-matching targets. DiffusionOPD uses a teacher; DMD2 and TDM keep a fake score on one model bundle and update it before the generator.
+See [sampling](sampling.md) before changing solvers or replay counts. Each objective
+declares its own scheduler requirements.
 
-DMD2, TDM, and TDM-R1 update fake first. TDM-R1 then updates the surrogate
-before the generator.
-
-> **Config keys**: an unknown key in any config section is not an error. It is collected into
-> `extra_kwargs` with a warning, so a misspelled key silently has no effect; check the startup log.
+> **Configuration keys** — Unknown keys in `parallelism` or unknown sections in
+> `component_execution` fail during loading. Extensible argument blocks can capture
+> unknown keys in `extra_kwargs` and warn. Some extras have consumers, such as
+> `train.flat_steps` for piecewise-linear EMA. Check warnings against the selected
+> adapter and objective before trusting an override.
 
 ### Multi-role execution backends
 
@@ -163,7 +167,8 @@ scheduler:
 `scheduler.replay_steps` independently selects which actual transitions are retained and
 optimized. Its default `auto` preserves the selected noisy steps. For example,
 `sde_steps: [0, 1, 2]`, `num_sde_steps: null`, `replay_steps: [0, 2]` explores at three
-steps and trains at two. See [sampling, replay and re-noising](sampling.md) for the
+steps and trains at two. Set `scheduler.num_replay_steps: 1` to draw one of those two
+positions without changing the three noisy transitions. See [sampling, replay and re-noising](sampling.md) for the
 selection values, ODE use and the separate NFT/AWM/DGPO time-sampling controls.
 
 #### Decoupled Training and Inference Resolution

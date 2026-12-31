@@ -63,7 +63,6 @@ train:
   kl_type: "v-based"
   kl_beta: 1.0e-3
   ref_param_device: "cuda"
-  clip_range: 1.0e-4
   adv_clip_range: 5.0
   resolution: 512
   auto_resize: true
