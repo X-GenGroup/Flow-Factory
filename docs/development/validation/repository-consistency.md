@@ -30,8 +30,9 @@ No Flow-Factory import, Torch installation, model download or network service is
 | Docstring hygiene | Existing `audit_docstrings.audit_source` error rules | Stale documented argument, incorrect path header or other existing enforced documentation error |
 
 Every public guide must be reachable by following local links from
-[`guidance/README.md`](../../../guidance/README.md). Directory links lead to their
-tracked README. The legacy `guidance/acceleration.md` redirect is exempt from
+[`guidance/README.md`](../../../guidance/README.md). The index is required whenever guides exist.
+Directory links lead to their tracked README. Images and other embedded resources
+must resolve, but only clickable links count toward navigation. The legacy `guidance/acceleration.md` redirect is exempt from
 reachability only. Milestone work-item headings use `P24a: title` syntax so the
 checker can validate status and dependencies. Start evidence-only headings with
 descriptive text instead of a work-item ID.

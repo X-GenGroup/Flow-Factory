@@ -23,36 +23,15 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from repo_checks.core import Repository
-from repo_checks.documents import MARKDOWN
+from repo_checks.documents import table_rows
 from repo_checks.registries import check_registries
 
 
 def _inventory(text, column):
     """Read one named column from actual Markdown tables, including grouped model IDs."""
-    keys = []
-    matches = 0
-    index = None
-    row = None
-    for token in MARKDOWN.parse(text):
-        if token.type == "table_open":
-            index = None
-        elif token.type == "thead_open":
-            in_header = True
-        elif token.type == "thead_close":
-            in_header = False
-        elif token.type == "tr_open":
-            row = []
-        elif token.type == "inline" and row is not None:
-            row.append(token.content.strip())
-        elif token.type == "tr_close":
-            if in_header and column in row:
-                index = row.index(column)
-                matches += 1
-            elif index is not None:
-                keys.extend(key.strip().strip("`") for key in row[index].split(","))
-            row = None
-    assert matches == 1, f"Expected one table headed by {column}"
-    return sorted(keys)
+    return sorted(
+        key.strip().strip("`") for row in table_rows(text, column) for key in row[column].split(",")
+    )
 
 
 @pytest.mark.parametrize(

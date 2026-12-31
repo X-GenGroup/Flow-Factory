@@ -263,6 +263,7 @@ def test_markdown_parser_handles_code_references_images_html_and_duplicate_headi
         "guidance/target file.md",
         '# Hello `World` & Café!\n# Hello World & Café!\n<a id="explicit"></a>\n',
     )
+    write(repo, "guidance/README.md", "[leaf](target%20file.md)")
     write(repo, "image.svg", "<svg/>\n")
     write(
         repo,
@@ -288,6 +289,7 @@ def test_markdown_parser_handles_code_references_images_html_and_duplicate_headi
 
 @pytest.mark.parametrize("change", ["delete", "heading"])
 def test_unchanged_incoming_links_fail_after_target_change(repo, change):
+    write(repo, "guidance/README.md", "[root](../README.md)")
     target = write(repo, "guidance/target.md", "# Valid\n")
     write(repo, "README.md", "[link](guidance/target.md#valid)\n")
     if change == "delete":
@@ -344,6 +346,32 @@ def test_matching_recipes_use_the_selected_objective(trainer, unused):
     for path in recipes:
         train = yaml.safe_load(path.read_text())["train"]
         _check_matching_recipe(train, trainer, unused, path)
+
+
+def test_public_guides_require_an_index(repo):
+    write(repo, "guidance/orphan.md", "# Leaf")
+    view = Repository(repo)
+    check_documents(view)
+    assert [(f.path, f.rule) for f in view.findings] == [("guidance/README.md", "docs-navigation")]
+
+
+@pytest.mark.parametrize(
+    "reference",
+    ["![image](leaf.md)", '<img src="leaf.md">', '<link href="leaf.md">'],
+)
+def test_resources_are_checked_but_do_not_connect_guides(repo, reference):
+    write(repo, "guidance/README.md", reference)
+    view = Repository(repo)
+    check_documents(view)
+    assert [f.rule for f in view.findings] == ["docs-link"]
+    write(repo, "guidance/leaf.md", "# Leaf")
+    view = Repository(repo)
+    check_documents(view)
+    assert [(f.path, f.rule) for f in view.findings] == [("guidance/leaf.md", "docs-navigation")]
+    write(repo, "guidance/README.md", '<a href="leaf.md">Open</a>')
+    view = Repository(repo)
+    check_documents(view)
+    assert not view.findings
 
 
 def test_navigation_reports_disconnected_cycles_and_checks_all_documents(repo):

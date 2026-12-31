@@ -68,14 +68,14 @@ jobs:
           if git diff --quiet "$BASE_REF" "$HEAD_REF" -- \
               guidance/training/workflow.md guidance/training/workflow/ guidance/training/rewards.md \
               src/flow_factory/trainers/ src/flow_factory/contracts/ tests/docs/test_workflow_docs.py \
-              .github/workflows/quality.yml docker/docker-cuda/constraints.txt pyproject.toml; then
+              scripts/repo_checks/documents.py .github/workflows/quality.yml docker/docker-cuda/constraints.txt pyproject.toml; then
             exit 0
           fi
           python -m venv "$RUNNER_TEMP/docs-runtime"
           py="$RUNNER_TEMP/docs-runtime/bin/python"
           "$py" -m pip install -c docker/docker-cuda/constraints.txt \
             torch torchvision torchaudio torchcodec --index-url https://download.pytorch.org/whl/cpu
-          "$py" -m pip install -c docker/docker-cuda/constraints.txt . pytest==9.2.0
+          "$py" -m pip install -c docker/docker-cuda/constraints.txt . pytest==9.2.0 markdown-it-py==3.0.0
           "$py" -m pytest -q tests/docs/test_workflow_docs.py
 
   cpu-contracts:

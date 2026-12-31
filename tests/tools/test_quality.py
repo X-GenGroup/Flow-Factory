@@ -219,6 +219,7 @@ def consistency_repo(repo):
     ]
     write(root, ".pre-commit-config.yaml", yaml.safe_dump(config, sort_keys=False))
     write(root, "README.md", "[leaf](guidance/leaf.md#ok)\n")
+    write(root, "guidance/README.md", "[leaf](leaf.md)")
     write(root, "guidance/leaf.md", "# OK\n")
     git(repo, "add", ".")
     git(repo, "-c", "core.hooksPath=/dev/null", "commit", "-qm", "Consistency baseline")

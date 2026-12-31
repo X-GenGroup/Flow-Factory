@@ -119,8 +119,10 @@ and compares README and parallelism table rows with the registries.
 The same assertions run under `make test-cpu`. Changes to trainers, contracts, the workflow
 and reward guides, the runtime test, its dependencies or the quality workflow also run
 `python -m pytest -q tests/docs/test_workflow_docs.py` in a separate CPU environment with
-framework dependencies. This checks execution modes and every built-in trainer's overlap
-layouts. Local runtime checks use the installed project and pytest.
+framework dependencies. The workflow table must group every registered trainer by its
+acquisition and feedback contract. The overlap table must list the exact supported layouts.
+Use comma-separated, backticked keys in these columns. Local runtime checks use the
+installed project, pytest and `markdown-it-py`.
 
 After this workflow is green on main, a maintainer should require **quality** and **cpu-contracts**
 in the repository's main-branch ruleset/protection settings. Creating the workflow does not enable
