@@ -2,10 +2,10 @@
 
 Bagel owns a `bagel_packed_prefix_mot` layout on its native `Qwen2ForCausalLM`
 component. Context parallelism uses Diffusers Ulysses and the native attention
-backend. Its optional dependency qualification is exact: Diffusers
-`>=0.42.1` (the release includes the previously required Ulysses fix), PyTorch 2.10 and
-Accelerate 1.15, with the real FlashAttention kernel used by native prefix
-prefill. The declaration does not change other adapters' dependency contracts.
+backend. Use Diffusers `>=0.42.1` for the Ulysses fix and the real FlashAttention
+kernel for native prefix prefill. The original qualification used PyTorch 2.10
+and Accelerate 1.15. Current installations require PyTorch >=2.11. See the
+[shared CP requirements](../context-parallel.md) for dependency checks.
 
 The existing TP plan keeps attention replicated and shards both MoT feed-forward
 branches. Explicit `sequence_parallel: true` adds attention TP and shards the

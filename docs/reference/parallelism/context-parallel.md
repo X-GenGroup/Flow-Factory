@@ -38,8 +38,8 @@ retaining `_parallel_config`, the prepared bundle contract, and model-owned SP c
 The shared capability type can select Ulysses (`native`) or Ring (`_native_flash`); transport
 selection does not add a rank axis or logical samples. Every current registered model selects
 Ulysses. Ring remains shared transport machinery without model admission. Optional development Diffusers dependencies require
-an adapter-local exact version and Git revision declaration; ordinary adapters retain the 0.42.x
-release gate. Neither extension implicitly admits another model or topology.
+an adapter-local exact version and Git revision declaration; ordinary adapters require Diffusers >=0.42.1.
+Newer release lines outside the measured 0.42 series emit a warning. Neither extension implicitly admits another model or topology.
 
 ## Experimental capability
 
@@ -74,7 +74,7 @@ belong to the baseline Wan T2V recipe; other model layouts use their own linked 
 - Model-only weight export or fixed-topology state continuation at a drained acquisition or
   finite-data-epoch boundary. EMA, frozen references and DMD2 named variant snapshots retain
   their existing owners and checkpoint formats.
-- Minimum APIs: PyTorch >=2.10, Accelerate >=1.15 and Diffusers >=0.42.1. Measured lines
+- CP API minima (the package requires PyTorch >=2.11): PyTorch >=2.10, Accelerate >=1.15 and Diffusers >=0.42.1. Measured lines
   are Torch 2.10/2.11, Accelerate 1.15 and Diffusers 0.42. Newer/development versions
   above those floors warn and continue; runtime errors propagate for community reports.
   The original tested tuple uses PyTorch 2.10.0+cu129, Accelerate 1.15.0,

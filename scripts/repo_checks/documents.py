@@ -86,11 +86,24 @@ def parse_document(text: str) -> Document:
 
 
 def owned_document(path: str) -> bool:
-    return path.endswith(".md") and (
-        "/" not in path
-        or path.startswith(("guidance/", "docs/", "roadmap/", ".agents/", "examples/"))
-        or path.endswith("/AGENTS.md")
-    )
+    return path.endswith((".md", ".mdc"))
+
+
+def check_guide_navigation(repo: Repository, links: dict[str, set[str]]) -> None:
+    root = "guidance/README.md"
+    if root not in links:
+        return
+    pending = [root]
+    reached = set()
+    while pending:
+        page = pending.pop()
+        if page not in reached:
+            reached.add(page)
+            pending.extend(links[page] - reached)
+    # Compatibility redirect for old bookmarks and runtime diagnostics.
+    for path in sorted(links.keys() - reached - {"guidance/acceleration.md"}):
+        if path.startswith("guidance/"):
+            repo.error(path, 1, "docs-navigation", f"no link path from {root}")
 
 
 def local_target(path: str, href: str) -> tuple[str, str] | None:
@@ -113,7 +126,8 @@ def check_documents(repo: Repository) -> dict[str, Document]:
         for path in sorted(repo.paths)
         if owned_document(path) and repo.exists(path)
     }
-    for path, doc in list(documents.items()):
+    links: dict[str, set[str]] = {path: set() for path in documents}
+    for path, doc in documents.items():
         for line, href in doc.links:
             try:
                 target = local_target(path, href)
@@ -127,18 +141,16 @@ def check_documents(repo: Repository) -> dict[str, Document]:
                         raise ValueError(
                             f"missing local target {href!r} (resolved to {destination})"
                         )
-                    if not fragment:
-                        continue
                     destination = posixpath.join(destination, "README.md")
-                    if not repo.exists(destination):
+                    if fragment and not repo.exists(destination):
                         raise ValueError(f"directory anchor requires a tracked README.md: {href!r}")
-                if fragment and destination.endswith(".md"):
-                    if destination not in documents:
-                        documents[destination] = parse_document(repo.read(destination))
-                    if fragment not in documents[destination].anchors:
+                if destination in documents:
+                    links[path].add(destination)
+                    if fragment and fragment not in documents[destination].anchors:
                         raise ValueError(f"missing anchor {fragment!r} in {destination}")
             except ValueError as error:
                 repo.error(path, line, "docs-link", str(error))
+    check_guide_navigation(repo, links)
     return documents
 
 
@@ -148,9 +160,14 @@ def check_roadmap(repo: Repository, documents: dict[str, Document]) -> None:
         if not path.startswith("roadmap/milestones/"):
             continue
         lines = repo.read(path).splitlines()
-        headings = [
-            (line, ITEM.match(label).group(1)) for line, label in doc.headings if ITEM.match(label)
-        ]
+        headings = []
+        for line, label in doc.headings:
+            if match := ITEM.match(label):
+                headings.append((line, match.group(1)))
+            elif re.match(r"^P[0-9]", label):
+                repo.error(
+                    path, line, "roadmap-id", "expected a work-item heading like 'P24a: title'"
+                )
         for index, (line, name) in enumerate(headings):
             end = headings[index + 1][0] - 1 if index + 1 < len(headings) else len(lines)
             if name in items:

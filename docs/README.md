@@ -13,7 +13,7 @@ implementation contracts and validation/release procedures for contributors and 
 | Understand catalog and consistency checks | [Catalog](development/validation/validation-catalog.md) · [Repository consistency](development/validation/repository-consistency.md) |
 | Refactor shared parallel mechanisms | [Model parallelism ownership](development/model-parallelism.md) |
 | Inspect a model's parallel contract | [Parallelism reference](reference/parallelism/README.md) |
-| Prepare v0.5.0 | [Release acceptance](release/v0.5.md) · [Roadmap](../roadmap/README.md) |
+| Prepare a release | [Publishing](release/publishing.md) · [v0.5.0 acceptance](release/v0.5.md) · [Roadmap](../roadmap/README.md) |
 
 ## Documentation ownership
 

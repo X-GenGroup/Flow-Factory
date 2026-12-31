@@ -18,21 +18,17 @@ Planning a release or GPU experiment does not itself authorize performing that d
 5. Link the merged implementation and durable evidence before marking the item done. Update the
    release record when a tag is actually published.
 
-The component execution policy in [P20a](milestones/v0.5x-v0.6.md#p20a) is merged.
-[P20b–P21c](milestones/v0.5x-v0.6.md#p20b) qualify the baseline and
-[P22 DRTune](milestones/v0.5x-v0.6.md#p22) completes the v0.6.0 scope.
-[P19 differentiable feedback and ReFL](milestones/v0.5x-v0.6.md#p19) are merged and provide the
-reference for component sharding and [P21 DRaFT-K](milestones/v0.5x-v0.6.md#p21).
-P15a and P18 ART are merged. [P18 experiment/publication follow-through](milestones/v0.5x-v0.6.md#p18)
-can proceed independently.
-[P23 SFT conditioning dropout](milestones/v0.6x-sft.md#p23) is the next feature after v0.6.0.
-[P15b EP model admission](milestones/v0.6-v0.7.md#p15b) follows P23.
+Start with [current scope](README.md#current-scope) and the
+[next handoffs](README.md#next-agent-handoffs). The completed
+[P23](milestones/v0.6x-sft.md#p23) and [P24–P26](milestones/v0.6x-multiscale-distillation.md#p24a)
+records describe the baseline for future model admissions.
+
 P01–P14 are complete and v0.5.0 is published. Start from latest main; historical P11/P12 handoffs
 retain evidence, not an instruction to rerun or reopen their completed stacks. A concrete new
 model layout still needs its own admission and evidence.
 
 A contribution need not implement an entire milestone or require a large GPU cluster. Preserve
-P00–P23 and existing child IDs. The milestone pages own the work items' status and dependency links.
+P00–P26 and existing child IDs. The milestone pages own the work items' status and dependency links.
 
 ## Status and ownership
 
