@@ -101,6 +101,22 @@ def repo(tmp_path):
     return result
 
 
+def test_documentation_coverage_in_quality_and_cpu(monkeypatch):
+    calls = []
+    monkeypatch.setattr(QUALITY, "python", lambda: Path("/isolated-quality/python"))
+    monkeypatch.setattr(QUALITY, "run", lambda command: calls.append(command) or 0)
+    for command in ("cpu", "docs"):
+        monkeypatch.setattr(sys, "argv", ["quality.py", command])
+        assert QUALITY.main() == 0
+        assert "tests/docs/test_sensenova_docs.py" in calls[-1]
+
+    workflow = yaml.safe_load((ROOT / ".github/workflows/quality.yml").read_text())
+    steps = workflow["jobs"]["quality"]["steps"]
+    assert any(
+        step.get("run") == "python3 scripts/quality.py docs" and "if" not in step for step in steps
+    )
+
+
 def test_quality_environment_has_no_training_dependencies():
     result = subprocess.run(
         [
