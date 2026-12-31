@@ -13,31 +13,40 @@
 # limitations under the License.
 
 import re
+import sys
 from pathlib import Path
-from typing import Dict, Tuple
+
+import pytest
 
 from flow_factory.trainers.registry import get_trainer_class, list_registered_trainers
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / "guidance/training/workflow"
+sys.path.insert(0, str(ROOT / "scripts"))
+from repo_checks.documents import table_rows
 
 
 def _text(path: Path) -> str:
     return path.read_text(encoding="utf-8")
 
 
-def _overlap_table() -> Dict[str, Tuple[str, ...]]:
-    """Map each trainer type in the overlap guide's support table to its sampler layouts."""
-    text = _text(WORKFLOW / "reward_optimization_overlap.md")
-    section = text[text.index("## Supported Trainers") : text.index("## Configuration")]
-    table: Dict[str, Tuple[str, ...]] = {}
-    for line in section.splitlines():
-        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
-        if len(cells) != 2 or not cells[0].startswith("`"):
-            continue
-        layouts = tuple(sorted(re.findall(r"`([a-z_]+)`", cells[1])))
-        for trainer_type in re.findall(r"`([a-z0-9-]+)`", cells[0]):
-            table[trainer_type] = layouts
+def _keys(cell: str) -> list[str]:
+    keys = []
+    for part in cell.split(","):
+        match = re.fullmatch(r"`([a-z0-9_-]+)`", part.strip())
+        assert match, f"Expected a backticked registry key in {cell!r}"
+        keys.append(match[1])
+    return keys
+
+
+def _overlap_table(text: str) -> dict[str, tuple[str, ...]]:
+    table = {}
+    column = "Trainer (`trainer_type`)"
+    for row in table_rows(text, column):
+        layouts = tuple(sorted(_keys(row["Sampler layouts (`data.sampler_type`)"])))
+        for name in _keys(row[column]):
+            assert name not in table, f"Duplicate trainer {name}"
+            table[name] = layouts
     return table
 
 
@@ -68,20 +77,52 @@ def test_overlap_guide_lists_every_validated_requirement() -> None:
         assert requirement in overlap
 
 
+def _builtins():
+    for name, class_path in list_registered_trainers().items():
+        if class_path.startswith("flow_factory.trainers."):
+            yield name, get_trainer_class(name)
+
+
+def _check_execution_table(text: str) -> None:
+    expected = {}
+    for name, trainer in _builtins():
+        contract = trainer.execution_contract
+        mode = (contract.acquisition.value, contract.feedback.value)
+        expected.setdefault(mode, []).append(name)
+    actual = {}
+    for row in table_rows(text, "Acquisition"):
+        (acquisition,) = _keys(row["Acquisition"])
+        (feedback,) = _keys(row["Feedback"])
+        mode = (acquisition, feedback)
+        assert mode not in actual, f"Duplicate mode {mode}"
+        actual[mode] = sorted(_keys(row["Trainers (`trainer_type`)"]))
+    assert actual == {mode: sorted(names) for mode, names in expected.items()}
+
+
+def test_workflow_covers_registered_execution_modes() -> None:
+    _check_execution_table(_text(ROOT / "guidance/training/workflow.md"))
+
+
+def test_execution_table_rejects_swapped_trainers() -> None:
+    text = _text(ROOT / "guidance/training/workflow.md")
+    swapped = text.replace("`swd`", "SWAP").replace("`itdm`", "`swd`").replace("SWAP", "`itdm`")
+    with pytest.raises(AssertionError):
+        _check_execution_table(swapped)
+
+
+@pytest.mark.parametrize("bad_cell", ["`art`, sft", "`art` sft", "`art`, `art`"])
+def test_overlap_table_rejects_partial_or_duplicate_entries(bad_cell):
+    text = _text(WORKFLOW / "reward_optimization_overlap.md")
+    with pytest.raises(AssertionError):
+        _overlap_table(text.replace("`art`", bad_cell, 1))
+
+
 def test_overlap_guide_support_table_matches_trainer_contracts() -> None:
-    table = _overlap_table()
-    built_in = {
-        name
-        for name, class_path in list_registered_trainers().items()
-        if class_path.startswith("flow_factory.trainers.")
-    }
-    assert set(table) <= built_in
-    for trainer_type in sorted(built_in):
-        contract = get_trainer_class(trainer_type).reward_optimization_overlap_contract
+    table = _overlap_table(_text(WORKFLOW / "reward_optimization_overlap.md"))
+    expected = {}
+    for name, trainer in _builtins():
+        contract = trainer.reward_optimization_overlap_contract
         if contract.supported:
-            assert table.get(trainer_type) == tuple(
-                sorted(contract.sampler_group_placements)
-            ), trainer_type
-            assert set(contract.scheduling_modes) == {"ordered", "ready"}, trainer_type
-        else:
-            assert trainer_type not in table, trainer_type
+            expected[name] = tuple(sorted(contract.sampler_group_placements))
+            assert set(contract.scheduling_modes) == {"ordered", "ready"}, name
+    assert table == expected

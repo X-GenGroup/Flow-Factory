@@ -113,10 +113,16 @@ cancellation. They never commit or push repairs, execute privileged `pull_reques
 request GPU runners. PR titles use the existing `[modules] type: description` convention; commit
 messages are not gated. Dependency updates must retain the Python 3.11/3.12 checks.
 
-The quality job runs `python3 scripts/quality.py docs` on every PR and main push,
-including documentation-only changes. This checks the SenseNova examples and ordered
-reference inputs in the isolated quality environment. The same checks run under
-`make test-cpu`.
+The quality job runs `python3 scripts/quality.py docs` in the isolated tools environment
+on each PR and main push. It checks the SenseNova examples and ordered references,
+and compares README and parallelism table rows with the registries.
+The same assertions run under `make test-cpu`. Changes to trainers, contracts, the workflow
+and reward guides, the runtime test, its dependencies or the quality workflow also run
+`python -m pytest -q tests/docs/test_workflow_docs.py` in a separate CPU environment with
+framework dependencies. The workflow table must group every registered trainer by its
+acquisition and feedback contract. The overlap table must list the exact supported layouts.
+Use comma-separated, backticked keys in these columns. Local runtime checks use the
+installed project, pytest and `markdown-it-py`.
 
 After this workflow is green on main, a maintainer should require **quality** and **cpu-contracts**
 in the repository's main-branch ruleset/protection settings. Creating the workflow does not enable

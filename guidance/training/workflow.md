@@ -23,12 +23,15 @@ reuse the same drivers and skip or replace specific stages.
 The trainer and its arguments declare an execution contract. Choose the algorithm
 with `train.trainer_type`. Evaluation has its own generation and scoring settings.
 
-| Acquisition | Feedback | Training cycle | Examples |
+| Acquisition | Feedback | Training cycle | Trainers (`trainer_type`) |
 |---|---|---|---|
-| `generation` | `runtime_reward` | Generate samples, score groups, compute advantages and optimize | GRPO, NFT, ART, FlowRDM, iTDM |
-| `generation` | `differentiable_reward` | During optimization, differentiate through frozen decoding and scoring to the policy | [ReFL](refl.md), [DRaFT-K](draft.md), [DRTune](drtune.md) |
-| `generation` | `none` | Train on generated states without a training reward or advantage stage | DiffusionOPD, DMD2, TDM |
-| `dataset` | `none` | Optimize finite batches of demonstrations or preference pairs | SFT, offline DPO, [Pyramid-Flow](pyramid_flow.md), [SwD](swd.md) |
+| `generation` | `runtime_reward` | Generate samples, score groups, compute advantages and optimize | `grpo`, `grpo-guard`, `dppo`, `nft`, `awm`, `dgpo`, `dpo`, `crd`, `art`, `flowrdm`, `itdm`, `tdm-r1` |
+| `generation` | `differentiable_reward` | During optimization, differentiate through frozen decoding and scoring to the policy | `refl`, `draft`, `drtune` |
+| `generation` | `none` | Train on generated states without a training reward or advantage stage | `diffusion-opd`, `dmd2`, `tdm` |
+| `dataset` | `none` | Optimize finite batches of demonstrations or preference pairs | `sft`, `offline-dpo`, `pyramid-flow`, `swd` |
+
+For differentiable feedback, see [ReFL](refl.md), [DRaFT-K](draft.md) and [DRTune](drtune.md).
+For multi-scale demonstrations, see [Pyramid-Flow](pyramid_flow.md) and [SwD](swd.md).
 
 See [algorithm coverage](../parallelism/algorithms.md) for each trainer's requirements.
 In particular, distillation can use either generated states or a demonstration dataset.

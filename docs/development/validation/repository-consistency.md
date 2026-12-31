@@ -23,11 +23,19 @@ No Flow-Factory import, Torch installation, model download or network service is
 | Built-in registries | Literal dictionaries in the nine registry modules | Missing module/symbol, duplicate lookup key, unsupported dynamic declaration |
 | Training argument parity | Trainer and training-argument registry keys | A built-in trainer has no matching argument configuration |
 | Example references | Explicit fields in tracked `examples/**/*.yaml` and `*.yml` | Unknown model/trainer/reward/accelerator/logger/enhancer/optimizer identifier; missing launcher config |
-| Local documentation | Root Markdown, `guidance/`, `roadmap/`, `.agents/`, `examples/`, nested `AGENTS.md` | Missing tracked target or Markdown anchor, including incoming links from unchanged documents |
+| Local documentation | All tracked `.md` and `.mdc` files, including `docs/` and Cursor rules | Missing local target or anchor, or an unreachable public guide |
 | Roadmap graph | Work-item headings, stable anchors, Status and Depends on fields in `roadmap/milestones/` | Duplicate ID, unknown dependency, wrong dependency link, cycle or undocumented status |
 | Direct dependency boundaries | AST imports in `contracts/` and `scheduler/` | Contracts import concrete runtime owners; scheduler imports trainers |
 | Harness structure | Existing `validate_agent_harness.py` | Invalid routing, references, permissions or startup budget |
 | Docstring hygiene | Existing `audit_docstrings.audit_source` error rules | Stale documented argument, incorrect path header or other existing enforced documentation error |
+
+Every public guide must be reachable by following local links from
+[`guidance/README.md`](../../../guidance/README.md). The index is required whenever guides exist.
+Directory links lead to their tracked README. Images and other embedded resources
+must resolve, but only clickable links count toward navigation. The legacy `guidance/acceleration.md` redirect is exempt from
+reachability only. Milestone work-item headings use `P24a: title` syntax so the
+checker can validate status and dependencies. Start evidence-only headings with
+descriptive text instead of a work-item ID.
 
 The registry list records declaration locations, not a second catalog of supported models or
 algorithms. Entries come from source on each run. Add a checker specification and a failing fixture

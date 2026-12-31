@@ -109,12 +109,18 @@ def test_documentation_coverage_in_quality_and_cpu(monkeypatch):
         monkeypatch.setattr(sys, "argv", ["quality.py", command])
         assert QUALITY.main() == 0
         assert "tests/docs/test_sensenova_docs.py" in calls[-1]
+        assert "tests/docs/test_parallelism_guides.py" in calls[-1]
 
     workflow = yaml.safe_load((ROOT / ".github/workflows/quality.yml").read_text())
     steps = workflow["jobs"]["quality"]["steps"]
     assert any(
         step.get("run") == "python3 scripts/quality.py docs" and "if" not in step for step in steps
     )
+    commands = [step.get("run", "") for step in steps]
+    runtime = next(cmd for cmd in commands if "pytest -q tests/docs/test_workflow_docs.py" in cmd)
+    assert "guidance/training/workflow/" in runtime
+    assert "src/flow_factory/trainers/" in runtime
+    assert "src/flow_factory/contracts/" in runtime
 
 
 def test_quality_environment_has_no_training_dependencies():
@@ -213,6 +219,7 @@ def consistency_repo(repo):
     ]
     write(root, ".pre-commit-config.yaml", yaml.safe_dump(config, sort_keys=False))
     write(root, "README.md", "[leaf](guidance/leaf.md#ok)\n")
+    write(root, "guidance/README.md", "[leaf](leaf.md)")
     write(root, "guidance/leaf.md", "# OK\n")
     git(repo, "add", ".")
     git(repo, "-c", "core.hooksPath=/dev/null", "commit", "-qm", "Consistency baseline")

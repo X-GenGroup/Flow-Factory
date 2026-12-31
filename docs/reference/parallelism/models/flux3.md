@@ -8,7 +8,7 @@ continue to use native Diffusers attention, rotary arithmetic and autograd.
 
 This path uses released `diffusers>=0.42.1` and Python 3.11 or newer, as declared in
 `pyproject.toml`. It does not require a Git installation or an exact source revision.
-CP uses the shared qualified 0.42.x release-line gate. Reference preprocessing follows the released native processor: one image is reflect-padded
+CP warns outside the measured Diffusers 0.42 line. Reference preprocessing follows the released native processor: one image is reflect-padded
 onto its token-grid canvas; multiple references are center-cropped to that grid.
 `condition_image_size: null` (the default) retains native limits: 4 megapixels for a single
 reference canvas and 1 megapixel per reference for multiple images. An integer sets a

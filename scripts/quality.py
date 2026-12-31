@@ -327,7 +327,16 @@ def main() -> int:
         )
         return run([python(), "scripts/" + script, *args.arguments])
     if args.command == "docs":
-        return run([python(), "-m", "pytest", "-q", "tests/docs/test_sensenova_docs.py"])
+        return run(
+            [
+                python(),
+                "-m",
+                "pytest",
+                "-q",
+                "tests/docs/test_sensenova_docs.py",
+                "tests/docs/test_parallelism_guides.py",
+            ]
+        )
     if args.command == "cpu":
         return run(
             [
@@ -338,6 +347,7 @@ def main() -> int:
                 "tests/docs/test_agent_harness.py",
                 "tests/docs/test_docstring_hygiene.py",
                 "tests/docs/test_sensenova_docs.py",
+                "tests/docs/test_parallelism_guides.py",
                 "tests/tools/test_quality.py",
                 "tests/tools/test_repository_consistency.py",
                 "tests/tools/test_registry_access.py",

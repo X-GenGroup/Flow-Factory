@@ -70,11 +70,11 @@ An async groupwise reward additionally needs every group on one rank, so it work
 |---|---|
 | `grpo`, `grpo-guard`, `dppo`, `nft`, `awm`, `crd` | `rank_local`, `global_batch`, `global_tile`, `subgroup_tile` |
 | `dgpo` | `global_batch` |
-| `dpo` (online DPO) | `rank_local` |
+| `dpo` | `rank_local` |
 | `art`, `flowrdm` | `rank_local` |
 | `tdm-r1` | `rank_local`, `global_batch` |
 
-`global_random` and `contiguous_shard` place group members anywhere, so they are rejected. SFT,
+Here `dpo` denotes online DPO. `global_random` and `contiguous_shard` place group members anywhere, so they are rejected. SFT,
 offline DPO, Pyramid-Flow, SwD, DiffusionOPD, DMD2, and reward-free TDM have no runtime reward to overlap and keep
 their ordinary execution path. ReFL, DRaFT-K and DRTune consume a differentiable reward inside
 their objective, and iTDM scores rollout endpoints before its role phases, so these trainers do

@@ -29,10 +29,17 @@ ITEM = re.compile(r"^(P[0-9]{2}[a-z]?):\s")
 STATUSES = {"planned", "in_progress", "blocked", "done", "deferred"}
 
 
+@dataclass(frozen=True)
+class Reference:
+    line: int
+    href: str
+    navigable: bool
+
+
 @dataclass
 class Document:
     anchors: set[str] = field(default_factory=set)
-    links: list[tuple[int, str]] = field(default_factory=list)
+    references: list[Reference] = field(default_factory=list)
     headings: list[tuple[int, str]] = field(default_factory=list)
 
 
@@ -49,7 +56,13 @@ class HTMLReferences(HTMLParser):
             if key == "id" or (tag == "a" and key == "name"):
                 self.document.anchors.add(value)
             if key in ("href", "src"):
-                self.document.links.append((self.line + self.getpos()[0] - 1, value))
+                self.document.references.append(
+                    Reference(
+                        self.line + self.getpos()[0] - 1,
+                        value,
+                        navigable=tag == "a" and key == "href",
+                    )
+                )
 
 
 def parse_document(text: str) -> Document:
@@ -76,8 +89,14 @@ def parse_document(text: str) -> Document:
                 result.headings.append((line, label))
                 heading = False
             for child in children:
-                if child.type in ("link_open", "image"):
-                    result.links.append((line, child.attrGet("href") or child.attrGet("src") or ""))
+                if child.type == "link_open":
+                    result.references.append(
+                        Reference(line, child.attrGet("href") or "", navigable=True)
+                    )
+                if child.type == "image":
+                    result.references.append(
+                        Reference(line, child.attrGet("src") or "", navigable=False)
+                    )
                 if child.type == "html_inline":
                     HTMLReferences(result, line).feed(child.content)
         elif token.type == "html_block":
@@ -85,12 +104,51 @@ def parse_document(text: str) -> Document:
     return result
 
 
+def table_rows(text: str, column: str) -> list[dict[str, str]]:
+    """Return the rows of the single Markdown table with the requested column."""
+    tables = []
+    cells = None
+    for token in MARKDOWN.parse(text):
+        if token.type == "table_open":
+            header = None
+        elif token.type == "tr_open":
+            cells = []
+        elif token.type == "inline" and cells is not None:
+            cells.append(token.content.strip())
+        elif token.type == "tr_close":
+            if header is None:
+                header = cells
+                if column in header:
+                    tables.append([])
+            elif column in header:
+                tables[-1].append(dict(zip(header, cells, strict=True)))
+            cells = None
+    if len(tables) != 1:
+        raise ValueError(f"Expected one Markdown table with column {column!r}, got {len(tables)}")
+    return tables[0]
+
+
 def owned_document(path: str) -> bool:
-    return path.endswith(".md") and (
-        "/" not in path
-        or path.startswith(("guidance/", "docs/", "roadmap/", ".agents/", "examples/"))
-        or path.endswith("/AGENTS.md")
-    )
+    return path.endswith((".md", ".mdc"))
+
+
+def check_guide_navigation(repo: Repository, links: dict[str, set[str]]) -> None:
+    root = "guidance/README.md"
+    if root not in links:
+        if any(path.startswith("guidance/") for path in links):
+            repo.error(root, 1, "docs-navigation", "missing public guide index")
+        return
+    pending = [root]
+    reached = set()
+    while pending:
+        page = pending.pop()
+        if page not in reached:
+            reached.add(page)
+            pending.extend(links[page] - reached)
+    # Compatibility redirect for old bookmarks and runtime diagnostics.
+    for path in sorted(links.keys() - reached - {"guidance/acceleration.md"}):
+        if path.startswith("guidance/"):
+            repo.error(path, 1, "docs-navigation", f"no link path from {root}")
 
 
 def local_target(path: str, href: str) -> tuple[str, str] | None:
@@ -113,8 +171,10 @@ def check_documents(repo: Repository) -> dict[str, Document]:
         for path in sorted(repo.paths)
         if owned_document(path) and repo.exists(path)
     }
-    for path, doc in list(documents.items()):
-        for line, href in doc.links:
+    links: dict[str, set[str]] = {path: set() for path in documents}
+    for path, doc in documents.items():
+        for reference in doc.references:
+            line, href = reference.line, reference.href
             try:
                 target = local_target(path, href)
                 if target is None:
@@ -127,18 +187,17 @@ def check_documents(repo: Repository) -> dict[str, Document]:
                         raise ValueError(
                             f"missing local target {href!r} (resolved to {destination})"
                         )
-                    if not fragment:
-                        continue
                     destination = posixpath.join(destination, "README.md")
-                    if not repo.exists(destination):
+                    if fragment and not repo.exists(destination):
                         raise ValueError(f"directory anchor requires a tracked README.md: {href!r}")
-                if fragment and destination.endswith(".md"):
-                    if destination not in documents:
-                        documents[destination] = parse_document(repo.read(destination))
-                    if fragment not in documents[destination].anchors:
+                if destination in documents:
+                    if reference.navigable:
+                        links[path].add(destination)
+                    if fragment and fragment not in documents[destination].anchors:
                         raise ValueError(f"missing anchor {fragment!r} in {destination}")
             except ValueError as error:
                 repo.error(path, line, "docs-link", str(error))
+    check_guide_navigation(repo, links)
     return documents
 
 
@@ -148,9 +207,14 @@ def check_roadmap(repo: Repository, documents: dict[str, Document]) -> None:
         if not path.startswith("roadmap/milestones/"):
             continue
         lines = repo.read(path).splitlines()
-        headings = [
-            (line, ITEM.match(label).group(1)) for line, label in doc.headings if ITEM.match(label)
-        ]
+        headings = []
+        for line, label in doc.headings:
+            if match := ITEM.match(label):
+                headings.append((line, match.group(1)))
+            elif re.match(r"^P[0-9]", label):
+                repo.error(
+                    path, line, "roadmap-id", "expected a work-item heading like 'P24a: title'"
+                )
         for index, (line, name) in enumerate(headings):
             end = headings[index + 1][0] - 1 if index + 1 < len(headings) else len(lines)
             if name in items:

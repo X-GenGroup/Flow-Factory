@@ -32,7 +32,7 @@ jobs:
     # Evidence-only dispatches must not publish skipped required-check names.
     name: ${{ github.event_name == 'workflow_dispatch' && 'evidence-only-quality' || 'quality' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -60,6 +60,23 @@ jobs:
           python3 scripts/quality.py check --base "$BASE_REF" --head "$HEAD_REF"
       - name: Check public documentation contracts
         run: python3 scripts/quality.py docs
+      - name: Check workflow guidance against live trainer contracts on CPU
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_REF: ${{ github.sha }}
+        run: |
+          if git diff --quiet "$BASE_REF" "$HEAD_REF" -- \
+              guidance/training/workflow.md guidance/training/workflow/ guidance/training/rewards.md \
+              src/flow_factory/trainers/ src/flow_factory/contracts/ tests/docs/test_workflow_docs.py \
+              scripts/repo_checks/documents.py .github/workflows/quality.yml docker/docker-cuda/constraints.txt pyproject.toml; then
+            exit 0
+          fi
+          python -m venv "$RUNNER_TEMP/docs-runtime"
+          py="$RUNNER_TEMP/docs-runtime/bin/python"
+          "$py" -m pip install -c docker/docker-cuda/constraints.txt \
+            torch torchvision torchaudio torchcodec --index-url https://download.pytorch.org/whl/cpu
+          "$py" -m pip install -c docker/docker-cuda/constraints.txt . pytest==9.2.0 markdown-it-py==3.0.0
+          "$py" -m pytest -q tests/docs/test_workflow_docs.py
 
   cpu-contracts:
     if: github.event_name != 'workflow_dispatch'

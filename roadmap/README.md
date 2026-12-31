@@ -1,7 +1,27 @@
 # Flow-Factory roadmap
 
-Main was checked at `e0eb1382`. Since v0.6.0, [#395](https://github.com/X-GenGroup/Flow-Factory/pull/395)
-corrected the continuous training time shift and recorded its convention for checkpoint continuation.
+## Current scope
+
+[v0.6.1](https://github.com/X-GenGroup/Flow-Factory/releases/tag/v0.6.1) includes
+[P23 SFT conditioning dropout](milestones/v0.6x-sft.md#p23), iTDM and the continuous
+training time shift correction in [#395](https://github.com/X-GenGroup/Flow-Factory/pull/395).
+Use the [installation guide](../guidance/installation.md) to distinguish releases from source.
+
+On main through `98c2a206`, [FlowRDM](../guidance/training/flowrdm.md) and
+[P24–P26](milestones/v0.6x-multiscale-distillation.md#p24a) add shared feature taps,
+auxiliary heads, multi-scale geometry, Pyramid-Flow and SwD after v0.6.1.
+The [architecture map](../docs/architecture/README.md) follows current ownership.
+For capability checks, velocity conventions, tied rewards and replay step selection see
+[#429](https://github.com/X-GenGroup/Flow-Factory/pull/429),
+[#430](https://github.com/X-GenGroup/Flow-Factory/pull/430),
+[#431](https://github.com/X-GenGroup/Flow-Factory/pull/431) and
+[#432](https://github.com/X-GenGroup/Flow-Factory/pull/432).
+
+The next EP work starts with [P15b model admission](milestones/v0.6-v0.7.md#p15b).
+NCCL EP targets v0.7, optional DeepEP targets v0.8 and P17 covers v1.0 stabilization.
+
+## Completed foundations
+
 P01–P14 are merged and [v0.5.0 is published](https://github.com/X-GenGroup/Flow-Factory/releases/tag/v0.5.0).
 The historical v0.5.0 19-model / 14-trainer TP/SP/Ulysses-CP inventory, SP completion, shared parallelism owners,
 P12j sharded loading and P13a evidence continuity remain the implemented foundation. Historical
@@ -17,9 +37,6 @@ and evidence are recorded in the [ART guide](../guidance/training/art.md).
 [DRTune](milestones/v0.5x-v0.6.md#p22) merged in #391–#393, bringing the registry to 18 trainers.
 [v0.6.0 is published](https://github.com/X-GenGroup/Flow-Factory/releases/tag/v0.6.0).
 The [release notes](../docs/release/v0.6-notes.md) record compatibility and artifacts.
-[P23 SFT conditioning dropout](milestones/v0.6x-sft.md#p23) implements the v0.6.x training feature. See the [user guide](../guidance/training/sft-conditioning.md) for the 19 built-in adapters.
-P15b–P15f follow it for NCCL EP in v0.7. P16 targets optional DeepEP in v0.8. P17 remains the
-v1.0 stabilization boundary.
 
 Use independent worktrees and native Stack PRs when work is dependent; the user reviews and merges.
 Reuse valid GPU receipts at their original sources. Changed contracts select targeted local jobs
@@ -48,7 +65,7 @@ listed implementation and acceptance evidence.
 | Understand the proposed risk and GPU evidence model | [Validation design](design/validation.md) |
 | Implement an extension using today's API | [Development guide](../AGENTS.md) and [model guide](../docs/development/new-model.md) |
 
-P00-P23 are stable planning IDs, not GitHub PR numbers. P01 has three implementation children,
+P00–P26 are stable planning IDs, not GitHub PR numbers. P01 has three implementation children,
 P01a-P01c, keeping the existing top-level IDs stable. Each item lives in exactly one milestone
 file; its status, dependencies, and coordination link are maintained there. A work item normally
 maps to one coherent PR, with justified splits recorded before implementation. This roadmap
@@ -77,11 +94,11 @@ was never published as tags and is superseded by this sequence; preserve the act
 | `v0.5.1` | Torch 2.10/2.11 compatibility after #374 | Published source-only patch tag; no Release or image |
 | [v0.5.x](milestones/v0.5x-v0.6.md#p18) | P18 | DiffusionART with bounded sampler/trajectory semantics |
 | [v0.6.0](milestones/v0.5x-v0.6.md#v06-release-gate) | P19–P22 | ReFL, DRaFT-K and DRTune with differentiable rewards and component distribution |
-| [v0.6.x](milestones/v0.6x-sft.md#p23) | P23 | Model- and task-specific SFT conditioning dropout with cached and on-demand input encoding |
-| [v0.6.x](milestones/v0.6x-multiscale-distillation.md) | P24–P26 | Shared differentiable backbone taps, `ModelBundle` auxiliary GAN heads, all-19 `MultiScaleSurface`, `PyramidFlowTrainer`, and `SwDTrainer` |
+| [v0.6.1](milestones/v0.6x-sft.md#p23) | P23 | Model- and task-specific SFT conditioning dropout with cached and on-demand input encoding |
+| [Post-v0.6.1 main](milestones/v0.6x-multiscale-distillation.md#p24a) | P24–P26 | Shared differentiable backbone taps, `ModelBundle` auxiliary GAN heads, all-19 `MultiScaleSurface`, `PyramidFlowTrainer`, and `SwDTrainer` |
 | [v0.7.0](milestones/v0.6-v0.7.md#p15) | P15 | One real MoE model with a correct NCCL EP implementation |
 | [v0.8.0](milestones/v0.6-v0.7.md#p16) | P16 | Optional DeepEP transport with a validated NCCL fallback |
-| [v1.0.0-rc.1](milestones/v1.0.md#p17), then [v1.0.0](milestones/v1.0.md#release-records) | P17, after P00-P16 and P18-P23 | Qualified complete scope, documented compatibility guarantees, maintainable ownership and final integration evidence |
+| [v1.0.0-rc.1](milestones/v1.0.md#p17), then [v1.0.0](milestones/v1.0.md#release-records) | P17, after P00-P16 and P18–P26 | Qualified complete scope, documented compatibility guarantees, maintainable ownership and final integration evidence |
 
 P01a supplied hooks/basic CPU CI, P01b the manual evidence policy, P01c consistency checks and
 P04 automatic selection. P03 qualified initial TP/SP; the v0.4 ownership work then supported
@@ -96,7 +113,7 @@ Historical release-page backfill is optional.
 
 ## Starting evidence
 
-Last checked: **2026-11-11**, main `29593921`. See the
+Historical baseline from **2026-11-11**, main `29593921`. See the
 [v0.5 release records](milestones/v0.5.md#release-records) for immutable tag targets and the
 post-release Torch qualifications. Alpha/beta/RC rows describe acceptance boundaries, not
 published historical tags; do not manufacture those tags retroactively.
@@ -129,10 +146,9 @@ not assignments or a second status board.
 
 | Entry point | First action | Dependency boundary |
 |---|---|---|
-| SFT conditioning dropout | [P23](milestones/v0.6x-sft.md#p23) delivers both input paths and model policies together | Qualify the registry and adopt the [per-task model admission checklist](milestones/v0.6x-sft.md#new-model-admission) |
 | ART experiment follow-through | [P18](milestones/v0.5x-v0.6.md#p18): record final experiment outcomes | Independent of component execution |
 | Optional differentiable training memory work | [P21b](milestones/v0.5x-v0.6.md#p21b): evaluate staged VJPs against the end-to-end reference | DRaFT-K baseline |
-| Deferred EP model admission | [P15b](milestones/v0.6-v0.7.md#p15b): pin DiT-MoE semantics and upstream reference | Start after P23. Resolve conditioning, auxiliary objective and expert ownership before EP runtime |
+| Deferred EP model admission | [P15b](milestones/v0.6-v0.7.md#p15b): pin DiT-MoE semantics and upstream reference | Resolve conditioning, auxiliary objective and expert ownership before EP runtime |
 | NCCL EP integration | [P15c–P15f](milestones/v0.6-v0.7.md#p15c) | EP=1 reference, dispatch, FSDP/state, then online/offline integration |
 | Optional DeepEP | [P16a](milestones/v0.6-v0.7.md#p16a): qualify a hardware/toolchain/API tuple | NCCL reference stays supported; no mid-collective fallback |
 
