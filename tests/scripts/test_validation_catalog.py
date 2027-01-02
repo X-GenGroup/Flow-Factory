@@ -31,9 +31,14 @@ catalog = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(catalog)
 
 
-@pytest.fixture
-def document():
+@pytest.fixture(scope="module")
+def validated_catalog():
     return catalog.load_catalog()
+
+
+@pytest.fixture
+def document(validated_catalog):
+    return copy.deepcopy(validated_catalog)
 
 
 def test_shared_tp_plan_test_selects_its_cpu_case_without_weakening_gpu_coverage():

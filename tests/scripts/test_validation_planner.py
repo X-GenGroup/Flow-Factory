@@ -18,6 +18,7 @@ import copy
 import hashlib
 import json
 import sys
+from functools import lru_cache
 from pathlib import Path
 
 import pytest
@@ -29,6 +30,26 @@ import agent_scope
 import validate_validation_plan as validator
 import validation_evidence as transport
 import validation_plan as planner
+
+
+@lru_cache(maxsize=2)
+def _parse_fixture(source: str) -> dict:
+    return yaml.safe_load(source)
+
+
+def _fixture_document(path: str) -> dict:
+    """Parse each catalog or policy revision once and isolate mutations between tests."""
+    return copy.deepcopy(_parse_fixture((ROOT / path).read_text(encoding="utf-8")))
+
+
+def test_fixture_documents_do_not_share_nested_values():
+    first = _fixture_document(planner.CATALOG)
+    second = _fixture_document(planner.CATALOG)
+    first["cases"][0]["command"].clear()
+    assert (
+        second["cases"][0]["command"] == _fixture_document(planner.CATALOG)["cases"][0]["command"]
+    )
+    assert second["cases"][0]["command"]
 
 
 def case(name, covers, cost=1, backend="cpu"):
@@ -124,7 +145,7 @@ def test_missing_coverage_is_retained_and_explicit_additions_are_checked():
 
 
 def test_literal_policy_owners_resolve_to_existing_files():
-    policy = yaml.safe_load((ROOT / planner.POLICY).read_text())
+    policy = _fixture_document(planner.POLICY)
     for rule in policy["owners"]:
         for path in rule["paths"]:
             if not any(char in path for char in "*?["):
@@ -177,7 +198,7 @@ def test_cost_selection_is_deterministic_and_covers_every_obligation():
 )
 def test_historical_owner_patterns(path, delta, expected, forbidden):
     rules = yaml.safe_load((ROOT / ".agents/harness/risk_rules.yaml").read_text())
-    policy = yaml.safe_load((ROOT / planner.POLICY).read_text())
+    policy = _fixture_document(planner.POLICY)
     scope = agent_scope.classify_changes([path], {path: delta}, rules, intent="develop")
     scope["scope_complete"] = True
     required = planner.infer_requirements(scope, policy, {})["obligations"]
@@ -187,7 +208,7 @@ def test_historical_owner_patterns(path, delta, expected, forbidden):
 
 def test_proven_logging_change_does_not_inherit_backend_sweep():
     path = "src/flow_factory/trainers/abc.py"
-    policy = yaml.safe_load((ROOT / planner.POLICY).read_text())
+    policy = _fixture_document(planner.POLICY)
     scope = {
         "paths": [path],
         "facets": ["observability"],
@@ -204,8 +225,8 @@ def test_proven_logging_change_does_not_inherit_backend_sweep():
     ["src/flow_factory/utils/dist.py", "src/flow_factory/utils/group_coordinator.py"],
 )
 def test_collective_scope_changes_select_feedback_reconstruction(path):
-    policy = yaml.safe_load((ROOT / planner.POLICY).read_text())
-    catalog = yaml.safe_load((ROOT / "config/validation/catalog.yaml").read_text())
+    policy = _fixture_document(planner.POLICY)
+    catalog = _fixture_document(planner.CATALOG)
     scope = {"paths": [path], "facets": ["distributed", "geometry"], "scope_complete": True}
     required = planner.infer_requirements(scope, policy, {})
     assert "feedback.reconstruction" in required["obligations"]
@@ -216,8 +237,8 @@ def test_collective_scope_changes_select_feedback_reconstruction(path):
 
 
 def test_subgroup_selection_requires_distinct_compositional_evidence_with_eight_cuda_ranks():
-    policy = yaml.safe_load((ROOT / planner.POLICY).read_text())
-    catalog = yaml.safe_load((ROOT / "config/validation/catalog.yaml").read_text())
+    policy = _fixture_document(planner.POLICY)
+    catalog = _fixture_document(planner.CATALOG)
     scope = {
         "paths": ["src/flow_factory/utils/group_coordinator.py"],
         "facets": ["distributed", "geometry"],
@@ -268,7 +289,7 @@ def test_subgroup_selection_requires_distinct_compositional_evidence_with_eight_
 
 def test_configuration_geometry_methods_select_contracts_without_cuda_sweep():
     path = "src/flow_factory/hparams/args.py"
-    policy = yaml.safe_load((ROOT / planner.POLICY).read_text())
+    policy = _fixture_document(planner.POLICY)
     scope = {"paths": [path], "facets": ["geometry"], "scope_complete": True}
     required = planner.infer_requirements(
         scope, policy, {path: ["Arguments.data_parallel_world_size"]}
@@ -280,7 +301,7 @@ def test_configuration_geometry_methods_select_contracts_without_cuda_sweep():
 @pytest.mark.parametrize("method", ["_preprocess_dataset", "_write_empty_part"])
 def test_empty_source_cache_methods_select_the_evaluation_contract(method):
     path = "src/flow_factory/data_utils/dataset.py"
-    policy = yaml.safe_load((ROOT / planner.POLICY).read_text())
+    policy = _fixture_document(planner.POLICY)
     scope = {"paths": [path], "facets": ["data_schema"], "scope_complete": True}
     required = planner.infer_requirements(scope, policy, {path: [f"GeneralDataset.{method}"]})
     assert set(required["obligations"]) == {"repository.consistency", "evaluation.contracts"}
@@ -296,7 +317,7 @@ def test_empty_source_cache_methods_select_the_evaluation_contract(method):
 )
 def test_loader_identity_methods_select_the_evaluation_contract(symbol):
     path = "src/flow_factory/trainers/common/runtime_identity.py"
-    policy = yaml.safe_load((ROOT / planner.POLICY).read_text())
+    policy = _fixture_document(planner.POLICY)
     scope = {"paths": [path], "facets": ["runtime_state"], "scope_complete": True}
     required = planner.infer_requirements(scope, policy, {path: [symbol]})
     assert {"evaluation.contracts", "runtime.identity", "checkpoint.contracts"} <= set(
@@ -308,7 +329,7 @@ def test_loader_identity_methods_select_the_evaluation_contract(symbol):
 
 def test_changed_trainer_methods_select_their_specific_contracts():
     path = "src/flow_factory/trainers/abc.py"
-    policy = yaml.safe_load((ROOT / planner.POLICY).read_text())
+    policy = _fixture_document(planner.POLICY)
     rules = yaml.safe_load((ROOT / ".agents/harness/risk_rules.yaml").read_text())
     scope = agent_scope.classify_changes([path], {path: "changed method"}, rules, intent="develop")
     scope["scope_complete"] = True
@@ -338,8 +359,8 @@ def test_changed_trainer_methods_select_their_specific_contracts():
     ],
 )
 def test_streaming_error_owners_require_distinct_gloo_geometries(path, symbol):
-    policy = yaml.safe_load((ROOT / planner.POLICY).read_text())
-    catalog = yaml.safe_load((ROOT / "config/validation/catalog.yaml").read_text())
+    policy = _fixture_document(planner.POLICY)
+    catalog = _fixture_document(planner.CATALOG)
     scope = {"paths": [path], "facets": [], "scope_complete": True}
     required = planner.infer_requirements(scope, policy, {path: [symbol]})
     cases, missing = planner.select_cases(catalog, required, [])
@@ -377,8 +398,8 @@ def test_streaming_error_owners_require_distinct_gloo_geometries(path, symbol):
     ["tests/distributed/test_reward_overlap_failure_order.py", "tests/distributed/conftest.py"],
 )
 def test_streaming_failure_fixture_artifacts_make_all_geometries_mandatory(artifact):
-    policy = yaml.safe_load((ROOT / planner.POLICY).read_text())
-    catalog = yaml.safe_load((ROOT / "config/validation/catalog.yaml").read_text())
+    policy = _fixture_document(planner.POLICY)
+    catalog = _fixture_document(planner.CATALOG)
     scope = {
         "paths": [artifact],
         "facets": [],
@@ -430,8 +451,8 @@ def test_streaming_failure_fixture_artifacts_make_all_geometries_mandatory(artif
     ],
 )
 def test_full_output_backward_owners_select_all_affected_backends(path, symbol, native):
-    policy = yaml.safe_load((ROOT / planner.POLICY).read_text())
-    catalog = yaml.safe_load((ROOT / "config/validation/catalog.yaml").read_text())
+    policy = _fixture_document(planner.POLICY)
+    catalog = _fixture_document(planner.CATALOG)
     # The semantic owner itself must supply the obligations, without an incidental
     # roles+distributed facet interaction to hide an incomplete mapping.
     scope = {"paths": [path], "facets": [], "scope_complete": True}
@@ -470,8 +491,8 @@ def test_full_output_backward_owners_select_all_affected_backends(path, symbol, 
     ],
 )
 def test_complete_overlap_owners_require_real_gloo_loop_geometries(path, symbol):
-    policy = yaml.safe_load((ROOT / planner.POLICY).read_text())
-    catalog = yaml.safe_load((ROOT / "config/validation/catalog.yaml").read_text())
+    policy = _fixture_document(planner.POLICY)
+    catalog = _fixture_document(planner.CATALOG)
     scope = {"paths": [path], "facets": [], "scope_complete": True}
     required = planner.infer_requirements(scope, policy, {path: [symbol]})
     cases, missing = planner.select_cases(catalog, required, [])
@@ -507,8 +528,8 @@ def test_complete_overlap_owners_require_real_gloo_loop_geometries(path, symbol)
     "artifact", ["tests/distributed/test_reward_overlap_loop.py", "tests/distributed/conftest.py"]
 )
 def test_complete_overlap_artifacts_bind_every_loop_geometry(artifact):
-    policy = yaml.safe_load((ROOT / planner.POLICY).read_text())
-    catalog = yaml.safe_load((ROOT / "config/validation/catalog.yaml").read_text())
+    policy = _fixture_document(planner.POLICY)
+    catalog = _fixture_document(planner.CATALOG)
     scope = {
         "paths": [artifact],
         "facets": [],
@@ -523,7 +544,7 @@ def test_complete_overlap_artifacts_bind_every_loop_geometry(artifact):
 
 
 def test_full_output_objective_owner_does_not_select_complete_overlap_loop():
-    policy = yaml.safe_load((ROOT / planner.POLICY).read_text())
+    policy = _fixture_document(planner.POLICY)
     path = "src/flow_factory/trainers/abc.py"
     scope = {"paths": [path], "facets": [], "scope_complete": True}
     required = planner.infer_requirements(
@@ -545,8 +566,8 @@ def test_full_output_objective_owner_does_not_select_complete_overlap_loop():
     ],
 )
 def test_native_overlap_owners_select_three_distinct_bounded_scenarios(path, symbol):
-    policy = yaml.safe_load((ROOT / planner.POLICY).read_text())
-    catalog = yaml.safe_load((ROOT / "config/validation/catalog.yaml").read_text())
+    policy = _fixture_document(planner.POLICY)
+    catalog = _fixture_document(planner.CATALOG)
     required = planner.infer_requirements(
         {"paths": [path], "facets": [], "scope_complete": True}, policy, {path: [symbol]}
     )
@@ -574,8 +595,8 @@ def test_native_overlap_owners_select_three_distinct_bounded_scenarios(path, sym
     ],
 )
 def test_native_overlap_artifacts_keep_all_actual_consumers_mandatory(artifact):
-    policy = yaml.safe_load((ROOT / planner.POLICY).read_text())
-    catalog = yaml.safe_load((ROOT / "config/validation/catalog.yaml").read_text())
+    policy = _fixture_document(planner.POLICY)
+    catalog = _fixture_document(planner.CATALOG)
     scope = {
         "paths": [artifact],
         "facets": [],
@@ -591,7 +612,7 @@ def test_native_overlap_artifacts_keep_all_actual_consumers_mandatory(artifact):
 
 def test_unrelated_grpo_guard_objective_does_not_require_wan_overlap_matrix():
     path = "src/flow_factory/trainers/rl/grpo.py"
-    policy = yaml.safe_load((ROOT / planner.POLICY).read_text())
+    policy = _fixture_document(planner.POLICY)
     scope = {"paths": [path], "facets": [], "scope_complete": True}
     required = planner.infer_requirements(scope, policy, {path: ["GRPOGuardTrainer._guard_ratio"]})
     assert not any(name.startswith("overlap.native.wan.") for name in required["obligations"])
@@ -599,7 +620,7 @@ def test_unrelated_grpo_guard_objective_does_not_require_wan_overlap_matrix():
 
 def test_cp_admission_only_does_not_recertify_unchanged_algorithm_math():
     path = "src/flow_factory/trainers/common/context_parallel.py"
-    policy = yaml.safe_load((ROOT / planner.POLICY).read_text())
+    policy = _fixture_document(planner.POLICY)
     required = planner.infer_requirements(
         {"paths": [path], "facets": [], "scope_complete": True},
         policy,
@@ -635,7 +656,7 @@ def test_cp_admission_only_does_not_recertify_unchanged_algorithm_math():
 )
 def test_cp_runtime_capability_backend_and_normalization_keep_native_evidence(symbol):
     path = "src/flow_factory/trainers/common/context_parallel.py"
-    policy = yaml.safe_load((ROOT / planner.POLICY).read_text())
+    policy = _fixture_document(planner.POLICY)
     required = planner.infer_requirements(
         {"paths": [path], "facets": [], "scope_complete": True}, policy, {path: [symbol]}
     )["obligations"]
@@ -683,7 +704,7 @@ def test_cp_runtime_capability_backend_and_normalization_keep_native_evidence(sy
 )
 def test_actual_trainer_state_owners_keep_both_cp_continuation_cases(symbol):
     path = "src/flow_factory/trainers/abc.py"
-    policy = yaml.safe_load((ROOT / planner.POLICY).read_text())
+    policy = _fixture_document(planner.POLICY)
     required = planner.infer_requirements(
         {"paths": [path], "facets": [], "scope_complete": True}, policy, {path: [symbol]}
     )["obligations"]
@@ -692,7 +713,7 @@ def test_actual_trainer_state_owners_keep_both_cp_continuation_cases(symbol):
 
 def test_overlap_feedback_change_does_not_claim_a_checkpoint_format_change():
     path = "src/flow_factory/trainers/abc.py"
-    policy = yaml.safe_load((ROOT / planner.POLICY).read_text())
+    policy = _fixture_document(planner.POLICY)
     required = planner.infer_requirements(
         {"paths": [path], "facets": [], "scope_complete": True},
         policy,
@@ -705,7 +726,7 @@ def test_overlap_feedback_change_does_not_claim_a_checkpoint_format_change():
 @pytest.mark.parametrize("symbol", ["<unparsed>", "new_unreviewed_cp_runtime"])
 def test_unknown_cp_owner_remains_an_uncovered_review_obligation(symbol):
     path = "src/flow_factory/trainers/common/context_parallel.py"
-    policy = yaml.safe_load((ROOT / planner.POLICY).read_text())
+    policy = _fixture_document(planner.POLICY)
     required = planner.infer_requirements(
         {"paths": [path], "facets": [], "scope_complete": True}, policy, {path: [symbol]}
     )["obligations"]
@@ -724,7 +745,7 @@ def test_cp_admission_keeps_unknown_functions_visible_and_module_contracts_requi
     addition, unknown
 ):
     path = "src/flow_factory/trainers/common/context_parallel.py"
-    policy = yaml.safe_load((ROOT / planner.POLICY).read_text())
+    policy = _fixture_document(planner.POLICY)
     before = "def validate_context_parallel_config(config):\n    return False\n"
     after = before.replace("False", "True") + addition
     symbols = planner.changed_symbols(before, after)
@@ -732,7 +753,7 @@ def test_cp_admission_keeps_unknown_functions_visible_and_module_contracts_requi
     required = planner.infer_requirements(
         {"paths": [path], "facets": [], "scope_complete": True}, policy, {path: symbols}
     )
-    catalog = yaml.safe_load((ROOT / "config/validation/catalog.yaml").read_text())
+    catalog = _fixture_document(planner.CATALOG)
     _, missing = planner.select_cases(catalog, required, [])
     if unknown == "<module>":
         assert not missing
@@ -760,8 +781,8 @@ def test_property_getter_change_keeps_its_state_owner_visible():
 
 def test_full_output_suite_and_its_fixture_dependencies_are_mandatory_artifacts():
     path = "tests/trainers/test_full_output_backward.py"
-    policy = yaml.safe_load((ROOT / planner.POLICY).read_text())
-    catalog = yaml.safe_load((ROOT / "config/validation/catalog.yaml").read_text())
+    policy = _fixture_document(planner.POLICY)
+    catalog = _fixture_document(planner.CATALOG)
     case = next(case for case in catalog["cases"] if case["id"] == "full-output-backward-contracts")
     assert {
         path,
@@ -811,8 +832,8 @@ def test_full_output_suite_and_its_fixture_dependencies_are_mandatory_artifacts(
     ],
 )
 def test_objective_leaf_does_not_select_shared_backward_backends(path, trainer, method, expected):
-    policy = yaml.safe_load((ROOT / planner.POLICY).read_text())
-    catalog = yaml.safe_load((ROOT / "config/validation/catalog.yaml").read_text())
+    policy = _fixture_document(planner.POLICY)
+    catalog = _fixture_document(planner.CATALOG)
     before = f"class {trainer}:\n def {method}(self): return 1\n"
     after = f"class {trainer}:\n def {method}(self): return 2\n"
     scope = {"paths": [path], "facets": ["objective"], "scope_complete": True}
@@ -837,7 +858,7 @@ def test_objective_leaf_does_not_select_shared_backward_backends(path, trainer, 
 
 def test_unknown_owner_and_incomplete_scope_cannot_pass_as_static():
     scope = {"paths": ["src/flow_factory/new_owner.py"], "facets": [], "scope_complete": False}
-    policy = yaml.safe_load((ROOT / planner.POLICY).read_text())
+    policy = _fixture_document(planner.POLICY)
     required = planner.infer_requirements(scope, policy, {})["obligations"]
     assert "review.owner:src/flow_factory/new_owner.py" in required
     assert "review.incomplete_scope" in required
@@ -1350,7 +1371,7 @@ def test_selected_case_requires_its_dependency_identities(plan, tmp_path):
 
 def test_p06_owner_requires_its_semantic_evidence():
     path = "src/flow_factory/trainers/common/model_preparation.py"
-    policy = yaml.safe_load((ROOT / planner.POLICY).read_text())
+    policy = _fixture_document(planner.POLICY)
     scope = {"paths": [path], "facets": [], "scope_complete": True}
     required = planner.infer_requirements(scope, policy, {})["obligations"]
     assert set(
@@ -1369,7 +1390,7 @@ def test_p06_owner_requires_its_semantic_evidence():
 
 def test_p07_owner_requires_its_semantic_evidence():
     path = "src/flow_factory/utils/tensor_state.py"
-    policy = yaml.safe_load((ROOT / planner.POLICY).read_text())
+    policy = _fixture_document(planner.POLICY)
     scope = {"paths": [path], "facets": [], "scope_complete": True}
     required = planner.infer_requirements(scope, policy, {})["obligations"]
     assert set(
@@ -1380,7 +1401,7 @@ def test_p07_owner_requires_its_semantic_evidence():
 
 def test_p08_owner_requires_its_semantic_evidence():
     path = "src/flow_factory/rewards/reward_processor.py"
-    policy = yaml.safe_load((ROOT / planner.POLICY).read_text())
+    policy = _fixture_document(planner.POLICY)
     scope = {"paths": [path], "facets": [], "scope_complete": True}
     required = planner.infer_requirements(scope, policy, {})["obligations"]
     assert set(["reward.lifecycle"]) <= set(required)
@@ -1397,7 +1418,7 @@ def test_p08_owner_requires_its_semantic_evidence():
     ],
 )
 def test_snapshot_writers_require_forward_and_pending_graph_evidence(path):
-    policy = yaml.safe_load((ROOT / planner.POLICY).read_text())
+    policy = _fixture_document(planner.POLICY)
     scope = {"paths": [path], "facets": [], "scope_complete": True}
     required = planner.infer_requirements(scope, policy, {})["obligations"]
     assert {"checkpoint.snapshot_forward.tp1", "checkpoint.snapshot_forward.tp2"} <= set(required)
@@ -1405,7 +1426,7 @@ def test_snapshot_writers_require_forward_and_pending_graph_evidence(path):
 
 def test_original_dtype_changes_require_real_mixed_precision_roles():
     path = "src/flow_factory/models/abc.py"
-    policy = yaml.safe_load((ROOT / planner.POLICY).read_text())
+    policy = _fixture_document(planner.POLICY)
     scope = {"paths": [path], "facets": [], "scope_complete": True}
     required = planner.infer_requirements(
         scope, policy, {path: ["BaseAdapter._trained_component_uniform_dtype"]}
@@ -1560,8 +1581,8 @@ def test_original_dtype_changes_require_real_mixed_precision_roles():
 )
 def test_native_fixture_selection_follows_extracted_owners(path, expected_native):
     path = f"tests/distributed/{path}.py"
-    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
-    policy = yaml.safe_load((ROOT / planner.POLICY).read_text())
+    catalog = _fixture_document(planner.CATALOG)
+    policy = _fixture_document(planner.POLICY)
     scope = {
         "paths": [path],
         "facets": [],
@@ -1586,7 +1607,7 @@ def test_native_fixture_selection_follows_extracted_owners(path, expected_native
 def test_native_fixture_catalog_binds_transitive_local_imports_and_explicit_recipes():
     import ast
 
-    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
+    catalog = _fixture_document(planner.CATALOG)
     selected = {
         case["id"]: case
         for case in catalog["cases"]
@@ -1634,7 +1655,7 @@ def _real_source_requirements(path, before, after):
     assert before != after
     return planner.infer_requirements(
         {"paths": [path], "facets": [], "scope_complete": True},
-        yaml.safe_load((ROOT / planner.POLICY).read_text()),
+        _fixture_document(planner.POLICY),
         {path: planner.changed_symbols(before, after)},
     )
 
@@ -1798,9 +1819,7 @@ def test_actual_guard_owner_selects_coupled_objective_and_flux_intersection(meth
         "optimization.full_output_backward",
         "overlap.native.flux.guard_ordered",
     } <= set(required["obligations"])
-    cases, missing = planner.select_cases(
-        yaml.safe_load((ROOT / planner.CATALOG).read_text()), required, []
-    )
+    cases, missing = planner.select_cases(_fixture_document(planner.CATALOG), required, [])
     assert not missing
     assert {case["id"] for case in cases if case["selected"] and case["resources"]["gpus"]} == {
         "flux-overlap-native-d"
@@ -1851,9 +1870,7 @@ def test_actual_unknown_grpo_changes_stay_visible_or_conservative(addition, unkn
     else:
         obligation = f"review.symbol:{path}:{unknown}"
         assert obligation in required["obligations"]
-        _, missing = planner.select_cases(
-            yaml.safe_load((ROOT / planner.CATALOG).read_text()), required, []
-        )
+        _, missing = planner.select_cases(_fixture_document(planner.CATALOG), required, [])
         assert obligation in missing
 
 
@@ -1880,7 +1897,7 @@ def test_actual_unknown_grpo_changes_stay_visible_or_conservative(addition, unkn
 def test_remaining_distributed_consumers_bind_top_level_local_imports(case_id):
     import ast
 
-    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
+    catalog = _fixture_document(planner.CATALOG)
     case = next(case for case in catalog["cases"] if case["id"] == case_id)
     assert "tests/distributed/conftest.py" in case["artifacts"]
     modules = [
@@ -1924,7 +1941,7 @@ def test_remaining_distributed_consumers_bind_top_level_local_imports(case_id):
 def test_flux_native_catalog_binds_actual_transitive_fixture_imports(case_id):
     import ast
 
-    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
+    catalog = _fixture_document(planner.CATALOG)
     case = next(case for case in catalog["cases"] if case["id"] == case_id)
     artifacts = set(case["artifacts"])
     assert {
@@ -1958,7 +1975,7 @@ def test_flux_tp_cp_catalog_preserves_cp_identity_and_binds_runtime_topology(
     import runpy
     from types import ModuleType
 
-    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
+    catalog = _fixture_document(planner.CATALOG)
     case = next(row for row in catalog["cases"] if row["id"] == case_id)
     path, function = next(argument for argument in case["command"] if ".py::" in argument).split(
         "::", 1
@@ -2173,10 +2190,8 @@ def test_flux_leaf_artifact_changes_select_genuine_consumers(path, expected):
         "docs_only_paths": [],
         "logging_only_paths": [],
     }
-    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
-    required = planner.requirements_for(
-        scope, {}, catalog, yaml.safe_load((ROOT / planner.POLICY).read_text())
-    )
+    catalog = _fixture_document(planner.CATALOG)
+    required = planner.requirements_for(scope, {}, catalog, _fixture_document(planner.POLICY))
     selected, missing = planner.select_cases(catalog, required, [])
     assert not missing
     assert {
@@ -2459,10 +2474,8 @@ def test_offline_preference_leaf_selects_its_cross_model_witnesses(path, expecte
         "docs_only_paths": [],
         "logging_only_paths": [],
     }
-    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
-    required = planner.requirements_for(
-        scope, {}, catalog, yaml.safe_load((ROOT / planner.POLICY).read_text())
-    )
+    catalog = _fixture_document(planner.CATALOG)
+    required = planner.requirements_for(scope, {}, catalog, _fixture_document(planner.POLICY))
     selected, missing = planner.select_cases(catalog, required, [])
     assert not missing
     assert {
@@ -2472,11 +2485,9 @@ def test_offline_preference_leaf_selects_its_cross_model_witnesses(path, expecte
 
 def test_sparse_checkpoint_helper_invalidates_cpu_and_native_evidence():
     path = "src/flow_factory/trainers/common/fsdp_optimizer_checkpoint.py"
-    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
+    catalog = _fixture_document(planner.CATALOG)
     scope = {"paths": [path], "facets": [], "scope_complete": True}
-    requirements = planner.requirements_for(
-        scope, {}, catalog, yaml.safe_load((ROOT / planner.POLICY).read_text())
-    )
+    requirements = planner.requirements_for(scope, {}, catalog, _fixture_document(planner.POLICY))
     selected, missing = planner.select_cases(catalog, requirements, [])
     assert not missing
     expected = {"sparse-adamw-checkpoint-cpu", "sparse-adamw-checkpoint-fsdp2"}
@@ -2490,13 +2501,13 @@ def test_sparse_checkpoint_helper_invalidates_cpu_and_native_evidence():
 
 def test_accelerator_sparse_load_keeps_generic_loader_regressions():
     path = "src/flow_factory/trainers/loader.py"
-    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
+    catalog = _fixture_document(planner.CATALOG)
     scope = {"paths": [path], "facets": [], "scope_complete": True}
     requirements = planner.requirements_for(
         scope,
         {path: ["Accelerator", "Accelerator.load_state"]},
         catalog,
-        yaml.safe_load((ROOT / planner.POLICY).read_text()),
+        _fixture_document(planner.POLICY),
     )
     selected, missing = planner.select_cases(catalog, requirements, [])
     assert not missing
@@ -2592,10 +2603,8 @@ def test_nft_fixture_routing_selects_actual_consumers(path, expected):
         "docs_only_paths": [],
         "logging_only_paths": [],
     }
-    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
-    required = planner.requirements_for(
-        scope, {}, catalog, yaml.safe_load((ROOT / planner.POLICY).read_text())
-    )
+    catalog = _fixture_document(planner.CATALOG)
+    required = planner.requirements_for(scope, {}, catalog, _fixture_document(planner.POLICY))
     selected, missing = planner.select_cases(catalog, required, [])
     assert not missing
     assert {
@@ -2609,7 +2618,7 @@ def test_nft_fixture_routing_selects_actual_consumers(path, expected):
 def test_nft_catalog_binds_transitive_fixture_imports(case_id):
     import ast
 
-    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
+    catalog = _fixture_document(planner.CATALOG)
     case = next(row for row in catalog["cases"] if row["id"] == case_id)
     artifacts = set(case["artifacts"])
     directory = ROOT / "tests/distributed"
@@ -2639,7 +2648,7 @@ def test_nft_catalog_binds_transitive_fixture_imports(case_id):
     ],
 )
 def test_shared_output_and_noising_owners_preserve_nft_intersections(path, symbol):
-    policy = yaml.safe_load((ROOT / planner.POLICY).read_text())
+    policy = _fixture_document(planner.POLICY)
     scope = {"paths": [path], "facets": ["objective"], "scope_complete": True}
     required = planner.infer_requirements(scope, policy, {path: [symbol]})
     assert {
@@ -2653,7 +2662,7 @@ def test_shared_output_and_noising_owners_preserve_nft_intersections(path, symbo
 def test_qwen_catalog_binds_transitive_fixture_imports(case_id):
     import ast
 
-    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
+    catalog = _fixture_document(planner.CATALOG)
     case = next(case for case in catalog["cases"] if case["id"] == case_id)
     artifacts = set(case["artifacts"])
     assert {
@@ -2688,7 +2697,7 @@ def test_qwen_catalog_capability_matches_native_recipe_options(monkeypatch, tmp_
     import runpy
     from types import ModuleType
 
-    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
+    catalog = _fixture_document(planner.CATALOG)
     case = next(row for row in catalog["cases"] if row["id"] == "qwen-overlap-native")
     selector = next(argument for argument in case["command"] if ".py::" in argument)
     path, function = selector.split("::", 1)
@@ -2711,7 +2720,7 @@ def test_qwen_catalog_capability_matches_native_recipe_options(monkeypatch, tmp_
 def test_awm_catalog_binds_transitive_fixture_imports(case_id):
     import ast
 
-    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
+    catalog = _fixture_document(planner.CATALOG)
     case = next(row for row in catalog["cases"] if row["id"] == case_id)
     artifacts = set(case["artifacts"])
     for path in artifacts:
@@ -2736,7 +2745,7 @@ def test_awm_catalog_capability_matches_real_recipe_and_rejects_invalid_composit
     import runpy
     from types import ModuleType
 
-    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
+    catalog = _fixture_document(planner.CATALOG)
     case = next(row for row in catalog["cases"] if row["id"] == "qwen-awm-overlap-native")
     path, function = next(argument for argument in case["command"] if ".py::" in argument).split(
         "::", 1
@@ -2780,7 +2789,7 @@ def test_awm_catalog_capability_matches_real_recipe_and_rejects_invalid_composit
     ],
 )
 def test_awm_owner_changes_preserve_independent_objective_and_native_witness(path, symbol):
-    policy = yaml.safe_load((ROOT / planner.POLICY).read_text())
+    policy = _fixture_document(planner.POLICY)
     scope = {"paths": [path], "facets": ["objective"], "scope_complete": True}
     required = planner.infer_requirements(scope, policy, {path: [symbol]})
     assert {"algorithm.awm_objectives", "algorithm.awm.qwen_overlap"} <= set(
@@ -2799,10 +2808,8 @@ def test_awm_leaf_artifact_changes_select_only_its_native_consumer(path):
         "docs_only_paths": [],
         "logging_only_paths": [],
     }
-    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
-    required = planner.requirements_for(
-        scope, {}, catalog, yaml.safe_load((ROOT / planner.POLICY).read_text())
-    )
+    catalog = _fixture_document(planner.CATALOG)
+    required = planner.requirements_for(scope, {}, catalog, _fixture_document(planner.POLICY))
     selected, missing = planner.select_cases(catalog, required, [])
     assert not missing
     assert {row["id"] for row in selected if row["selected"] and row["resources"]["gpus"]} == {
@@ -2812,11 +2819,9 @@ def test_awm_leaf_artifact_changes_select_only_its_native_consumer(path):
 
 def test_online_dpo_leaf_selects_pair_proofs_and_one_native_intersection():
     path = "src/flow_factory/trainers/rl/dpo.py"
-    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
+    catalog = _fixture_document(planner.CATALOG)
     scope = {"paths": [path], "facets": [], "scope_complete": True}
-    required = planner.requirements_for(
-        scope, {}, catalog, yaml.safe_load((ROOT / planner.POLICY).read_text())
-    )
+    required = planner.requirements_for(scope, {}, catalog, _fixture_document(planner.POLICY))
     selected, missing = planner.select_cases(catalog, required, [])
     assert not missing
     names = {row["id"] for row in selected if row["selected"]}
@@ -2837,7 +2842,7 @@ def test_online_dpo_leaf_selects_pair_proofs_and_one_native_intersection():
 def test_online_dpo_catalog_binds_transitive_observers(case_id):
     import ast
 
-    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
+    catalog = _fixture_document(planner.CATALOG)
     case = next(row for row in catalog["cases"] if row["id"] == case_id)
     artifacts = set(case["artifacts"])
     for path in artifacts:
@@ -2856,7 +2861,7 @@ def test_online_dpo_catalog_binds_transitive_observers(case_id):
 def test_online_dpo_catalog_capability_matches_actual_native_recipe(monkeypatch, tmp_path):
     from types import ModuleType
 
-    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
+    catalog = _fixture_document(planner.CATALOG)
     case = next(row for row in catalog["cases"] if row["id"] == "flux-online-dpo-overlap-native")
     selector = next(argument for argument in case["command"] if ".py::" in argument)
     path, function = selector.split("::", 1)
@@ -2896,7 +2901,7 @@ def test_online_dpo_catalog_capability_matches_actual_native_recipe(monkeypatch,
 def test_dgpo_catalog_binds_transitive_fixture_imports(case_id):
     import ast
 
-    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
+    catalog = _fixture_document(planner.CATALOG)
     case = next(row for row in catalog["cases"] if row["id"] == case_id)
     artifacts = set(case["artifacts"])
     for path in artifacts:
@@ -2926,7 +2931,7 @@ def test_dgpo_leaf_selects_one_native_and_logical_scope_witness():
         "algorithm.dgpo.logical_groups",
         "algorithm.dgpo.wan_overlap",
     } <= set(required["obligations"])
-    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
+    catalog = _fixture_document(planner.CATALOG)
     selected, missing = planner.select_cases(catalog, required, [])
     assert not missing
     assert {case["id"] for case in selected if case["selected"] and case["resources"]["gpus"]} == {
@@ -2938,7 +2943,7 @@ def test_dgpo_native_recipe_matches_catalog_identity(monkeypatch, tmp_path):
     import runpy
     from types import ModuleType
 
-    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
+    catalog = _fixture_document(planner.CATALOG)
     case = next(row for row in catalog["cases"] if row["id"] == "wan-dgpo-overlap-native")
     selector = next(argument for argument in case["command"] if ".py::" in argument)
     path, function = selector.split("::", 1)
@@ -2962,7 +2967,7 @@ def test_dgpo_native_recipe_matches_catalog_identity(monkeypatch, tmp_path):
     ],
 )
 def test_shared_group_and_backward_owners_retain_dgpo_witness(path, symbol):
-    policy = yaml.safe_load((ROOT / planner.POLICY).read_text())
+    policy = _fixture_document(planner.POLICY)
     scope = {"paths": [path], "facets": ["objective"], "scope_complete": True}
     required = planner.infer_requirements(scope, policy, {path: [symbol]})
     assert {"algorithm.dgpo_objectives", "algorithm.dgpo.wan_overlap"} <= set(
@@ -2977,7 +2982,7 @@ def test_shared_group_and_backward_owners_retain_dgpo_witness(path, symbol):
 def test_crd_catalog_binds_transitive_fixture_imports(case_id):
     import ast
 
-    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
+    catalog = _fixture_document(planner.CATALOG)
     case = next(row for row in catalog["cases"] if row["id"] == case_id)
     artifacts = set(case["artifacts"])
     for path in artifacts:
@@ -2998,11 +3003,9 @@ def test_crd_catalog_binds_transitive_fixture_imports(case_id):
 
 def test_crd_leaf_selects_objective_logical_gather_and_one_native_witness():
     path = "src/flow_factory/trainers/rl/crd.py"
-    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
+    catalog = _fixture_document(planner.CATALOG)
     scope = {"paths": [path], "facets": [], "scope_complete": True}
-    required = planner.requirements_for(
-        scope, {}, catalog, yaml.safe_load((ROOT / planner.POLICY).read_text())
-    )
+    required = planner.requirements_for(scope, {}, catalog, _fixture_document(planner.POLICY))
     assert {
         "algorithm.crd_objectives",
         "algorithm.crd.logical_gather",
@@ -3019,7 +3022,7 @@ def test_aligned_gather_owner_retains_its_crd_consumer_and_backend_contracts():
     path = "src/flow_factory/utils/dist.py"
     required = planner.infer_requirements(
         {"paths": [path], "facets": ["distributed"], "scope_complete": True},
-        yaml.safe_load((ROOT / planner.POLICY).read_text()),
+        _fixture_document(planner.POLICY),
         {path: ["gather_aligned_floating_tensors"]},
     )
     assert {
@@ -3033,7 +3036,7 @@ def test_crd_native_recipe_matches_catalog_and_rejects_unqualified_topology(monk
     import runpy
     from types import ModuleType
 
-    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
+    catalog = _fixture_document(planner.CATALOG)
     case = next(row for row in catalog["cases"] if row["id"] == "qwen-crd-overlap-native")
     path, function = next(argument for argument in case["command"] if ".py::" in argument).split(
         "::", 1
@@ -3068,7 +3071,7 @@ def test_crd_native_recipe_matches_catalog_and_rejects_unqualified_topology(monk
 def test_opd_catalog_binds_transitive_fixture_imports(case_id):
     import ast
 
-    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
+    catalog = _fixture_document(planner.CATALOG)
     case = next(row for row in catalog["cases"] if row["id"] == case_id)
     artifacts = set(case["artifacts"])
     for path in artifacts:
@@ -3096,7 +3099,7 @@ def test_opd_leaf_selects_one_reward_free_native_witness():
         "algorithm.opd.full_teacher_backends",
         "algorithm.opd.full_teacher_cp",
     } <= set(required["obligations"])
-    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
+    catalog = _fixture_document(planner.CATALOG)
     selected, missing = planner.select_cases(catalog, required, [])
     assert not missing
     assert {case["id"] for case in selected if case["selected"] and case["resources"]["gpus"]} == {
@@ -3112,7 +3115,7 @@ def test_opd_leaf_selects_one_reward_free_native_witness():
 
 
 def test_shared_full_output_owner_retains_opd_lifecycle():
-    policy = yaml.safe_load((ROOT / planner.POLICY).read_text())
+    policy = _fixture_document(planner.POLICY)
     path = "src/flow_factory/trainers/common/context_parallel.py"
     scope = {"paths": [path], "facets": ["objective"], "scope_complete": True}
     required = planner.infer_requirements(
@@ -3131,7 +3134,7 @@ def test_shared_full_output_owner_retains_opd_lifecycle():
     ],
 )
 def test_prepared_lora_import_selects_placement_and_native_teacher_proofs(path, symbol):
-    policy = yaml.safe_load((ROOT / planner.POLICY).read_text())
+    policy = _fixture_document(planner.POLICY)
     scope = {"paths": [path], "facets": ["model_adapter"], "scope_complete": True}
     required = planner.infer_requirements(scope, policy, {path: [symbol]})
     assert {
@@ -3143,7 +3146,7 @@ def test_prepared_lora_import_selects_placement_and_native_teacher_proofs(path, 
         assert {"checkpoint.snapshot_forward.tp1", "checkpoint.snapshot_forward.tp2"} <= set(
             required["obligations"]
         )
-    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
+    catalog = _fixture_document(planner.CATALOG)
     _, missing = planner.select_cases(catalog, required, [])
     assert not missing
 
@@ -3161,7 +3164,7 @@ def test_tdm_leaf_selects_one_reward_free_native_witness():
     assert {"algorithm.tdm.contracts", "algorithm.tdm.wan_lifecycle"} <= set(
         required["obligations"]
     )
-    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
+    catalog = _fixture_document(planner.CATALOG)
     selected, missing = planner.select_cases(catalog, required, [])
     assert not missing
     assert {case["id"] for case in selected if case["selected"] and case["resources"]["gpus"]} == {
@@ -3172,7 +3175,7 @@ def test_tdm_leaf_selects_one_reward_free_native_witness():
 
 
 def test_shared_role_backward_retains_tdm_and_r1_lifecycles():
-    policy = yaml.safe_load((ROOT / planner.POLICY).read_text())
+    policy = _fixture_document(planner.POLICY)
     path = "src/flow_factory/trainers/distillation/distillation_runtime.py"
     required = planner.infer_requirements(
         {"paths": [path], "facets": ["objective"], "scope_complete": True},
@@ -3204,7 +3207,7 @@ def test_tdm_r1_leaf_selects_one_native_overlap_witness():
         "algorithm.tdm_r1.logical_identity",
         "algorithm.tdm_r1.wan_lifecycle",
     } <= set(required["obligations"])
-    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
+    catalog = _fixture_document(planner.CATALOG)
     selected, missing = planner.select_cases(catalog, required, [])
     assert not missing
     assert {case["id"] for case in selected if case["selected"] and case["resources"]["gpus"]} == {
@@ -3217,7 +3220,7 @@ def test_tdm_r1_leaf_selects_one_native_overlap_witness():
 
 def test_shared_tdm_owner_retains_derived_r1_proof():
     path = "src/flow_factory/trainers/distillation/tdm.py"
-    policy = yaml.safe_load((ROOT / planner.POLICY).read_text())
+    policy = _fixture_document(planner.POLICY)
     required = planner.infer_requirements(
         {"paths": [path], "facets": ["objective"], "scope_complete": True},
         policy,
@@ -3240,12 +3243,12 @@ def test_wan_i2v_catalog_binds_transitive_fixture_imports(case_id):
 
 def test_wan_i2v_adapter_selects_native_image_kv_reference_and_lifecycle():
     path = "src/flow_factory/models/wan/wan2_i2v.py"
-    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
+    catalog = _fixture_document(planner.CATALOG)
     required = planner.requirements_for(
         {"paths": [path], "facets": [], "scope_complete": True},
         {},
         catalog,
-        yaml.safe_load((ROOT / planner.POLICY).read_text()),
+        _fixture_document(planner.POLICY),
     )
     selected, missing = planner.select_cases(catalog, required, [])
     assert not missing
@@ -3268,12 +3271,12 @@ def test_qwen_tp_sp_catalog_binds_transitive_fixture_imports(case_id):
 
 def test_qwen_composition_owner_selects_reference_and_lifecycle():
     path = "src/flow_factory/models/qwen_image/_context_parallel.py"
-    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
+    catalog = _fixture_document(planner.CATALOG)
     required = planner.requirements_for(
         {"paths": [path], "facets": [], "scope_complete": True},
         {},
         catalog,
-        yaml.safe_load((ROOT / planner.POLICY).read_text()),
+        _fixture_document(planner.POLICY),
     )
     selected, missing = planner.select_cases(catalog, required, [])
     assert not missing
@@ -3289,7 +3292,7 @@ def test_qwen_tp_sp_catalog_matches_lifecycle_recipe(monkeypatch, tmp_path):
     import runpy
     from types import ModuleType
 
-    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
+    catalog = _fixture_document(planner.CATALOG)
     case = next(row for row in catalog["cases"] if row["id"] == "qwen-tp-sp-cp-guard-ordered-full")
     path, function = case["command"][-1].split("::")
     captured = []
@@ -3318,12 +3321,12 @@ def test_kontext_catalog_binds_transitive_fixture_imports(case_id):
 
 def test_kontext_adapter_selects_reference_crop_and_lifecycle():
     path = "src/flow_factory/models/flux/flux1_kontext.py"
-    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
+    catalog = _fixture_document(planner.CATALOG)
     required = planner.requirements_for(
         {"paths": [path], "facets": [], "scope_complete": True},
         {},
         catalog,
-        yaml.safe_load((ROOT / planner.POLICY).read_text()),
+        _fixture_document(planner.POLICY),
     )
     selected, missing = planner.select_cases(catalog, required, [])
     assert not missing
@@ -3347,7 +3350,7 @@ def test_shared_flux_declarations_retain_kontext_proof(symbol):
     path = "src/flow_factory/models/flux/flux1.py"
     required = planner.infer_requirements(
         {"paths": [path], "facets": [], "scope_complete": True},
-        yaml.safe_load((ROOT / planner.POLICY).read_text()),
+        _fixture_document(planner.POLICY),
         {path: [symbol]},
     )
     assert {
@@ -3371,12 +3374,12 @@ def test_qwen_edit_catalog_binds_transitive_fixture_imports(case_id):
 
 def test_qwen_edit_adapter_selects_ordered_reference_and_lifecycle_witnesses():
     path = "src/flow_factory/models/qwen_image/qwen_image_edit_plus.py"
-    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
+    catalog = _fixture_document(planner.CATALOG)
     required = planner.requirements_for(
         {"paths": [path], "facets": [], "scope_complete": True},
         {},
         catalog,
-        yaml.safe_load((ROOT / planner.POLICY).read_text()),
+        _fixture_document(planner.POLICY),
     )
     selected, missing = planner.select_cases(catalog, required, [])
     assert not missing
@@ -3406,7 +3409,7 @@ def test_qwen_edit_adapter_selects_ordered_reference_and_lifecycle_witnesses():
 def test_shared_qwen_composition_and_parallel_plans_retain_edit_witnesses(path, symbol):
     required = planner.infer_requirements(
         {"paths": [path], "facets": [], "scope_complete": True},
-        yaml.safe_load((ROOT / planner.POLICY).read_text()),
+        _fixture_document(planner.POLICY),
         {path: [symbol]},
     )
     assert {
@@ -3421,7 +3424,7 @@ def test_qwen_edit_lifecycle_binds_dynamic_fixture_and_preserves_catalog_capabil
 ):
     from types import ModuleType
 
-    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
+    catalog = _fixture_document(planner.CATALOG)
     case = next(
         row for row in catalog["cases"] if row["id"] == "qwen-edit-guard-tp-sp-cp-ordered-full"
     )
@@ -3455,12 +3458,12 @@ def test_qwen_edit_lifecycle_binds_dynamic_fixture_and_preserves_catalog_capabil
 @pytest.mark.parametrize("symbol", ["parse_qwen_condition_sizes", "_geometry_sequence"])
 def test_qwen_geometry_parser_retains_cached_edit_evaluation_witness(symbol):
     path = "src/flow_factory/models/qwen_image/_output.py"
-    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
+    catalog = _fixture_document(planner.CATALOG)
     required = planner.requirements_for(
         {"paths": [path], "facets": [], "scope_complete": True},
         {path: [symbol]},
         catalog,
-        yaml.safe_load((ROOT / planner.POLICY).read_text()),
+        _fixture_document(planner.POLICY),
     )
     assert {"model.qwen_edit.cp_contracts", "model.qwen_edit.guard_lifecycle"} <= set(
         required["obligations"]
@@ -3488,12 +3491,12 @@ def test_qwen21_catalog_binds_transitive_fixture_imports(case_id):
     ],
 )
 def test_qwen21_model_owner_selects_joint_and_cached_witnesses(path):
-    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
+    catalog = _fixture_document(planner.CATALOG)
     required = planner.requirements_for(
         {"paths": [path], "facets": [], "scope_complete": True},
         {},
         catalog,
-        yaml.safe_load((ROOT / planner.POLICY).read_text()),
+        _fixture_document(planner.POLICY),
     )
     selected, missing = planner.select_cases(catalog, required, [])
     assert not missing
@@ -3512,7 +3515,7 @@ def test_qwen21_lifecycle_runs_both_native_cache_modes_with_real_fixture(monkeyp
     import ast
     from types import ModuleType
 
-    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
+    catalog = _fixture_document(planner.CATALOG)
     case = next(
         row for row in catalog["cases"] if row["id"] == "qwen21-guard-tp-sp-cp-ordered-lora"
     )
@@ -3556,8 +3559,8 @@ def test_qwen21_lifecycle_runs_both_native_cache_modes_with_real_fixture(monkeyp
     ],
 )
 def test_cp_runtime_changes_select_transport_and_physical_owner_evidence(path):
-    policy = yaml.safe_load((ROOT / planner.POLICY).read_text())
-    catalog = yaml.safe_load((ROOT / "config/validation/catalog.yaml").read_text())
+    policy = _fixture_document(planner.POLICY)
+    catalog = _fixture_document(planner.CATALOG)
     scope = {"paths": [path], "facets": ["distributed"], "scope_complete": True}
     required = planner.infer_requirements(scope, policy, {})
     cases, missing = planner.select_cases(catalog, required, [])
@@ -3606,12 +3609,12 @@ def test_flux_sequence_catalog_binds_transitive_fixture_imports(case_id):
 
 def test_flux_sequence_owner_selects_native_reference_and_conditioned_lifecycle():
     path = "src/flow_factory/models/flux/_sequence_parallel.py"
-    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
+    catalog = _fixture_document(planner.CATALOG)
     required = planner.requirements_for(
         {"paths": [path], "facets": [], "scope_complete": True},
         {},
         catalog,
-        yaml.safe_load((ROOT / planner.POLICY).read_text()),
+        _fixture_document(planner.POLICY),
     )
     selected, missing = planner.select_cases(catalog, required, [])
     assert not missing
@@ -3625,7 +3628,7 @@ def test_flux_sequence_owner_selects_native_reference_and_conditioned_lifecycle(
 def test_flux_sequence_reference_requires_the_declared_composed_geometry():
     import copy
 
-    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
+    catalog = _fixture_document(planner.CATALOG)
     case = next(case for case in catalog["cases"] if case["id"] == "flux-dual-sp-cp-reference")
     validator.validate_topology(case)
     broken = copy.deepcopy(case)
@@ -3655,12 +3658,12 @@ def test_packed_tp_catalog_binds_transitive_fixture_imports(case_id):
     ],
 )
 def test_packed_owner_requires_native_math_and_canonical_fresh_state(path, symbol):
-    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
+    catalog = _fixture_document(planner.CATALOG)
     required = planner.requirements_for(
         {"paths": [path], "facets": [], "scope_complete": True},
         {path: [symbol]},
         catalog,
-        yaml.safe_load((ROOT / planner.POLICY).read_text()),
+        _fixture_document(planner.POLICY),
     )
     selected, missing = planner.select_cases(catalog, required, [])
     assert not missing
@@ -3673,7 +3676,7 @@ def test_packed_owner_requires_native_math_and_canonical_fresh_state(path, symbo
 
 
 def test_flux_complete_tp_sft_has_one_two_rank_native_scenario():
-    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
+    catalog = _fixture_document(planner.CATALOG)
     case = next(row for row in catalog["cases"] if row["id"] == "flux-complete-tp-sft")
     validator.validate_topology(case)
     assert case["resources"]["gpus"] == case["topology"]["tp"] == 2
@@ -3718,7 +3721,7 @@ def test_wan_remaining_catalog_binds_transitive_fixture_imports(case_id):
 def test_wan_remaining_owners_keep_all_native_variant_obligations(path):
     required = planner.infer_requirements(
         {"paths": [path], "facets": [], "scope_complete": True},
-        yaml.safe_load((ROOT / planner.POLICY).read_text()),
+        _fixture_document(planner.POLICY),
         {path: ["compose_wan_sequence_boundaries"]},
     )
     assert {
@@ -3740,7 +3743,7 @@ def test_wan_remaining_owners_keep_all_native_variant_obligations(path):
 def test_wan_condition_consumers_remain_in_cp_selection(path):
     required = planner.infer_requirements(
         {"paths": [path], "facets": [], "scope_complete": True},
-        yaml.safe_load((ROOT / planner.POLICY).read_text()),
+        _fixture_document(planner.POLICY),
         {},
     )
     assert {
@@ -3762,7 +3765,7 @@ def test_wan_condition_consumers_remain_in_cp_selection(path):
     ],
 )
 def test_dense_optimizer_owner_requires_all_element_and_mixed_mesh_contracts(path):
-    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
+    catalog = _fixture_document(planner.CATALOG)
     required = planner.requirements_for(
         {
             "paths": [path],
@@ -3773,7 +3776,7 @@ def test_dense_optimizer_owner_requires_all_element_and_mixed_mesh_contracts(pat
         },
         {},
         catalog,
-        yaml.safe_load((ROOT / planner.POLICY).read_text()),
+        _fixture_document(planner.POLICY),
     )
     selected, missing = planner.select_cases(catalog, required, [])
     assert not missing
@@ -3811,7 +3814,7 @@ def test_ltx2_catalog_binds_transitive_native_av_fixtures(case_id):
 def test_ltx2_owners_retain_both_joint_av_layout_lifecycles(path):
     required = planner.infer_requirements(
         {"paths": [path], "facets": [], "scope_complete": True},
-        yaml.safe_load((ROOT / planner.POLICY).read_text()),
+        _fixture_document(planner.POLICY),
         {},
     )
     assert {
@@ -3823,7 +3826,7 @@ def test_ltx2_owners_retain_both_joint_av_layout_lifecycles(path):
 
 
 def test_ltx2_cpu_case_does_not_claim_the_separate_four_rank_control():
-    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
+    catalog = _fixture_document(planner.CATALOG)
     case = next(case for case in catalog["cases"] if case["id"] == "ltx2-cp-contracts")
     assert case["command"][-2:] == ["-k", "not rectangular"]
     assert (
@@ -3856,12 +3859,12 @@ def test_flux2_catalog_binds_transitive_native_fixtures(case_id):
     ],
 )
 def test_flux2_packed_and_model_owners_retain_native_consumers(path):
-    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
+    catalog = _fixture_document(planner.CATALOG)
     required = planner.requirements_for(
         {"paths": [path], "facets": [], "scope_complete": True},
         {},
         catalog,
-        yaml.safe_load((ROOT / planner.POLICY).read_text()),
+        _fixture_document(planner.POLICY),
     )
     selected, missing = planner.select_cases(catalog, required, [])
     assert not missing
@@ -3873,7 +3876,7 @@ def test_flux2_packed_and_model_owners_retain_native_consumers(path):
     ["flux2-tp-sp-cp-reference", "flux2-guard-ordered-full", "flux2-klein-dppo-ordered-lora"],
 )
 def test_flux2_evidence_requires_its_exact_geometry(case_id):
-    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
+    catalog = _fixture_document(planner.CATALOG)
     case = next(case for case in catalog["cases"] if case["id"] == case_id)
     validator.validate_topology(case)
     broken = copy.deepcopy(case)
@@ -3896,7 +3899,7 @@ def test_sd35_catalog_binds_transitive_fixture_imports(case_id):
 
 
 def test_sd35_adaln_catalog_keeps_the_incremental_tp_only_geometry():
-    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
+    catalog = _fixture_document(planner.CATALOG)
     case = next(row for row in catalog["cases"] if row["id"] == "sd35-adaln-tp2-supervised-update")
     validator.validate_topology(case)
     assert case["backend"] == "tp" and case["qa"] == "Q2"
@@ -3926,7 +3929,7 @@ def test_sd35_adaln_catalog_keeps_the_incremental_tp_only_geometry():
     ],
 )
 def test_sd35_owners_retain_model_and_lifecycle_witnesses(path):
-    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
+    catalog = _fixture_document(planner.CATALOG)
     required = planner.requirements_for(
         {
             "paths": [path],
@@ -3937,7 +3940,7 @@ def test_sd35_owners_retain_model_and_lifecycle_witnesses(path):
         },
         {},
         catalog,
-        yaml.safe_load((ROOT / planner.POLICY).read_text()),
+        _fixture_document(planner.POLICY),
     )
     selected, missing = planner.select_cases(catalog, required, [])
     assert not missing
@@ -3965,7 +3968,7 @@ def test_z_image_catalog_binds_transitive_fixture_imports(case_id):
     ],
 )
 def test_z_image_owners_retain_model_and_lifecycle_witnesses(path):
-    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
+    catalog = _fixture_document(planner.CATALOG)
     required = planner.requirements_for(
         {
             "paths": [path],
@@ -3976,7 +3979,7 @@ def test_z_image_owners_retain_model_and_lifecycle_witnesses(path):
         },
         {},
         catalog,
-        yaml.safe_load((ROOT / planner.POLICY).read_text()),
+        _fixture_document(planner.POLICY),
     )
     selected, missing = planner.select_cases(catalog, required, [])
     assert not missing
@@ -4008,12 +4011,12 @@ def test_flux3_catalog_binds_transitive_native_fixtures(case_id):
     ],
 )
 def test_flux3_packed_and_model_owners_retain_native_consumers(path):
-    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
+    catalog = _fixture_document(planner.CATALOG)
     required = planner.requirements_for(
         {"paths": [path], "facets": [], "scope_complete": True},
         {},
         catalog,
-        yaml.safe_load((ROOT / planner.POLICY).read_text()),
+        _fixture_document(planner.POLICY),
     )
     selected, missing = planner.select_cases(catalog, required, [])
     assert not missing
@@ -4025,7 +4028,7 @@ def test_flux3_packed_and_model_owners_retain_native_consumers(path):
     ["flux3-tp-sp-cp-reference", "flux3-guard-ordered-full", "flux3-distilled-dppo-ordered-lora"],
 )
 def test_flux3_evidence_requires_its_exact_geometry(case_id):
-    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
+    catalog = _fixture_document(planner.CATALOG)
     case = next(case for case in catalog["cases"] if case["id"] == case_id)
     validator.validate_topology(case)
     broken = copy.deepcopy(case)
@@ -4035,7 +4038,7 @@ def test_flux3_evidence_requires_its_exact_geometry(case_id):
 
 
 def test_flux3_schedule_contract_binds_its_gloo_harness_dependency():
-    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
+    catalog = _fixture_document(planner.CATALOG)
     case = next(row for row in catalog["cases"] if row["id"] == "flux3-parallel-contracts")
     path = "tests/distributed/conftest.py"
     assert path in case["artifacts"]
@@ -4049,7 +4052,7 @@ def test_flux3_schedule_contract_binds_its_gloo_harness_dependency():
         },
         {},
         catalog,
-        yaml.safe_load((ROOT / planner.POLICY).read_text()),
+        _fixture_document(planner.POLICY),
     )
     selected, missing = planner.select_cases(catalog, required, [])
     assert not missing
@@ -4081,7 +4084,7 @@ def test_bagel_catalog_binds_transitive_fixture_imports(case_id):
     ],
 )
 def test_bagel_parallel_owner_selects_packed_math_reference_and_lifecycle(path):
-    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
+    catalog = _fixture_document(planner.CATALOG)
     required = planner.requirements_for(
         {
             "paths": [path],
@@ -4092,7 +4095,7 @@ def test_bagel_parallel_owner_selects_packed_math_reference_and_lifecycle(path):
         },
         {},
         catalog,
-        yaml.safe_load((ROOT / planner.POLICY).read_text()),
+        _fixture_document(planner.POLICY),
     )
     selected, missing = planner.select_cases(catalog, required, [])
     assert not missing
@@ -4146,7 +4149,7 @@ def test_h3_catalog_binds_transitive_native_av_fixtures(case_id):
 def test_h3_owners_retain_both_joint_av_layout_lifecycles(path):
     required = planner.infer_requirements(
         {"paths": [path], "facets": [], "scope_complete": True},
-        yaml.safe_load((ROOT / planner.POLICY).read_text()),
+        _fixture_document(planner.POLICY),
         {},
     )
     assert {
@@ -4158,7 +4161,7 @@ def test_h3_owners_retain_both_joint_av_layout_lifecycles(path):
 
 
 def test_h3_cpu_case_does_not_claim_the_separate_four_rank_control():
-    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
+    catalog = _fixture_document(planner.CATALOG)
     case = next(case for case in catalog["cases"] if case["id"] == "minimax-h3-cp-contracts")
     assert case["command"][-2:] == ["-k", "not all_parameter_gradients"]
     assert (
@@ -4171,7 +4174,7 @@ def test_h3_cpu_case_does_not_claim_the_separate_four_rank_control():
 
 
 def test_h3_released_capacity_qualifies_tp4_loading_without_cp_equivalence():
-    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
+    catalog = _fixture_document(planner.CATALOG)
     case = next(
         case
         for case in catalog["cases"]
@@ -4203,7 +4206,7 @@ def test_h3_released_capacity_qualifies_tp4_loading_without_cp_equivalence():
         },
         {},
         catalog,
-        yaml.safe_load((ROOT / planner.POLICY).read_text()),
+        _fixture_document(planner.POLICY),
     )
     selected, missing = planner.select_cases(catalog, required, [])
     assert not missing
@@ -4236,7 +4239,7 @@ def test_h3_released_capacity_qualifies_tp4_loading_without_cp_equivalence():
 def test_h3_released_capacity_tracks_only_placement_and_loading_symbols(path, symbol, required):
     requirements = planner.infer_requirements(
         {"paths": [path], "facets": [], "scope_complete": True},
-        yaml.safe_load((ROOT / planner.POLICY).read_text()),
+        _fixture_document(planner.POLICY),
         {path: [symbol]},
     )
     assert ("model.minimax_h3.pretrained_capacity" in requirements["obligations"]) is required
@@ -4263,7 +4266,7 @@ def test_sensenova_catalog_binds_transitive_fixture_imports(case_id):
     ],
 )
 def test_sensenova_parallel_owner_selects_native_derivatives_and_both_head_lifecycles(path):
-    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
+    catalog = _fixture_document(planner.CATALOG)
     required = planner.requirements_for(
         {
             "paths": [path],
@@ -4274,7 +4277,7 @@ def test_sensenova_parallel_owner_selects_native_derivatives_and_both_head_lifec
         },
         {},
         catalog,
-        yaml.safe_load((ROOT / planner.POLICY).read_text()),
+        _fixture_document(planner.POLICY),
     )
     selected, missing = planner.select_cases(catalog, required, [])
     assert not missing
@@ -4290,7 +4293,7 @@ def test_sensenova_parallel_owner_selects_native_derivatives_and_both_head_lifec
 
 
 def test_sensenova_contract_and_derivative_oracles_remain_distinct():
-    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
+    catalog = _fixture_document(planner.CATALOG)
     cases = {row["id"]: row for row in catalog["cases"]}
     assert cases["sensenova-cp-contracts"]["oracle"]["kind"] == "assertions"
     assert cases["sensenova-cp-native-cpu"]["oracle"]["kind"] == "numerical"
@@ -4322,8 +4325,8 @@ def test_sensenova_contract_and_derivative_oracles_remain_distinct():
     ],
 )
 def test_sp_foundation_contracts_are_required_without_manual_case_flags(path, symbol, expected):
-    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
-    policy = yaml.safe_load((ROOT / planner.POLICY).read_text())
+    catalog = _fixture_document(planner.CATALOG)
+    policy = _fixture_document(planner.POLICY)
     required = planner.requirements_for(
         {
             "paths": [path],
@@ -4342,7 +4345,7 @@ def test_sp_foundation_contracts_are_required_without_manual_case_flags(path, sy
 
 
 def test_sp_foundation_extra_witnesses_follow_only_their_changed_symbols():
-    policy = yaml.safe_load((ROOT / planner.POLICY).read_text())
+    policy = _fixture_document(planner.POLICY)
     for path, symbol, absent in [
         (
             "src/flow_factory/models/tensor_parallel.py",
@@ -4362,7 +4365,7 @@ def test_sp_foundation_extra_witnesses_follow_only_their_changed_symbols():
 
 
 def test_flux_sequence_owner_requires_padded_cp_contracts():
-    policy = yaml.safe_load((ROOT / planner.POLICY).read_text())
+    policy = _fixture_document(planner.POLICY)
     path = "src/flow_factory/models/flux/_sequence_parallel.py"
     scope = {"paths": [path], "facets": ["distributed"], "scope_complete": True}
     obligations = planner.infer_requirements(scope, policy, {})["obligations"]
@@ -4372,7 +4375,7 @@ def test_flux_sequence_owner_requires_padded_cp_contracts():
 
 @pytest.mark.parametrize("family", ["z_image", "minimax_h3"])
 def test_refiner_sequence_owner_selects_math_and_prepared_composition(family):
-    policy = yaml.safe_load((ROOT / planner.POLICY).read_text())
+    policy = _fixture_document(planner.POLICY)
     path = f"src/flow_factory/models/{family}/_sequence_parallel.py"
     scope = {"paths": [path], "facets": ["distributed"], "scope_complete": True}
     obligations = planner.infer_requirements(scope, policy, {})["obligations"]
@@ -4383,7 +4386,7 @@ def test_refiner_sequence_owner_selects_math_and_prepared_composition(family):
 
 @pytest.mark.parametrize("family", ["flux2", "flux3"])
 def test_continuous_flux_owner_selects_each_execution_boundary(family):
-    policy = yaml.safe_load((ROOT / planner.POLICY).read_text())
+    policy = _fixture_document(planner.POLICY)
     path = f"src/flow_factory/models/flux/_{family}_parallel.py"
     scope = {"paths": [path], "facets": ["distributed"], "scope_complete": True}
     obligations = planner.infer_requirements(scope, policy, {})["obligations"]
@@ -4402,7 +4405,7 @@ def test_continuous_flux_owner_selects_each_execution_boundary(family):
     ],
 )
 def test_output_gather_owner_keeps_prepared_update_evidence(module, key):
-    policy = yaml.safe_load((ROOT / planner.POLICY).read_text())
+    policy = _fixture_document(planner.POLICY)
     path = f"src/flow_factory/models/{module}"
     scope = {"paths": [path], "facets": ["distributed"], "scope_complete": True}
     obligations = planner.infer_requirements(scope, policy, {})["obligations"]
@@ -4411,7 +4414,7 @@ def test_output_gather_owner_keeps_prepared_update_evidence(module, key):
 
 @pytest.mark.parametrize("family", ["stable_diffusion", "qwen_image"])
 def test_text_sequence_owner_keeps_distinct_cpu_cuda_and_prepared_obligations(family):
-    policy = yaml.safe_load((ROOT / planner.POLICY).read_text())
+    policy = _fixture_document(planner.POLICY)
     path = f"src/flow_factory/models/{family}/_sequence_parallel.py"
     scope = {"paths": [path], "facets": ["distributed"], "scope_complete": True}
     obligations = planner.infer_requirements(scope, policy, {})["obligations"]
@@ -4447,8 +4450,8 @@ def test_yaml_documentation_proof_preserves_real_configuration_owner_routing(pat
     }
     rules = yaml.safe_load((ROOT / ".agents/harness/risk_rules.yaml").read_text())
     scope, symbols = planner.classify_snapshot(snapshot, rules)
-    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
-    policy = yaml.safe_load((ROOT / planner.POLICY).read_text())
+    catalog = _fixture_document(planner.CATALOG)
+    policy = _fixture_document(planner.POLICY)
     required = planner.requirements_for(scope, symbols, catalog, policy)
     selected, missing = planner.select_cases(catalog, required, [])
     selected_ids = {row["id"] for row in selected if row["selected"]}
@@ -4481,8 +4484,8 @@ def test_yaml_documentation_proof_preserves_real_configuration_owner_routing(pat
     ],
 )
 def test_packaging_owners_select_artifact_controls_without_gpu_sweep(path):
-    policy = yaml.safe_load((ROOT / planner.POLICY).read_text())
-    catalog = yaml.safe_load((ROOT / "config/validation/catalog.yaml").read_text())
+    policy = _fixture_document(planner.POLICY)
+    catalog = _fixture_document(planner.CATALOG)
     scope = {"paths": [path], "facets": [], "scope_complete": True}
     required = planner.infer_requirements(scope, policy, {})
     cases, missing = planner.select_cases(catalog, required, [])
@@ -4522,8 +4525,8 @@ def test_evidence_transport_preserves_log_bytes(plan, tmp_path, newline, repeat)
     ],
 )
 def test_torch_compatibility_owners_retain_executable_witnesses(path, expected):
-    policy = yaml.safe_load((ROOT / planner.POLICY).read_text())
-    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
+    policy = _fixture_document(planner.POLICY)
+    catalog = _fixture_document(planner.CATALOG)
     required = planner.infer_requirements(
         {"paths": [path], "facets": [], "scope_complete": True}, policy, {}
     )
@@ -4556,7 +4559,7 @@ def test_replay_initialization_focus_keeps_objective_changes_broad(symbol):
             "scope_complete": True,
             "semantic_symbols": {path: [symbol]},
         },
-        yaml.safe_load((ROOT / planner.POLICY).read_text()),
+        _fixture_document(planner.POLICY),
         {path: [symbol]},
     )["obligations"]
     if symbol != "GRPOTrainer.optimize":
@@ -4588,7 +4591,7 @@ def test_training_configuration_hook_does_not_admit_unrelated_base_changes(symbo
             "scope_complete": True,
             "semantic_symbols": {path: [symbol]},
         },
-        yaml.safe_load((ROOT / planner.POLICY).read_text()),
+        _fixture_document(planner.POLICY),
         {path: [symbol]},
     )["obligations"]
     if covered:
@@ -4599,7 +4602,7 @@ def test_training_configuration_hook_does_not_admit_unrelated_base_changes(symbo
 
 
 def test_replay_policy_retains_all_factory_and_endpoint_sampling_controls():
-    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
+    catalog = _fixture_document(planner.CATALOG)
     cases = {row["id"]: row for row in catalog["cases"]}
     assert (
         "tests/scheduler/test_replay_selection.py"
@@ -4615,8 +4618,8 @@ def test_replay_policy_retains_all_factory_and_endpoint_sampling_controls():
 
 
 def test_reward_invariance_routes_preserve_mixed_owner_coverage():
-    policy = yaml.safe_load((ROOT / planner.POLICY).read_text())
-    catalog = yaml.safe_load((ROOT / planner.CATALOG).read_text())
+    policy = _fixture_document(planner.POLICY)
+    catalog = _fixture_document(planner.CATALOG)
     advantage = "src/flow_factory/advantage/advantage_processor.py"
     pickscore = "src/flow_factory/rewards/pick_score.py"
     geneval = "src/flow_factory/rewards/geneval.py"
@@ -4666,7 +4669,7 @@ def test_reward_invariance_routes_preserve_mixed_owner_coverage():
 
 def test_differentiable_reward_admission_selects_focused_contracts():
     """Additive derivative declarations keep execution and gradient proof obligations."""
-    policy = yaml.safe_load((ROOT / "config/validation/selection.yaml").read_text())
+    policy = _fixture_document(planner.POLICY)
     semantic = {
         "src/flow_factory/trainers/abc.py": ["BaseTrainer._init_reward_model"],
         "src/flow_factory/hparams/args.py": [
@@ -4695,7 +4698,7 @@ def test_differentiable_reward_admission_selects_focused_contracts():
 
 def test_refl_decoder_declarations_select_derivatives_without_reopening_model_plans():
     """Explicit decoder declarations retain native derivative and lifecycle witnesses."""
-    policy = yaml.safe_load((ROOT / planner.POLICY).read_text())
+    policy = _fixture_document(planner.POLICY)
     semantic = {
         "src/flow_factory/models/abc.py": [
             "BaseAdapter.differentiable_decode_fields",
@@ -4729,7 +4732,7 @@ def test_refl_decoder_declarations_select_derivatives_without_reopening_model_pl
 
 
 def test_refl_model_decode_routes_keep_each_model_and_prepared_joint_witness():
-    policy = yaml.safe_load((ROOT / planner.POLICY).read_text())
+    policy = _fixture_document(planner.POLICY)
     semantic = {
         "src/flow_factory/models/abc.py": ["BaseAdapter._decode_differentiable_state"],
         "src/flow_factory/models/ltx2/_output.py": ["decode_ltx2_differentiable_state"],
@@ -4756,7 +4759,7 @@ def test_refl_model_decode_routes_keep_each_model_and_prepared_joint_witness():
 
 
 def test_refl_prepared_forward_routes_keep_unused_heads_and_conditional_shards():
-    policy = yaml.safe_load((ROOT / planner.POLICY).read_text())
+    policy = _fixture_document(planner.POLICY)
     semantic = {
         "src/flow_factory/models/model_bundle.py": ["composed_forward"],
         "src/flow_factory/trainers/loader.py": ["_requires_ddp_unused_parameter_detection"],
@@ -4781,7 +4784,7 @@ def test_refl_prepared_forward_routes_keep_unused_heads_and_conditional_shards()
 
 def test_offline_decoder_route_keeps_unclassified_dataset_changes_visible():
     path = "src/flow_factory/data_utils/offline_dataset.py"
-    policy = yaml.safe_load((ROOT / planner.POLICY).read_text())
+    policy = _fixture_document(planner.POLICY)
 
     def obligations(symbols):
         scope = {
@@ -4801,7 +4804,7 @@ def test_offline_decoder_route_keeps_unclassified_dataset_changes_visible():
 
 
 def test_flowrdm_backbone_focus_preserves_model_fallback():
-    policy = yaml.safe_load((ROOT / planner.POLICY).read_text())
+    policy = _fixture_document(planner.POLICY)
     path = "src/flow_factory/models/flux/flux1.py"
     scope = {"paths": [path], "scope_complete": True, "facets": []}
     declarations = [
@@ -4877,7 +4880,7 @@ def test_classify_snapshot_does_not_add_deleted_paths_to_serialized_scope():
 
 @pytest.mark.parametrize("trainer", ["awm", "nft"])
 def test_matching_recipes_select_cpu_checks_and_preserve_unknown_owners(trainer):
-    policy = yaml.safe_load((ROOT / planner.POLICY).read_text())
+    policy = _fixture_document(planner.POLICY)
     path = f"examples/{trainer}/lora/sd3_5/default.yaml"
     scope = {"paths": [path], "facets": ["scope"], "scope_complete": True}
     obligations = planner.infer_requirements(scope, policy, {})["obligations"]
