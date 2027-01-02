@@ -256,3 +256,45 @@ def test_adamw_foreach_is_per_role_and_defaults_to_torch_policy() -> None:
     assert [g["foreach"] for g in optimizer.param_groups] == [False, None]
     with pytest.raises(ValueError, match="foreach"):
         MultiOptimizerArguments.from_dict([{"name": "default", "foreach": "false"}])
+
+
+def test_cpu_moments_preserve_role_steps_state_and_continuation() -> None:
+    import copy
+
+    options = dict(learning_rate=0.03, betas=(0.7, 0.98), weight_decay=0.01, eps=1e-6)
+    live = {key: [torch.nn.Parameter(torch.linspace(0.1, 0.7, 7))] for key in ("one", "two")}
+    reference = copy.deepcopy(live)
+    configs = [AdamWOptimizerArguments(name=name, offload_state=True, **options) for name in live]
+    oracle = build_optimizer(
+        [AdamWOptimizerArguments(name=name, foreach=False, **options) for name in live],
+        reference,
+    )
+    optimizer = build_optimizer(configs, live)
+    for step, active in enumerate(("one", "one", "two", "one")):
+        for values, opt in ((live, optimizer), (reference, oracle)):
+            opt.zero_grad(set_to_none=True)
+            values[active][0].grad = torch.arange(7, dtype=torch.float32) - 2.5 * step
+            opt.step()
+        for name in live:
+            torch.testing.assert_close(live[name], reference[name], rtol=0, atol=0)
+        actual = optimizer.state_dict()["state"]
+        torch.testing.assert_close(actual, oracle.state_dict()["state"], rtol=0, atol=0)
+        assert all(v.device.type == "cpu" for entry in actual.values() for v in entry.values())
+        state = copy.deepcopy(optimizer.state_dict())
+        optimizer = build_optimizer(configs, live)
+        optimizer.load_state_dict(state)
+    assert "offload_state" not in AdamWOptimizerArguments().to_dict()
+    assert configs[0].to_dict()["offload_state"] is True
+
+
+def test_optimizer_offload_rejects_ambiguous_ownership() -> None:
+    with pytest.raises(ValueError, match="offload_state"):
+        AdamWOptimizerArguments(offload_state="true")
+    with pytest.raises(ValueError, match="foreach"):
+        AdamWOptimizerArguments(offload_state=True, foreach=True)
+    for second in (AdamWOptimizerArguments, MuonOptimizerArguments):
+        with pytest.raises(ValueError, match="all roles"):
+            build_optimizer(
+                [AdamWOptimizerArguments(name="a", offload_state=True), second(name="b")],
+                {key: [torch.nn.Parameter(torch.ones(2, 2))] for key in ("a", "b")},
+            )

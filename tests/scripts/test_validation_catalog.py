@@ -255,6 +255,19 @@ def test_magi2_paths_require_placement_routing_and_training_evidence(document):
         ),
         ("src/flow_factory/models/parallelism/deep_ep.py", {"magi2-routing", "magi2-prepared"}),
         ("tests/gpu/test_magi2_ep_cuda.py", {"magi2-prepared"}),
+        ("src/flow_factory/optimizer/offloaded_adamw.py", {"optimizer-arguments"}),
+        (
+            "src/flow_factory/loading/deepspeed_experts.py",
+            {"magi2-local-zero1", "magi2-local-zero2"},
+        ),
+        (
+            "src/flow_factory/trainers/common/gradient_clipping.py",
+            {"magi2-local-ddp", "magi2-local-fsdp1"},
+        ),
+        (
+            "tests/gpu/magi2_optimizer_reference.py",
+            {"magi2-local-ddp", "magi2-local-fsdp1", "magi2-local-zero1", "magi2-local-zero2"},
+        ),
     ):
         scope = dict(
             paths=[path], facets=[], docs_only_paths=[], logging_only_paths=[], scope_complete=True

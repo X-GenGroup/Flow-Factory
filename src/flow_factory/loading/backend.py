@@ -86,6 +86,16 @@ class BackendLoadRuntime:
 
     def synchronize_initial_state(self, modules: Sequence[nn.Module]) -> None:
         """Let the backend establish common weights before model-parallel transforms."""
+        if getattr(self.accelerator, "distributed_type", None) != DistributedType.DEEPSPEED:
+            return
+        if not any(next(local_expert_tensors(root), None) is not None for root in modules):
+            return
+        from .deepspeed_experts import DeepSpeedExpertBanks
+
+        for root in modules:
+            for layer in root.modules():
+                if isinstance(layer, DeepSpeedExpertBanks):
+                    layer.bind_optimizer_parameters()
 
     def synchronize_auxiliary_modules(self, modules: Sequence[nn.Module]) -> None:
         """Broadcast rank-0 initial state for algorithm-owned auxiliary modules across all ranks.
@@ -188,6 +198,10 @@ class FSDPBackendLoadRuntime(BackendLoadRuntime):
             or self.accelerator.num_processes <= 1
         ):
             return
+        self._synchronize_replicas(modules)
+
+    def _synchronize_replicas(self, modules: Sequence[nn.Module]) -> None:
+        """Synchronize materialized replicas while preserving rank-local expert intervals."""
         tensors = {}
         for index, module in enumerate(modules):
             local_experts = set(local_expert_tensors(module))
@@ -215,7 +229,7 @@ class FSDPBackendLoadRuntime(BackendLoadRuntime):
             value.is_meta or isinstance(value, DTensor) for _, value in values
         ):
             raise ValueError(
-                "FSDP2 initial-state synchronization requires matching, materialized, "
+                "FSDP initial-state synchronization requires matching, materialized, "
                 "unsharded parameters and buffers on every rank"
             )
         with torch.no_grad():
@@ -317,6 +331,19 @@ class FSDPBackendLoadRuntime(BackendLoadRuntime):
         materialize = self._target_source is not None
         group_names = self._optimizer_group_names(objects) if materialize else None
         efficient_loading = plugin.cpu_ram_efficient_loading
+        # FSDP1 sync_module_states recursively broadcasts even non-persistent
+        # buffers, including ignored modules. Synchronize replicas explicitly
+        # before wrapping a root that owns local expert intervals.
+        fsdp1 = (getattr(plugin, "fsdp_version", 1) or 1) == 1
+        roots = [obj for obj in objects if isinstance(obj, nn.Module)]
+        local_buffers = fsdp1 and any(
+            next(local_expert_tensors(root), None) is not None for root in roots
+        )
+        if local_buffers:
+            if efficient_loading:
+                raise ValueError("FSDP1 expert shards require cpu_ram_efficient_loading=false")
+            self._synchronize_replicas(roots)
+            sync_states = plugin.sync_module_states
         # Accelerate otherwise treats EP DTensors as ordinary TP parameters
         # and FSDP shards the local expert interval a second time.
         owned = [
@@ -332,8 +359,20 @@ class FSDPBackendLoadRuntime(BackendLoadRuntime):
                 raise ValueError(
                     "FSDP ignored_modules regex cannot be combined with trainable experts"
                 )
+            if fsdp1:
+                # FSDP1 excludes ignored parameters from device placement.
+                # Preserve the exact objects already owned by the optimizer.
+                for shard in owned:
+                    before = tuple(map(id, shard.parameters()))
+                    shard.to(self.accelerator.device)
+                    if before != tuple(map(id, shard.parameters())):
+                        raise RuntimeError(
+                            "Moving a local expert replaced its optimizer parameters"
+                        )
             plugin.ignored_modules = [*(ignored or ()), *owned]
         try:
+            if local_buffers:
+                plugin.sync_module_states = False
             self._extend_fsdp2_wrap_policy(objects)
             if materialize:
                 # The bundle is on meta and Flow-Factory owns its values, so Accelerate must
@@ -341,6 +380,8 @@ class FSDPBackendLoadRuntime(BackendLoadRuntime):
                 plugin.cpu_ram_efficient_loading = False
             prepared = super().prepare(*objects)
         finally:
+            if local_buffers:
+                plugin.sync_module_states = sync_states
             if use_in_forward_checkpointing:
                 plugin.activation_checkpointing = True
             plugin.cpu_ram_efficient_loading = efficient_loading

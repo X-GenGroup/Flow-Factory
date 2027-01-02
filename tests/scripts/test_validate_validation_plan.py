@@ -89,14 +89,16 @@ def results(plan):
             "nccl": "PROCESS_GROUP",
             "tp": "PROCESS_GROUP",
             "ddp": "MULTI_GPU",
+            "zero1": "DEEPSPEED",
             "zero2": "DEEPSPEED",
+            "fsdp1": "FSDP",
             "fsdp2": "FSDP",
         }[case["backend"]],
     }
-    if case["backend"] == "zero2":
-        runtime["zero_stage"] = 2
-    if case["backend"] == "fsdp2":
-        runtime["fsdp_version"] = 2
+    if case["backend"] in ("zero1", "zero2"):
+        runtime["zero_stage"] = int(case["backend"][-1])
+    if case["backend"] in ("fsdp1", "fsdp2"):
+        runtime["fsdp_version"] = int(case["backend"][-1])
     if case["backend"] in {"gloo", "nccl", "tp"}:
         runtime["process_group_backend"] = "gloo" if case["backend"] == "gloo" else "nccl"
     return {
@@ -1358,4 +1360,63 @@ def test_full_magi_ep_requires_updates_in_every_role(plan):
             check(plan, actual)
     case["topology"]["ep"] = 4
     with pytest.raises(ValueError, match="world-wide"):
+        validator.validate_plan(plan)
+
+
+@pytest.mark.parametrize("backend", ["ddp", "fsdp1", "zero1", "zero2"])
+def test_local_magi_ep_requires_backend_identity_and_clipped_update_parity(plan, backend):
+    case = plan["cases"][0]
+    case.update(
+        backend=backend,
+        qa="Q2",
+        execution_capability="magi2-full-local-ep-v1",
+        expert_roles=["base"],
+        ep_backend="deep_ep",
+        sequence_parallel=False,
+    )
+    case["topology"].update(
+        ranks_per_node=8,
+        ep=8,
+        dp_replicate=1 if backend == "fsdp1" else 8,
+        dp_shard=8 if backend == "fsdp1" else 1,
+    )
+    case["oracle"].update(kind="numerical")
+    actual = results(plan)
+    result = actual["cases"][0]
+    result["observations"].update(
+        execution_capability=case["execution_capability"],
+        ep_backend="deep_ep",
+        ep_size=8,
+        sequence_parallel=False,
+        expert_ownership=True,
+        optimizer_update=True,
+        elementwise_comparison=True,
+        nonzero_gradients=True,
+        deltas={"base.router": 0.01, "base.dense": 0.02, "base.experts": 0.03},
+        optimizer_reference_steps=3,
+        optimizer_norm_tolerance_fraction=0.023,
+        expert_update_parity=True,
+    )
+    assert check(plan, actual)["status"] == "pass"
+    for key, bad in [
+        ("optimizer_reference_steps", 1),
+        ("expert_update_parity", False),
+        ("optimizer_norm_tolerance_fraction", 1.5),
+        ("optimizer_norm_tolerance_fraction", True),
+        ("optimizer_norm_tolerance_fraction", float("nan")),
+    ]:
+        changed = copy.deepcopy(actual)
+        changed["cases"][0]["observations"][key] = bad
+        with pytest.raises(ValueError, match="EP1 optimizer"):
+            check(plan, changed)
+    field = {"ddp": "distributed_type", "fsdp1": "fsdp_version"}.get(backend, "zero_stage")
+    del result["runtime"][field]
+    with pytest.raises(ValueError, match="observed runtime"):
+        check(plan, actual)
+    case["topology"]["ep"] = 4
+    with pytest.raises(ValueError, match="world-wide"):
+        validator.validate_plan(plan)
+    case["topology"]["ep"] = 8
+    case["topology"]["tp"] = 2
+    with pytest.raises(ValueError, match="requires FSDP2"):
         validator.validate_plan(plan)

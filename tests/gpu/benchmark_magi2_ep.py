@@ -97,6 +97,79 @@ def profile(layer, rows, upstream, warmup, repeat):
     return out.detach().cpu(), x.grad.cpu(), stats
 
 
+class _RoutingProbe:
+    """Mark the compute boundary inside one otherwise unchanged EP forward."""
+
+    def __init__(self, ep: ExpertParallel):
+        self.ep = ep
+        self.size = ep.size
+        self.events = []
+        self.assignments = []
+
+    def __call__(self, rows, ids, weights, experts, compute):
+        start, dispatched, computed, end = [torch.cuda.Event(enable_timing=True) for _ in range(4)]
+
+        def timed_compute(received, indices):
+            dispatched.record()
+            self.assignments.append(indices.numel())
+            output = compute(received, indices)
+            computed.record()
+            return output
+
+        start.record()
+        result = self.ep(rows, ids, weights, experts, timed_compute)
+        end.record()
+        self.events.append((start, dispatched, computed, end))
+        return result
+
+
+@torch.no_grad()
+def profile_routing(layer: MultiHeadExperts, rows: torch.Tensor) -> dict:
+    """Replay after timing and report maximum-rank sums across all routed heads."""
+    original = layer.ep
+    probe = _RoutingProbe(original)
+    layer.ep = probe
+    try:
+        dist.barrier()
+        torch.cuda.synchronize()
+        layer(rows)
+        torch.cuda.synchronize()
+    finally:
+        layer.ep = original
+    assert len(probe.assignments) == len(probe.events) == layer.config.num_heads
+    intervals = torch.tensor(
+        [
+            [start.elapsed_time(routed), routed.elapsed_time(done), done.elapsed_time(end)]
+            for start, routed, done, end in probe.events
+        ],
+        device=rows.device,
+    ).sum(dim=0)
+    dist.all_reduce(intervals, op=dist.ReduceOp.MAX)
+    counts = torch.tensor([len(rows), *probe.assignments], device=rows.device)
+    peers = torch.empty(
+        dist.get_world_size(), counts.numel(), dtype=counts.dtype, device=rows.device
+    )
+    dist.all_gather_into_tensor(peers.view(-1), counts)
+    expected = int(peers[:, 0].sum()) * layer.config.top_k * layer.config.num_heads
+    loads = peers[:, 1:].sum(dim=1)
+    assigned = int(loads.sum())
+    # The hybrid transport pads an empty intra-node source with a dummy slot.
+    assert assigned >= expected > 0
+    if original.intra_node is None:
+        assert assigned == expected
+    assert torch.isfinite(intervals).all()
+    return dict(
+        dispatch_ms=float(intervals[0]),
+        compute_ms=float(intervals[1]),
+        combine_ms=float(intervals[2]),
+        assignments=expected,
+        padding=assigned - expected,
+        min_rank_rows=int(loads.min()),
+        max_rank_rows=int(loads.max()),
+        max_over_mean=float(loads.max() / loads.float().mean()),
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input-dir", type=Path, required=True)
@@ -134,6 +207,7 @@ def main():
         torch.cuda.empty_cache()
         sharded = load_layer(base, config, ExpertParallel(args.ep, args.transport))
         out, grad, measured = profile(sharded, rows, upstream, args.warmup, args.repeat)
+        measured["routing"] = profile_routing(sharded, rows)
         errors = []
         for actual, expected in ((out, ref), (grad, dref)):
             delta = torch.linalg.vector_norm(actual.float() - expected.float())

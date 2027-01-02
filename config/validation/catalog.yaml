@@ -20053,7 +20053,8 @@ cases:
 - id: optimizer-arguments
   covers: [optimizer.arguments]
   facets: [optimizer]
-  owners: [src/flow_factory/hparams/optimizer_args/**, src/flow_factory/optimizer/loader.py]
+  owners: [src/flow_factory/hparams/optimizer_args/**, src/flow_factory/optimizer/loader.py,
+           src/flow_factory/optimizer/offloaded_adamw.py]
   command: [python3, -m, pytest, -q, tests/hparams/test_optimizer_args.py]
   fixture: Small CPU tensors and per-role optimizer configurations.
   fixture_kind: model_structure
@@ -20070,4 +20071,128 @@ cases:
     gpus: 0
     packages: [pytest, torch, accelerate, diffusers, transformers, peft]
     environment: {CUDA_VISIBLE_DEVICES: '-1', OMP_NUM_THREADS: '1', MKL_NUM_THREADS: '1'}
+    model_paths: []
+
+- id: magi2-local-ddp
+  covers: [magi2.local_ddp]
+  facets: [distributed, loading, model_runtime, optimizer]
+  owners: [src/flow_factory/models/magi2/**, src/flow_factory/loading/expert_shards.py,
+           src/flow_factory/loading/deepspeed_experts.py, src/flow_factory/trainers/common/gradient_clipping.py]
+  command: [python3, -m, torch.distributed.run, --standalone, --nproc-per-node=8,
+            tests/gpu/test_magi2_training.py, sft, --layout, ddp, --transport, deep_ep,
+            --full, --epochs, "2", --profile, --min-updates=2, --check-optimizer,
+            --output, .scratch/validation/magi2-local-ddp]
+  fixture: Two full SFT updates with rank-local MAGI-2 experts and a separate clipped EP1 reference.
+  fixture_kind: model_structure
+  qa: Q2
+  backend: ddp
+  execution_capability: magi2-full-local-ep-v1
+  expert_roles: [base]
+  ep_backend: deep_ep
+  sequence_parallel: false
+  topology: {nodes: 1, ranks_per_node: 8, dp_replicate: 8, dp_shard: 1, tp: 1, cp: 1, ep: 8}
+  oracle:
+    kind: numerical
+    description: Check expert slices and updates, then compare input gradients, clipping and AdamW with EP1.
+    reward: none
+  artifacts: [tests/gpu/test_magi2_training.py, tests/gpu/magi2_optimizer_reference.py,
+              tests/distributed/magi2_fixture.py, examples/sft/lora/magi2/default.yaml]
+  cost_seconds: 75
+  resources:
+    gpus: 8
+    packages: [torch, accelerate, diffusers, transformers, peft, numpy, Pillow, av, safetensors, deep_ep]
+    environment: {OMP_NUM_THREADS: '1', MKL_NUM_THREADS: '1', TOKENIZERS_PARALLELISM: 'false'}
+    model_paths: []
+
+- id: magi2-local-fsdp1
+  covers: [magi2.local_fsdp1]
+  facets: [distributed, loading, model_runtime, optimizer]
+  owners: [src/flow_factory/models/magi2/**, src/flow_factory/loading/expert_shards.py,
+           src/flow_factory/loading/deepspeed_experts.py, src/flow_factory/trainers/common/gradient_clipping.py]
+  command: [python3, -m, torch.distributed.run, --standalone, --nproc-per-node=8,
+            tests/gpu/test_magi2_training.py, sft, --layout, fsdp1, --transport, deep_ep,
+            --full, --epochs, "2", --profile, --min-updates=2, --check-optimizer,
+            --output, .scratch/validation/magi2-local-fsdp1]
+  fixture: Two full SFT updates with rank-local MAGI-2 experts and a separate clipped EP1 reference.
+  fixture_kind: model_structure
+  qa: Q2
+  backend: fsdp1
+  execution_capability: magi2-full-local-ep-v1
+  expert_roles: [base]
+  ep_backend: deep_ep
+  sequence_parallel: false
+  topology: {nodes: 1, ranks_per_node: 8, dp_replicate: 1, dp_shard: 8, tp: 1, cp: 1, ep: 8}
+  oracle:
+    kind: numerical
+    description: Check expert slices and updates, then compare input gradients, clipping and AdamW with EP1.
+    reward: none
+  artifacts: [tests/gpu/test_magi2_training.py, tests/gpu/magi2_optimizer_reference.py,
+              tests/distributed/magi2_fixture.py, examples/sft/lora/magi2/default.yaml]
+  cost_seconds: 75
+  resources:
+    gpus: 8
+    packages: [torch, accelerate, diffusers, transformers, peft, numpy, Pillow, av, safetensors, deep_ep]
+    environment: {OMP_NUM_THREADS: '1', MKL_NUM_THREADS: '1', TOKENIZERS_PARALLELISM: 'false'}
+    model_paths: []
+
+- id: magi2-local-zero1
+  covers: [magi2.local_zero1]
+  facets: [distributed, loading, model_runtime, optimizer]
+  owners: [src/flow_factory/models/magi2/**, src/flow_factory/loading/expert_shards.py,
+           src/flow_factory/loading/deepspeed_experts.py, src/flow_factory/trainers/common/gradient_clipping.py]
+  command: [python3, -m, torch.distributed.run, --standalone, --nproc-per-node=8,
+            tests/gpu/test_magi2_training.py, sft, --layout, zero1, --transport, deep_ep,
+            --full, --epochs, "2", --profile, --min-updates=2, --check-optimizer,
+            --output, .scratch/validation/magi2-local-zero1]
+  fixture: Two full SFT updates with rank-local MAGI-2 experts and a separate clipped EP1 reference.
+  fixture_kind: model_structure
+  qa: Q2
+  backend: zero1
+  execution_capability: magi2-full-local-ep-v1
+  expert_roles: [base]
+  ep_backend: deep_ep
+  sequence_parallel: false
+  topology: {nodes: 1, ranks_per_node: 8, dp_replicate: 8, dp_shard: 1, tp: 1, cp: 1, ep: 8}
+  oracle:
+    kind: numerical
+    description: Check expert slices and updates, then compare input gradients, clipping and AdamW with EP1.
+    reward: none
+  artifacts: [tests/gpu/test_magi2_training.py, tests/gpu/magi2_optimizer_reference.py,
+              tests/distributed/magi2_fixture.py, examples/sft/lora/magi2/default.yaml]
+  cost_seconds: 75
+  resources:
+    gpus: 8
+    packages: [torch, accelerate, diffusers, transformers, peft, numpy, Pillow, av, safetensors, deep_ep, deepspeed]
+    environment: {OMP_NUM_THREADS: '1', MKL_NUM_THREADS: '1', TOKENIZERS_PARALLELISM: 'false'}
+    model_paths: []
+
+- id: magi2-local-zero2
+  covers: [magi2.local_zero2]
+  facets: [distributed, loading, model_runtime, optimizer]
+  owners: [src/flow_factory/models/magi2/**, src/flow_factory/loading/expert_shards.py,
+           src/flow_factory/loading/deepspeed_experts.py, src/flow_factory/trainers/common/gradient_clipping.py]
+  command: [python3, -m, torch.distributed.run, --standalone, --nproc-per-node=8,
+            tests/gpu/test_magi2_training.py, sft, --layout, zero2, --transport, deep_ep,
+            --full, --epochs, "2", --profile, --min-updates=2, --check-optimizer,
+            --output, .scratch/validation/magi2-local-zero2]
+  fixture: Two full SFT updates with rank-local MAGI-2 experts and a separate clipped EP1 reference.
+  fixture_kind: model_structure
+  qa: Q2
+  backend: zero2
+  execution_capability: magi2-full-local-ep-v1
+  expert_roles: [base]
+  ep_backend: deep_ep
+  sequence_parallel: false
+  topology: {nodes: 1, ranks_per_node: 8, dp_replicate: 8, dp_shard: 1, tp: 1, cp: 1, ep: 8}
+  oracle:
+    kind: numerical
+    description: Check expert slices and updates, then compare input gradients, clipping and AdamW with EP1.
+    reward: none
+  artifacts: [tests/gpu/test_magi2_training.py, tests/gpu/magi2_optimizer_reference.py,
+              tests/distributed/magi2_fixture.py, examples/sft/lora/magi2/default.yaml]
+  cost_seconds: 75
+  resources:
+    gpus: 8
+    packages: [torch, accelerate, diffusers, transformers, peft, numpy, Pillow, av, safetensors, deep_ep, deepspeed]
+    environment: {OMP_NUM_THREADS: '1', MKL_NUM_THREADS: '1', TOKENIZERS_PARALLELISM: 'false'}
     model_paths: []

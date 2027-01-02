@@ -78,6 +78,7 @@ from ....utils.trajectory_collector import compute_trajectory_indices
 from ...abc import BaseTrainer
 from ...common.context_parallel import ContextParallelTrainingCapability
 from ...common.forward_kwargs import replay_forward_kwargs
+from ...common.gradient_clipping import clip_grad_norm_
 from .common import (
     TARGET_REQUEST_FIELDS,
     ExternalSnapshotIdentityChild,
@@ -477,7 +478,9 @@ class DiffusionOPDTrainer(BaseTrainer):
                             )
 
                         if self.accelerator.sync_gradients:
-                            grad_norm = self.accelerator.clip_grad_norm_(
+                            grad_norm = clip_grad_norm_(
+                                self.accelerator,
+                                self.model_bundle,
                                 self.adapter.get_trainable_parameters(),
                                 self.training_args.max_grad_norm,
                             )

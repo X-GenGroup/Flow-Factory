@@ -25,9 +25,16 @@ from torch.distributed.tensor import DTensor, Shard
 class ExpertShard(nn.Module):
     """Own the local expert matrices of one head.
 
-    Frozen matrices are non-persistent buffers. Full training uses one DTensor
-    per matrix with a global expert axis and no further FSDP all-gather.
+    Frozen matrices are non-persistent buffers. Trainable intervals remain
+    outside replica reduction. FSDP2 represents them as global DTensors.
     """
+
+    def make_local_trainable(self, world_size: int) -> None:
+        """Expose the local interval to a non-DTensor optimizer."""
+        self.gradient_scale = 1 / world_size
+        for name, value in list(self.named_buffers(recurse=False)):
+            delattr(self, name)
+            self.register_parameter(name, nn.Parameter(value.float()))
 
     def make_trainable(self, mesh: DeviceMesh, *, sequence_degree: int) -> None:
         """Expose the already partitioned slices as global optimizer parameters."""

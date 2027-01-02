@@ -30,6 +30,7 @@ from ...hparams.optimizer_args import OptimizerArguments
 from ...hparams.training_args import TrainingArguments
 from ...models.parallelism.plan import resolve_parallel_plan, sequence_parallel_enabled
 from ...optimizer import uses_muon, validate_muon_available
+from ...optimizer.loader import offloads_adamw_state
 from ...utils.logger_utils import setup_logger
 
 logger = setup_logger(__name__)
@@ -152,8 +153,17 @@ def validate_optimizer_backend_plan(
         optimizer_args: Parsed optimizer configurations for every trainable role.
 
     Raises:
-        ValueError: If Muon is unavailable or paired with DeepSpeed or FSDP1.
+        ValueError: If the selected optimizer is unavailable or incompatible with the backend.
     """
+    if offloads_adamw_state(optimizer_args):
+        if accelerator.distributed_type == DistributedType.DEEPSPEED:
+            raise ValueError(
+                "Configure optimizer offload through DeepSpeed instead of offload_state"
+            )
+        if accelerator.distributed_type == DistributedType.FSDP and not getattr(
+            accelerator, "is_fsdp2", False
+        ):
+            raise ValueError("AdamW offload_state requires FSDP2 when using FSDP")
     if not uses_muon(optimizer_args):
         return
     if accelerator.distributed_type == DistributedType.DEEPSPEED:

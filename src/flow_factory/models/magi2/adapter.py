@@ -196,6 +196,13 @@ class Magi2Adapter(BaseAdapter):
             raise ValueError("MAGI-2 requires a configured CP mesh before SP composition")
         return ()
 
+    def _trained_component_uniform_dtype(self) -> torch.dtype | None:
+        # FSDP1 flattens frozen projections and LoRA parameters together.
+        # Local expert buffers retain the native dtype outside that flat parameter.
+        if self._is_fsdp() and not self._is_fsdp2():
+            return torch.float32
+        return super()._trained_component_uniform_dtype()
+
     def _validate_plan(self) -> None:
         args, plan = self.model_args, self.config.parallelism_args
         if args.target_components != ["transformer"]:
@@ -204,24 +211,53 @@ class Magi2Adapter(BaseAdapter):
             raise ValueError(
                 "MAGI-2 native expert slicing requires replicated target materialization"
             )
+        backend = getattr(self.accelerator, "distributed_type", None)
+        state = getattr(self.accelerator, "state", None)
+        plugin = getattr(state, "fsdp_plugin", None)
+        fsdp2 = backend == "FSDP" and getattr(plugin, "fsdp_version", 1) == 2
         if (
             plan.effective_tensor_parallel_size > 1 or plan.effective_context_parallel_size > 1
-        ) and self.accelerator.distributed_type != "FSDP":
+        ) and not fsdp2:
             raise ValueError("MAGI-2 TP and CP require FSDP2")
         if plan.ep_size > 1:
-            backend = getattr(self.accelerator, "distributed_type", None)
-            plugin = getattr(getattr(self.accelerator, "state", None), "fsdp_plugin", None)
-            if backend == "DEEPSPEED" or (
-                backend == "FSDP" and getattr(plugin, "fsdp_version", 1) != 2
-            ):
-                raise ValueError(
-                    "MAGI-2 EP requires DDP or FSDP2 to exclude local experts from replica synchronization"
-                )
+            if backend == "FSDP" and not fsdp2:
+                if plugin is None:
+                    raise ValueError("MAGI-2 EP requires an active FSDP plugin")
+                if plugin.cpu_ram_efficient_loading or not plugin.use_orig_params:
+                    raise ValueError(
+                        "MAGI-2 EP under FSDP1 requires cpu_ram_efficient_loading=false and use_orig_params=true"
+                    )
+            if backend == "DEEPSPEED":
+                zero = getattr(getattr(state, "deepspeed_plugin", None), "zero_stage", None)
+                if zero not in (1, 2):
+                    raise ValueError(
+                        f"MAGI-2 EP requires DeepSpeed ZeRO stage 1 or 2, got {zero!r}"
+                    )
             if args.resume_type == "full":
                 raise ValueError("MAGI-2 EP requires a native base or a training-state checkpoint")
             if args.finetune_type == "full":
-                if backend != "FSDP":
-                    raise ValueError("Trainable MAGI-2 experts require FSDP2")
+                if backend not in ("MULTI_GPU", "FSDP", "DEEPSPEED"):
+                    raise ValueError("Trainable experts require DDP, FSDP or ZeRO-1/2")
+                if backend == "DEEPSPEED":
+                    config = getattr(state.deepspeed_plugin, "deepspeed_config", {})
+                    settings = config.get("zero_optimization", {})
+                    if any(
+                        settings.get(k) is False for k in ("reduce_scatter", "contiguous_gradients")
+                    ):
+                        raise ValueError(
+                            "ZeRO experts require reduce_scatter and contiguous_gradients"
+                        )
+                logging = self.config.log_args
+                if not fsdp2 and (logging.save_freq or args.resume_type == "state"):
+                    raise ValueError(
+                        "Training-state checkpoints with trainable experts require FSDP2"
+                    )
+                if backend == "FSDP" and not fsdp2:
+                    strategy = getattr(plugin.sharding_strategy, "name", None)
+                    if strategy not in ("FULL_SHARD", "SHARD_GRAD_OP") or plugin.ignored_modules:
+                        raise ValueError(
+                            "FSDP1 expert training requires FULL_SHARD or SHARD_GRAD_OP without other ignored modules"
+                        )
                 if (
                     plan.ep_size != self.accelerator.num_processes
                     or (plan.dp_replicate_size or 1) != 1
@@ -229,7 +265,7 @@ class Magi2Adapter(BaseAdapter):
                     raise ValueError(
                         "Trainable experts require a single world-wide EP group without DP replication"
                     )
-                if plugin.cpu_ram_efficient_loading:
+                if fsdp2 and plugin.cpu_ram_efficient_loading:
                     raise ValueError("Trainable experts require cpu_ram_efficient_loading=false")
                 if args.trainable_parameters_dtype != torch.float32:
                     raise ValueError("Trainable MAGI-2 experts require FP32 master parameters")
@@ -237,7 +273,6 @@ class Magi2Adapter(BaseAdapter):
                     raise ValueError("Trainable experts require target_modules=all")
                 if isinstance(getattr(plugin, "ignored_modules", None), str):
                     raise ValueError("Trainable experts cannot combine with ignored_modules regex")
-                logging = self.config.log_args
                 if logging.save_freq and logging.save_model_only:
                     raise ValueError("Trainable experts require save_model_only=false")
                 if (logging.save_freq or args.resume_type == "state") and getattr(
@@ -287,22 +322,30 @@ class Magi2Adapter(BaseAdapter):
             root / "base", ep, checkpoint_backed=bool(self._checkpoint_backed_request())
         )
         if ep.size > 1 and self.model_args.finetune_type == "full":
-            # Keep the optimizer and norm reductions on the same mesh as the
-            # prepared dense parameters. Each mesh axis subdivides expert IDs.
-            parallel = self.accelerator.parallelism_config
-            names = tuple(parallel.fsdp_dim_names) + (("tp",) if parallel.tp_enabled else ())
-            mesh = self.accelerator.torch_device_mesh[names]
-            if mesh.mesh.flatten().tolist() != list(range(ep.size)):
-                raise ValueError("Trainable experts require contiguous EP rank order")
+            mesh = None
+            if self._is_fsdp2():
+                # Align the expert axis with the dense optimizer mesh.
+                parallel = self.accelerator.parallelism_config
+                names = tuple(parallel.fsdp_dim_names) + (("tp",) if parallel.tp_enabled else ())
+                mesh = self.accelerator.torch_device_mesh[names]
+                if mesh.mesh.flatten().tolist() != list(range(ep.size)):
+                    raise ValueError("Trainable experts require contiguous EP rank order")
             sequence_degree = plan.effective_tensor_parallel_size if plan.sequence_parallel else 1
-            # FSDP2 owns block checkpointing. The trainer clears the model
-            # flag before load when it transfers that policy to the plugin.
-            checkpoint_experts = bool(self.accelerator.state.fsdp_plugin.activation_checkpointing)
+            plugin = getattr(self.accelerator.state, "fsdp_plugin", None)
+            checkpoint_experts = bool(getattr(plugin, "activation_checkpointing", False))
             for module in transformer.modules():
                 if isinstance(module, ExpertShard):
-                    module.make_trainable(mesh, sequence_degree=sequence_degree)
+                    if mesh is None:
+                        module.make_local_trainable(ep.size)
+                    else:
+                        module.make_trainable(mesh, sequence_degree=sequence_degree)
                 elif isinstance(module, MultiHeadExperts):
                     module.checkpoint_experts = checkpoint_experts
+            if self._is_deepspeed():
+                from ...loading.deepspeed_experts import DeepSpeedExpertBanks
+
+                for bank in [m for m in transformer.modules() if isinstance(m, MultiHeadExperts)]:
+                    bank.shards = DeepSpeedExpertBanks(bank.shards, ep.size)
         media = load_media(root)
         if self.model_args.resume_type == "full" and self.model_args.finetune_type == "full":
             # BaseAdapter restores into the live model before applying trainable dtypes.

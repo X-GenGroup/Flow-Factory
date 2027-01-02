@@ -1033,3 +1033,12 @@ def test_real_fsdp2_plugins_resolve_offload_by_policy_type(offload: bool, expect
     args = ParallelismArguments(tp_size=2)
 
     assert resolve_target_materialization(accelerator, _QUALIFIED_ADAPTER, args) == expected
+
+
+@pytest.mark.parametrize("backend", [DistributedType.DEEPSPEED, DistributedType.FSDP])
+def test_adamw_host_moments_require_a_compatible_backend(backend) -> None:
+    from flow_factory.trainers.multirole.backend import validate_optimizer_backend_plan
+
+    config = AdamWOptimizerArguments(offload_state=True)
+    with pytest.raises(ValueError, match="offload_state"):
+        validate_optimizer_backend_plan(_accelerator(backend), [config])

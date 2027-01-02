@@ -45,7 +45,9 @@ def _snapshot(model, optimizer):
         },
         "state": {
             name: {
-                key: full_value(value).cpu().clone()
+                key: full_value(value.to(parameter.device) if key != "step" else value)
+                .cpu()
+                .clone()
                 for key, value in optimizer.state[parameter].items()
             }
             for name, parameter in parameters.items()
@@ -64,7 +66,7 @@ def _assert_exact(expected, actual):
 
 
 def _worker(rank, store_path, result_dir, options):
-    del options
+    offload = options["offload"]
     os.environ.update(
         FSDP_VERSION="2", FSDP_AUTO_WRAP_POLICY="NO_WRAP", FSDP_CPU_RAM_EFFICIENT_LOADING="false"
     )
@@ -74,7 +76,10 @@ def _worker(rank, store_path, result_dir, options):
         from accelerate import FullyShardedDataParallelPlugin
         from accelerate.parallelism_config import ParallelismConfig
 
+        from flow_factory.optimizer.offloaded_adamw import OffloadedAdamW
         from flow_factory.trainers.loader import Accelerator
+
+        optimizer_type = OffloadedAdamW if offload else torch.optim.AdamW
 
         accelerator = Accelerator(
             mixed_precision="bf16",
@@ -85,7 +90,7 @@ def _worker(rank, store_path, result_dir, options):
         )
         torch.manual_seed(73)
         model = SparseLinear()
-        optimizer = torch.optim.AdamW(model.parameters(), lr=0.03)
+        optimizer = optimizer_type(model.parameters(), lr=0.03)
         model, optimizer = accelerator.prepare(model, optimizer)
         result["runtime"] = runtime_observation(accelerator)
         sparse_dir, dense_dir = Path(result_dir) / "sparse", Path(result_dir) / "dense"
@@ -101,6 +106,12 @@ def _worker(rank, store_path, result_dir, options):
                 loss = model(value, activate_bias).float().square().mean()
             accelerator.backward(loss)
             optimizer.step()
+            if offload:
+                assert optimizer.state
+                for p, state in optimizer.state.items():
+                    for key in ("exp_avg", "exp_avg_sq"):
+                        assert state[key].device.type == "cpu"
+                        assert state[key].placements == p.placements
             optimizer.zero_grad(set_to_none=True)
 
         step(0, False)
@@ -118,7 +129,7 @@ def _worker(rank, store_path, result_dir, options):
             if not warm:
                 accelerator._optimizers.clear()
                 optimizer = accelerator.prepare_optimizer(
-                    torch.optim.AdamW(model.parameters(), lr=0.03)
+                    optimizer_type(model.parameters(), lr=0.03)
                 )
                 assert not optimizer.state
             accelerator.load_state(str(sparse_dir))
@@ -148,6 +159,7 @@ def _worker(rank, store_path, result_dir, options):
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two CUDA ranks")
-def test_cuda_sparse_adamw_fsdp2_resume(tmp_path):
-    results = run_gloo_ranks(_worker, tmp_path, 2, {}, timeout=120)
+@pytest.mark.parametrize("offload", [False, True])
+def test_cuda_sparse_adamw_fsdp2_resume(tmp_path, offload):
+    results = run_gloo_ranks(_worker, tmp_path, 2, {"offload": offload}, timeout=120)
     assert all(result.get("status") == "pass" for result in results), results

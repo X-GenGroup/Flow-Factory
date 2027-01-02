@@ -451,9 +451,9 @@ def test_registered_trainers_declare_parallelism_and_no_ad_hoc_backend_gates(
         ({"tp_size": 2}, "lora", "MULTI_GPU", "TP and CP require FSDP2"),
         ({"cp_size": 2}, "lora", "MULTI_GPU", "TP and CP require FSDP2"),
         ({"ep_size": 2, "target_materialization": "sharded"}, "lora", "FSDP", "replicated target"),
-        ({"ep_size": 2}, "full", "MULTI_GPU", "Trainable MAGI-2 experts require FSDP2"),
-        ({"ep_size": 2}, "lora", "DEEPSPEED", "DDP or FSDP2"),
-        ({"ep_size": 2}, "lora", "FSDP", "DDP or FSDP2"),
+        ({"ep_size": 2}, "full", "NO", "Trainable experts require DDP, FSDP or ZeRO-1/2"),
+        ({"ep_size": 2}, "lora", "DEEPSPEED", "ZeRO stage 1 or 2"),
+        ({"ep_size": 2}, "lora", "FSDP", "active FSDP plugin"),
     ],
 )
 def test_magi2_rejects_incompatible_layout_before_reading_weights(
@@ -518,3 +518,34 @@ def test_full_magi2_expert_plan_rejects_unsafe_layouts(monkeypatch, change, reas
     cls = get_model_adapter_class("magi2")
     with pytest.raises(ValueError, match=reason):
         cls(config, accelerator)
+
+
+@pytest.mark.parametrize(
+    "backend,plugin,reason",
+    [
+        ("DEEPSPEED", SimpleNamespace(zero_stage=3), "ZeRO stage 1 or 2"),
+        (
+            "FSDP",
+            SimpleNamespace(fsdp_version=1, cpu_ram_efficient_loading=True, use_orig_params=True),
+            "cpu_ram_efficient_loading=false",
+        ),
+        (
+            "FSDP",
+            SimpleNamespace(fsdp_version=1, cpu_ram_efficient_loading=False, use_orig_params=False),
+            "use_orig_params=true",
+        ),
+    ],
+)
+def test_magi2_expert_buffers_require_safe_backend_preparation(
+    monkeypatch, backend, plugin, reason
+):
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    data = _minimal_preload_config("sft", "magi2", finetune_type="lora")
+    data["parallelism"] = {"ep_size": 2}
+    state = SimpleNamespace(
+        fsdp_plugin=plugin if backend == "FSDP" else None,
+        deepspeed_plugin=plugin if backend == "DEEPSPEED" else None,
+    )
+    cls = get_model_adapter_class("magi2")
+    with pytest.raises(ValueError, match=reason):
+        cls(Arguments.from_dict(data), SimpleNamespace(distributed_type=backend, state=state))

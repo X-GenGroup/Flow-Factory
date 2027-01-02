@@ -151,6 +151,9 @@ class ModelBundle(nn.Module):
         # DDP synchronizes buffers both during initialization and before each forward.
         if local_experts := set(local_expert_tensors(self)):
             self._ddp_params_and_buffers_to_ignore = local_experts
+            self.has_trainable_experts = any(
+                name in local_experts for name, _ in self.named_parameters()
+            )
 
     def primary_members(self) -> Dict[str, nn.Module]:
         """Return non-auxiliary backbone component members keyed by logical member name."""

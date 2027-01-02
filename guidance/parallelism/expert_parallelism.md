@@ -44,8 +44,11 @@ samples per microbatch and 16 experts per head on each GPU.
   heads, so CP must divide eight. Use the native attention backend.
 - For P > 1 use `target_materialization: replicated`. The MAGI-2 loader slices the routed
   matrices at read time. Dense projections use the framework's normal preparation.
-  EP supports LoRA under DDP or FSDP2. Use FSDP2 for full training or when enabling TP or CP.
-  ZeRO and FSDP1 lack a contract for excluding these local buffers from synchronization.
+  LoRA supports DDP, FSDP2, FSDP1 and DeepSpeed ZeRO stages 1 and 2. FSDP1 requires
+  `fsdp_use_orig_params: true` and `fsdp_cpu_ram_efficient_loading: false`. It
+  synchronizes replicated tensors before wrapping to preserve rank-local buffers.
+  ZeRO-3 partitions model parameters during loading and is unsupported with EP.
+  Use FSDP2 for TP, CP or training-state checkpoints with trainable experts.
 
 ### Weight budget
 
@@ -110,21 +113,23 @@ modality-specific MLPs stay on the source.
 ## Train the full transformer
 
 For `finetune_type: full` with EP, set `target_modules: all` and
-`trainable_parameters_dtype: fp32`. Use FSDP2 with one world-wide EP group,
-`dp_replicate_size: 1`, and `fsdp_cpu_ram_efficient_loading: false`. Every rank
-reads its own expert interval. Smaller groups would replicate expert masters
-without synchronizing their gradients. DDP cannot include these independent
-partitions in its replicated norm and state handling. FSDP1 and ZeRO do not
-provide the FSDP2 mesh used here.
+`trainable_parameters_dtype: fp32`. Use one world-wide EP group and no
+data-parallel replication. Every rank reads its own expert interval.
+Smaller groups would replicate expert masters without synchronizing their
+gradients. Keep `fsdp_cpu_ram_efficient_loading: false` for both FSDP versions.
 
-Each expert matrix becomes a per-head DTensor sharded along expert IDs over
-the prepared mesh. FSDP2 excludes these parameters from its own sharding.
-The optimizer, global gradient clipping and training-state code still see
-global parameters. BF16 grouped matrix products use the local interval only.
-With SP, each TP peer sends distinct rows, so the local expert gradient is
-scaled by TP / world size. Without SP, each TP peer sends a copy and the
-factor is 1 / world size. Both factors account for the trainer's CP loss
-scaling and average over logical data replicas.
+| Backend | Expert gradient and optimizer ownership |
+| --- | --- |
+| FSDP2 | Each head uses a DTensor sharded by expert ID over the prepared mesh. FSDP2 skips a second sharding pass. The optimizer, global gradient clipping and training-state code see global parameters. |
+| DDP | The replica reducer skips local expert parameters. Clipping sums expert squared norms over all ranks and counts replicated dense gradients once. |
+| FSDP1 | Use `FULL_SHARD` or `SHARD_GRAD_OP` with original parameters and no additional ignored modules. The wrapper shards the dense parameters. Clipping sums local squared norms for dense shards and experts. |
+| ZeRO-1 and ZeRO-2 | DeepSpeed manages one local bank of pre-routed experts per rank. Its optimizer uses separate dense and expert groups. Use gradient averaging and reduce-scatter with contiguous gradients. |
+
+BF16 grouped matrix products use the local interval only. With SP each TP
+peer sends distinct rows, so the local expert gradient is scaled by
+TP / world size. Without SP the factor is 1 / world size. These factors
+account for the trainer's CP loss scaling and average over logical data
+replicas. ZeRO applies the average in its own reduction.
 
 With gradient checkpointing enabled, each trainable routed head recomputes
 its local GEMMs and SwiGLU separately during backward. This limits the lifetime
@@ -133,15 +138,25 @@ Budget for the FP32 masters, gradients, AdamW moments and communication.
 For variable token counts, consider `PYTORCH_ALLOC_CONF=expandable_segments:True`
 on supported CUDA builds to reduce allocator fragmentation.
 Set `foreach: false` on each AdamW entry to avoid tensor-list temporaries.
-Unspecified entries retain PyTorch's default. A second trainable variant,
+Unspecified entries retain PyTorch's default. For full training with FSDP2, setting
+`offload_state: true` on **every** AdamW entry moves both FP32 moments to host
+memory between updates and selects single-tensor updates. This saves idle device
+memory at the cost of synchronous transfers. Reserve eight host bytes for every
+local FP32 parameter element with an initialized gradient history, in addition to
+any host snapshots and checkpoint buffers. The first update initializes the
+moments. Always measure at least one later backward pass and optimizer step.
+A second trainable variant,
 reference snapshots or EMA may need substantially more memory and storage.
 
-Use `save_model_only: false` with `fsdp_state_dict_type: SHARDED_STATE_DICT`
+For full training with checkpoints, use FSDP2. Set
+`save_model_only: false` with `fsdp_state_dict_type: SHARDED_STATE_DICT`
 and a shared checkpoint directory. Restore the same topology and transport
 with `resume_type: state`. A model-only export would write the per-head
 training layout instead of the original flattened checkpoint. It is rejected.
-Keep the native base available on every worker. Set `save_freq: 0` for
-short profiling runs without a checkpoint.
+Keep the native base available on every worker. For DDP, FSDP1 and ZeRO
+with trainable experts, set `save_freq: 0` and start from the native
+checkpoint. Those layouts reject training-state save and resume because
+their expert parameters have rank-local names and shapes.
 
 ## Prepare the components and data
 
@@ -296,14 +311,24 @@ torchrun --nnodes=8 --nproc-per-node=8 --node-rank="$NODE_RANK" \
   --epochs 1 --profile --min-updates 3 --output "$NEW_RUN"
 ```
 
+For a restart test with external data, add `--save-state --checkpoint-dir "$SHARED"`
+to the uninterrupted run. Use a shared path for the checkpoint and a fresh
+node-local output path for the records and preprocessing cache. Resume at the
+same topology with `--resume "$SHARED/magi2/checkpoints/checkpoint-1"` and
+`--compare "$NEW_RUN"`. Set the same total epoch count on both runs and allow
+at least one more update after the saved boundary. In the resumed process
+`--min-updates` counts only new updates.
+
 For a whole-model control use `--ep 1 --transport torch`. The harness selects
 checkpoint-backed FSDP2 loading for this control. Each full layer is
 large, so sharded loading also uses the framework's default-stream unshard and
 disables backward prefetch. Budget separately for all-gather buffers. Pass `--full` to measure all
-weights with a world-wide EP group. The harness checks nonzero updates in the
+weights. Keep the precision and optimizer settings identical for EP1 and EP64. The harness checks nonzero updates in the
 router, dense layers and experts of each trainable role. For the native model
 it samples the first 4,096 entries of each local tensor to bound probe memory.
 The small fixture compares all entries, including a fresh-process resume.
+Pass `--full --offload-state` under FSDP2 to profile AdamW with CPU
+moments. Keep moment placement fixed when comparing EP transports.
 
 Choose `offline_dpo` for preference pairs. For `grpo`, `nft` or `refl`, pass
 `--rewards path/to/rewards.yaml` with a top-level `rewards` list and the
@@ -326,3 +351,11 @@ EP64 on identical activations and upstream gradients. It reports the median
 and p95 maximum-rank latency, tokens/s, allocator peaks and relative L2
 errors. These measurements exclude the rest of the transformer, the codecs,
 the optimizer and external allocations such as NVSHMEM.
+
+A separate forward replay reports dispatch, expert compute and combine times
+from CUDA events around the local expert callback. Each time is the largest
+per-rank sum over heads. Different ranks can be slowest in different phases.
+Dispatch and combine include adjacent packing, indexing and reduction work.
+The `routing` record includes the assignment count, padding, per-rank load
+range and maximum divided by mean load. A ratio of one is balanced. Hybrid
+padding counts toward compute load. This replay runs outside the timed loop.

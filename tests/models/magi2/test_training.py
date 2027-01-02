@@ -509,7 +509,7 @@ def test_released_magi2_cpu_step(tmp_path, monkeypatch):
     _offline_epoch(tmp_path, Path(os.environ["MAGI2_CKPT_ROOT"]), "sft", 2, monkeypatch)
 
 
-def _full_worker(rank, rendezvous, base):
+def _full_worker(rank, rendezvous, base, ddp):
     from torch import distributed as dist
     from torch.distributed.device_mesh import init_device_mesh
 
@@ -527,22 +527,36 @@ def _full_worker(rank, rendezvous, base):
         actual = build(ExpertParallel(2))
         actual.checkpoint_experts = True
         for shard in actual.shards:
-            shard.make_trainable(mesh, sequence_degree=1)
-        assert actual.shards[0].W_down.to_local().dtype == torch.float32
-        actual.float()
+            if ddp:
+                shard.make_local_trainable(2)
+            else:
+                shard.make_trainable(mesh, sequence_degree=1)
+        if ddp:
+            from flow_factory.models.model_bundle import ModelBundle
+
+            bundle = torch.nn.parallel.DistributedDataParallel(ModelBundle({"moe": actual.float()}))
+        else:
+            assert actual.shards[0].W_down.to_local().dtype == torch.float32
+            actual.float()
         torch.manual_seed(17 + rank)
         rows = torch.randn(9 + rank, expected.config.split_merge_intermediate_size)
         baseline = expected(rows)
         # Exercise nested recomputation as in an FSDP2-wrapped transformer block.
-        result = torch.utils.checkpoint.checkpoint(actual, rows, use_reentrant=False)
+        result = (
+            bundle("moe", rows)
+            if ddp
+            else torch.utils.checkpoint.checkpoint(actual, rows, use_reentrant=False)
+        )
         torch.testing.assert_close(result, baseline)
         baseline.square().mean().backward()
         result.square().mean().backward()
         for p in expected.parameters():
             dist.all_reduce(p.grad)
             p.grad.div_(2)
-        dist.all_reduce(actual.router.weight.grad)
-        actual.router.weight.grad.div_(2)
+        if not ddp:
+            dist.all_reduce(actual.router.weight.grad)
+            actual.router.weight.grad.div_(2)
+        torch.testing.assert_close(actual.router.weight.grad, expected.router.weight.grad)
 
         def compare(attr):
             for name in ("W_gate_up", "W_down"):
@@ -551,7 +565,13 @@ def _full_worker(rank, rendezvous, base):
                 if attr == "grad":
                     parts = [p.grad for p in parts]
                     full = full.grad
-                gathered = torch.cat([p.full_tensor() for p in parts])
+                if ddp:
+                    local_heads = torch.stack(parts)
+                    peers = [torch.empty_like(local_heads) for _ in range(2)]
+                    dist.all_gather(peers, local_heads)
+                    gathered = torch.cat(peers, dim=1).flatten(0, 1)
+                else:
+                    gathered = torch.cat([p.full_tensor() for p in parts])
                 assert full.abs().max() > 0
                 torch.testing.assert_close(gathered, full, rtol=3e-5, atol=2e-7)
 
@@ -561,10 +581,25 @@ def _full_worker(rank, rendezvous, base):
         from torch.distributed.tensor import DTensor, Replicate
 
         router = actual.router.weight
-        replicated = torch.nn.Parameter(DTensor.from_local(router.detach(), mesh, [Replicate()]))
-        replicated.grad = DTensor.from_local(router.grad, mesh, [Replicate()])
-        observed = torch.nn.utils.clip_grad_norm_([*local, replicated], 1e-4)
-        torch.testing.assert_close(observed.full_tensor(), norm)
+        if ddp:
+            from types import SimpleNamespace
+
+            from flow_factory.trainers.common.gradient_clipping import clip_grad_norm_
+
+            runtime = SimpleNamespace(
+                distributed_type="MULTI_GPU", device=rows.device, unscale_gradients=lambda: None
+            )
+            observed = clip_grad_norm_(runtime, bundle, bundle.parameters(), 1e-4)
+            replicated = router
+            torch.testing.assert_close(observed, norm)
+            torch.testing.assert_close(router.grad, expected.router.weight.grad)
+        else:
+            replicated = torch.nn.Parameter(
+                DTensor.from_local(router.detach(), mesh, [Replicate()])
+            )
+            replicated.grad = DTensor.from_local(router.grad, mesh, [Replicate()])
+            observed = torch.nn.utils.clip_grad_norm_([*local, replicated], 1e-4)
+            torch.testing.assert_close(observed.full_tensor(), norm)
         compare("grad")
         torch.optim.AdamW(expected.parameters(), lr=1e-4).step()
         torch.optim.AdamW([*local, replicated], lr=1e-4).step()
@@ -573,9 +608,10 @@ def _full_worker(rank, rendezvous, base):
         dist.destroy_process_group()
 
 
-def test_full_expert_gradients_clipping_and_update(root):
+@pytest.mark.parametrize("ddp", [False, True], ids=["dtensor", "ddp"])
+def test_full_expert_gradients_clipping_and_update(root, ddp):
     torch.multiprocessing.spawn(
-        _full_worker, args=((root / "gloo").as_uri(), root / "base"), nprocs=2
+        _full_worker, args=((root / "gloo").as_uri(), root / "base", ddp), nprocs=2
     )
 
 
@@ -629,6 +665,66 @@ def test_full_magi2_example(monkeypatch):
     assert args.parallelism_args.ep_backend == "deep_ep_internode"
     with pytest.raises(ValueError, match="save_model_only=false"):
         adapter._save_full_model(None, "unused")
+
+
+@pytest.mark.parametrize("backend", ["MULTI_GPU", "FSDP", "DEEPSPEED"])
+def test_full_local_expert_plan_guards(monkeypatch, backend):
+    """Reject unsafe local expert layouts before reading the native checkpoint."""
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("WORLD_SIZE", "64")
+    root = Path(__file__).resolve().parents[3]
+    args = Arguments.load_from_yaml(str(root / "examples/sft/full/magi2/default.yaml"))
+    plan = args.parallelism_args
+    plan.tp_size, plan.cp_size, plan.dp_shard_size, plan.sequence_parallel = 1, 1, 64, False
+    args.log_args.save_freq = 0
+    adapter = object.__new__(Magi2Adapter)
+    adapter.config = args
+    adapter.model_args = args.model_args
+    adapter.training_args = args.training_args
+    adapter.eval_args = args.eval_args
+    plugin = SimpleNamespace(
+        fsdp_version=1,
+        use_orig_params=True,
+        cpu_ram_efficient_loading=False,
+        ignored_modules=None,
+        sharding_strategy=SimpleNamespace(name="FULL_SHARD"),
+    )
+    state = SimpleNamespace(
+        fsdp_plugin=plugin if backend == "FSDP" else None,
+        deepspeed_plugin=SimpleNamespace(zero_stage=2) if backend == "DEEPSPEED" else None,
+    )
+    adapter.accelerator = SimpleNamespace(distributed_type=backend, num_processes=64, state=state)
+    adapter._validate_plan()
+    args.log_args.save_freq = 1
+    with pytest.raises(ValueError, match="checkpoints with trainable experts require FSDP2"):
+        adapter._validate_plan()
+    args.log_args.save_freq = 0
+    args.model_args.resume_type = "state"
+    with pytest.raises(ValueError, match="checkpoints with trainable experts require FSDP2"):
+        adapter._validate_plan()
+    args.model_args.resume_type = None
+    plan.ep_size = 8
+    with pytest.raises(ValueError, match="world-wide EP"):
+        adapter._validate_plan()
+    plan.ep_size = 64
+    if backend == "DEEPSPEED":
+        for option in ("contiguous_gradients", "reduce_scatter"):
+            state.deepspeed_plugin.deepspeed_config = {"zero_optimization": {option: False}}
+            with pytest.raises(ValueError, match="reduce_scatter and contiguous_gradients"):
+                adapter._validate_plan()
+        state.deepspeed_plugin.zero_stage = 3
+        with pytest.raises(ValueError, match="ZeRO stage 1 or 2"):
+            adapter._validate_plan()
+    if backend == "FSDP":
+        plugin.sharding_strategy.name = "HYBRID_SHARD"
+        with pytest.raises(ValueError, match="FULL_SHARD or SHARD_GRAD_OP"):
+            adapter._validate_plan()
+        plugin.sharding_strategy.name = "SHARD_GRAD_OP"
+        adapter._validate_plan()
+        plugin.use_orig_params = False
+        with pytest.raises(ValueError, match="use_orig_params=true"):
+            adapter._validate_plan()
 
 
 def _full_mesh_worker(rank, rendezvous):
@@ -701,3 +797,42 @@ def test_tdm_training_probe_accumulates_a_complete_trajectory(
     config = _config(tmp_path, _parser().parse_args(args), world=8)
     assert config.training_args.num_inference_steps == expected
     assert config.training_args.gradient_accumulation_steps == expected
+
+
+@pytest.mark.parametrize("algorithm", ["offline_dpo", "tdm"])
+def test_full_probe_offloads_all_role_moments_and_reference(tmp_path, monkeypatch, algorithm):
+    from tests.gpu.test_magi2_training import _config, _parser
+
+    monkeypatch.setenv("WORLD_SIZE", "8")
+    monkeypatch.chdir(Path(__file__).resolve().parents[3])
+    args = [algorithm, "--full", "--offload-state", "--output", str(tmp_path)]
+    config = _config(tmp_path, _parser().parse_args(args), world=8)
+    assert config.training_args.ref_param_device == "cpu"
+    assert len(config.optimizer_args) == (2 if algorithm == "tdm" else 1)
+    assert all(entry.offload_state and entry.foreach is False for entry in config.optimizer_args)
+
+
+def test_native_probe_separates_shared_state_from_local_cache(tmp_path, monkeypatch):
+    from tests.gpu.test_magi2_training import _config, _parser
+
+    monkeypatch.setenv("WORLD_SIZE", "8")
+    monkeypatch.setenv("MAGI2_CKPT_ROOT", str(tmp_path / "base"))
+    monkeypatch.chdir(Path(__file__).resolve().parents[3])
+    local = tmp_path / "local"
+    shared = tmp_path / "shared"
+    args = [
+        "sft",
+        "--native",
+        "--node-local",
+        "--dataset-dir",
+        str(tmp_path),
+        "--output",
+        str(local),
+        "--save-state",
+        "--checkpoint-dir",
+        str(shared),
+    ]
+    config = _config(local, _parser().parse_args(args), world=8)
+    assert Path(config.log_args.save_dir) == shared
+    assert config.log_args.save_freq == 1 and not config.log_args.save_model_only
+    assert Path(config.data_args.cache_dir) == local / "cache"

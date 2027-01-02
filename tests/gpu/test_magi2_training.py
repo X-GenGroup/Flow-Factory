@@ -117,7 +117,7 @@ def _config(root, options, world):
             target_materialization="sharded" if ep == 1 else "replicated",
         ),
     )
-    if backend != "ddp":
+    if backend in ("combo", "fsdp2"):
         conf["parallelism"].update(
             dp_shard_size=dp, tp_size=tp, cp_size=cp, sequence_parallel=tp > 1
         )
@@ -208,10 +208,14 @@ def _config(root, options, world):
     if options.full:
         for optimizer in conf["optimizers"]:
             optimizer["foreach"] = False
+            if options.offload_state:
+                optimizer["offload_state"] = True
+        if options.offload_state:
+            train["ref_param_device"] = "cpu"
     if options.rewards is not None:
         conf["rewards"] = yaml.safe_load(options.rewards.read_text())["rewards"]
     conf["log"].update(
-        save_dir=str(options.output / "runs"),
+        save_dir=str(options.checkpoint_dir or options.output / "runs"),
         save_freq=int(options.save_state),
         run_name="magi2",
         verbose=False,
@@ -234,15 +238,17 @@ def _verify_bank(model, base, ep, transport, options):
             and bank.ep.backend == transport
             and bank.ep.rank == dist.get_rank() % ep
         )
-        # The probe requests FSDP2 checkpointing. Verify the effective
-        # expert policy on prepared modules, including distillation roles.
-        assert bank.checkpoint_experts == options.full
+        # Per-head recomputation is specific to trainable EP shards.
+        assert bank.checkpoint_experts == (options.full and ep > 1)
         count = bank.config.num_experts // ep
         if ep == 1:
             from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
 
             for attr in ("W_gate_up", "W_down"):
                 actual = getattr(bank, attr)
+                assert actual.requires_grad == options.full
+                if options.full and options.resume:
+                    continue
                 shape, offset = compute_local_shape_and_global_offset(
                     actual.shape, actual.device_mesh, actual.placements
                 )
@@ -262,10 +268,17 @@ def _verify_bank(model, base, ep, transport, options):
             actual = getattr(bank.shards[head], attr)
             assert actual.requires_grad == options.full
             if options.full:
-                assert actual.shape[0] == bank.config.num_experts
-                assert all(getattr(p, "dim", None) == 0 for p in actual.placements)
-                actual = actual.to_local()
-                assert actual.dtype == torch.float32
+                if options.layout in ("combo", "fsdp2"):
+                    assert actual.shape[0] == bank.config.num_experts
+                    assert all(getattr(p, "dim", None) == 0 for p in actual.placements)
+                    actual = actual.to_local()
+                else:
+                    assert not hasattr(actual, "placements")
+                if options.layout.startswith("zero"):
+                    assert actual.allreduce is False and actual.group_name == f"ep_size_{ep}"
+                    assert actual.dtype in (torch.bfloat16, torch.float32)
+                else:
+                    assert actual.dtype == torch.float32
             assert actual.shape[0] == count and actual.is_cuda
             if options.full and options.resume:
                 continue
@@ -297,10 +310,22 @@ def _run(trainer, options, config):
         options,
     )
     assert (banks[0].sequence_mesh is not None) == bool(plan.sequence_parallel)
-    expected = "MULTI_GPU" if options.layout == "ddp" else "FSDP"
+    expected = {"ddp": "MULTI_GPU", "zero1": "DEEPSPEED", "zero2": "DEEPSPEED"}.get(
+        options.layout, "FSDP"
+    )
     assert accelerator.distributed_type.value == expected
     if expected == "FSDP":
-        assert accelerator.state.fsdp_plugin.fsdp_version == 2
+        assert accelerator.state.fsdp_plugin.fsdp_version == (1 if options.layout == "fsdp1" else 2)
+    if expected == "DEEPSPEED":
+        assert accelerator.state.deepspeed_plugin.zero_stage == int(options.layout[-1])
+        if options.full:
+            assert trainer.model_bundle.has_moe_layers
+            zero_optimizer = trainer.model_bundle.optimizer
+            assert any(zero_optimizer.is_moe_param_group)
+            for i, expert in enumerate(zero_optimizer.is_moe_param_group):
+                group = zero_optimizer.real_dp_process_group[i]
+                assert dist.get_world_size(group) == (1 if expert else plan.ep_size)
+                assert zero_optimizer.single_partition_of_fp32_groups[i].dtype == torch.float32
     if options.layout == "combo":
         assert model.context_mesh.size() == options.cp and banks[0].sequence_mesh.size() == 2
         assert any(
@@ -324,9 +349,10 @@ def _run(trainer, options, config):
             owned = {id(p) for p in registry.parameters(role)}
             assert owned == {id(p) for p in module.parameters()}
             for name, p in module.named_parameters():
-                group = (
-                    "experts" if ".shards." in name else "router" if ".router." in name else "dense"
-                )
+                if name.endswith((".W_gate_up", ".W_down")):
+                    group = "experts"
+                else:
+                    group = "router" if ".router." in name else "dense"
                 key = f"{role}.{name}"
                 params[key] = p
                 groups[key] = f"{role}.{group}"
@@ -336,7 +362,11 @@ def _run(trainer, options, config):
         if options.native and options.full:
             # Avoid copying the full model into memory for the update probe.
             return {
-                k: p.detach().to_local().flatten()[:4096].float().clone() for k, p in params.items()
+                k: (p.detach().to_local() if hasattr(p, "to_local") else p.detach())
+                .flatten()[:4096]
+                .float()
+                .clone()
+                for k, p in params.items()
             }
         return {k: _local(p) for k, p in params.items()}
 
@@ -376,7 +406,12 @@ def _run(trainer, options, config):
                 k.removeprefix("train/"): float(v)
                 for k, v in data.items()
                 if k.startswith("train/")
-                and ("loss" in k or k.endswith("grad_norm") or "ratio_" in k or "reward" in k)
+                and (
+                    "loss" in k
+                    or k.endswith(("grad_norm", "implicit_accuracy", "_err"))
+                    or "ratio_" in k
+                    or "reward" in k
+                )
             }
             stats.update(reward_stats)
             reward_stats.clear()
@@ -469,6 +504,12 @@ def _run(trainer, options, config):
             ep = ep.intra_node
             assert ep is not None and ep.size == int(os.environ["LOCAL_WORLD_SIZE"])
         assert ep.buffer is not None
+    if options.offload_state:
+        assert trainer.optimizer.state
+        for state in trainer.optimizer.state.values():
+            assert state["exp_avg"].device.type == "cpu"
+            assert state["exp_avg_sq"].device.type == "cpu"
+        checks["moments_on_cpu"] = True
     values = snapshot()
     roles = ["default", "fake"] if options.algorithm in ("dmd2", "tdm") else ["default"]
     deltas = {}
@@ -520,6 +561,9 @@ def _run(trainer, options, config):
         checked_banks=len(banks),
         checks=checks,
         fsdp_version=accelerator.state.fsdp_plugin.fsdp_version if expected == "FSDP" else None,
+        zero_stage=(
+            accelerator.state.deepspeed_plugin.zero_stage if expected == "DEEPSPEED" else None
+        ),
         gradient_norms={k: float(metrics[k]) for k in norms},
         peak_GiB=round(
             max(
@@ -539,6 +583,12 @@ def _run(trainer, options, config):
             frames=options.frames,
             fps=options.fps,
         )
+    if options.check_optimizer:
+        from tests.gpu.magi2_optimizer_reference import check_optimizer
+
+        checks["optimizer_norm_tolerance_fraction"] = check_optimizer(accelerator, options.layout)
+        checks["optimizer_reference_steps"] = 3
+        checks["expert_update_parity"] = True
     (options.output / f"rank-{rank}.json").write_text(json.dumps(result))
     print("RESULT", json.dumps(result), flush=True)
 
@@ -548,7 +598,9 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "algorithm", choices=("sft", "offline_dpo", "grpo", "nft", "refl", "dmd2", "tdm")
     )
-    parser.add_argument("--layout", choices=("ddp", "fsdp2", "combo"), default="combo")
+    parser.add_argument(
+        "--layout", choices=("ddp", "zero1", "zero2", "fsdp1", "fsdp2", "combo"), default="combo"
+    )
     parser.add_argument(
         "--transport",
         choices=("torch", "deep_ep", "deep_ep_hybrid", "deep_ep_internode"),
@@ -591,7 +643,22 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--min-updates", type=int, default=1)
     parser.add_argument("--epochs", type=int, default=1)
     parser.add_argument("--full", action="store_true")
+    parser.add_argument(
+        "--offload-state",
+        action="store_true",
+        help="Use CPU-resident AdamW moments and keep full-parameter reference snapshots on CPU.",
+    )
     parser.add_argument("--save-state", action="store_true")
+    parser.add_argument(
+        "--check-optimizer",
+        action="store_true",
+        help="Compare three clipped FP32 updates with a dense reference after training.",
+    )
+    parser.add_argument(
+        "--checkpoint-dir",
+        type=Path,
+        help="Shared state directory for native datasets when --output is node-local.",
+    )
     parser.add_argument(
         "--check-kernels",
         action="store_true",
@@ -612,11 +679,17 @@ def main():
     rank, local, world = (int(os.environ[k]) for k in ("RANK", "LOCAL_RANK", "WORLD_SIZE"))
     torch.cuda.set_device(local)
     ep = options.ep or world
+    if options.check_optimizer and (
+        not options.full or options.layout not in ("ddp", "fsdp1", "zero1", "zero2")
+    ):
+        parser.error("--check-optimizer requires full training with local expert parameters")
     if options.check_kernels and int(os.environ["LOCAL_WORLD_SIZE"]) != world:
         parser.error("Use --check-kernels on a single node or run the standalone --hybrid oracle.")
     mesh = 2 * options.cp if options.layout == "combo" else 1
     dp = world // mesh
     online = options.algorithm in ("grpo", "nft", "refl")
+    if options.checkpoint_dir and not (options.dataset_dir and options.save_state):
+        parser.error("--checkpoint-dir requires --dataset-dir and --save-state")
     if options.dataset_dir is not None:
         if not options.dataset_dir.is_dir() or not options.native:
             parser.error("Supply a local dataset directory and --native")
@@ -628,13 +701,29 @@ def main():
         parser.error("--rewards requires an online trainer")
     if options.min_updates != 1 and not options.profile:
         parser.error("--min-updates requires --profile")
-    if ep == 1 and (options.layout == "ddp" or options.transport != "torch" or options.full):
-        parser.error("Run the EP1 comparison using FSDP2 LoRA and torch.")
+    if ep == 1 and (options.layout not in ("combo", "fsdp2") or options.transport != "torch"):
+        parser.error("Run the EP1 comparison using FSDP2 and torch.")
     if ep < 1 or world % ep or dp < 2 or world % mesh:
         parser.error("Use at least two data ranks with EP and TP × CP dividing the world.")
+    if options.offload_state and not options.full:
+        parser.error("--offload-state requires --full")
     if options.full:
         os.environ["FSDP_STATE_DICT_TYPE"] = "SHARDED_STATE_DICT"
-    if options.layout != "ddp":
+    if options.layout.startswith("zero"):
+        os.environ.update(
+            ACCELERATE_USE_DEEPSPEED="true", ACCELERATE_DEEPSPEED_ZERO_STAGE=options.layout[-1]
+        )
+    if options.layout == "fsdp1":
+        os.environ.update(
+            ACCELERATE_USE_FSDP="true",
+            FSDP_VERSION="1",
+            FSDP_AUTO_WRAP_POLICY="TRANSFORMER_BASED_WRAP",
+            FSDP_TRANSFORMER_CLS_TO_WRAP="MagiBlock",
+            FSDP_CPU_RAM_EFFICIENT_LOADING="false",
+            FSDP_SYNC_MODULE_STATES="true",
+            FSDP_USE_ORIG_PARAMS="true",
+        )
+    if options.layout in ("combo", "fsdp2"):
         os.environ.update(
             ACCELERATE_USE_FSDP="true",
             FSDP_VERSION="2",
@@ -646,7 +735,11 @@ def main():
         )
 
     options.output = options.output.resolve()
-    root = options.resume.resolve().parents[3] if options.resume else options.output
+    # Generated fixtures live beside the original checkpoint. External inputs
+    # have their own identity and only need a local preprocessing cache.
+    root = options.output
+    if options.resume and options.dataset_dir is None:
+        root = options.resume.resolve().parents[3]
     options.output.mkdir(parents=True, exist_ok=True)
     # The marker follows the last closed input file. Never consume a previous run's marker.
     if not options.resume:
@@ -677,6 +770,10 @@ def main():
             check_kernels(deep_ep=options.transport == "deep_ep")
     finally:
         trainer.cleanup(wait=True)
+    # A rank can fail while peers are still inside a collective. On failure
+    # let torchrun report the original exception and stop the other ranks.
+    if dist.is_initialized():
+        dist.destroy_process_group()
 
 
 if __name__ == "__main__":

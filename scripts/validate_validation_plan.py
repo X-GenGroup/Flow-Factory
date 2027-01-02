@@ -32,7 +32,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 AXES = ("dp_replicate", "dp_shard", "tp", "cp", "ep")
 TOPOLOGY_KEYS = {"nodes", "ranks_per_node", *AXES}
-BACKENDS = {"cpu", "gloo", "nccl", "cuda", "ddp", "zero2", "fsdp2", "tp"}
+BACKENDS = {"cpu", "gloo", "nccl", "cuda", "ddp", "zero1", "zero2", "fsdp1", "fsdp2", "tp"}
 ORACLES = {"assertions", "numerical", "overlap_order", "overlap_timing"}
 
 
@@ -89,17 +89,26 @@ def indexed(items: Any, where: str, *, allow_empty: bool = False) -> dict:
 
 MAGI_EP = "magi2-lora-ep-v1"
 MAGI_FULL_EP = "magi2-full-ep-v1"
+MAGI_LOCAL_EP = "magi2-full-local-ep-v1"
+MAGI_LOCAL_BACKENDS = {"ddp", "fsdp1", "zero1", "zero2"}
 
 
 def validate_magi_ep(case: dict, world: int) -> None:
     """EP partitions the expert bank across physical ranks of the existing mesh."""
     name, topo = case["id"], case["topology"]
     degree = topo["ep"]
-    if case.get("execution_capability") == MAGI_FULL_EP:
+    capability = case["execution_capability"]
+    if capability == MAGI_FULL_EP:
         require(
             case["backend"] == "fsdp2" and topo["dp_replicate"] == 1 and degree == world,
             f"{name}: trainable experts require world-wide FSDP2 EP",
         )
+    if capability == MAGI_LOCAL_EP:
+        require(
+            case["backend"] in MAGI_LOCAL_BACKENDS and degree == world,
+            f"{name}: local expert training requires world-wide EP with DDP, FSDP1 or ZeRO-1/2",
+        )
+    if capability in (MAGI_FULL_EP, MAGI_LOCAL_EP):
         roles = case.get("expert_roles")
         require(
             isinstance(roles, list) and roles in (["base"], ["generator", "fake"]),
@@ -107,9 +116,9 @@ def validate_magi_ep(case: dict, world: int) -> None:
         )
     require(
         case.get("execution_scope", "runtime") == "runtime"
-        and case["backend"] in {"ddp", "fsdp2"}
+        and case["backend"] in (MAGI_LOCAL_BACKENDS | {"fsdp2"})
         and case["qa"] in {"Q2", "Q3"},
-        f"{name}: MAGI-2 EP requires DDP or FSDP2 training",
+        f"{name}: MAGI-2 EP requires distributed model training",
     )
     require(
         degree > 1 and world % degree == 0 and 256 % degree == 0,
@@ -136,6 +145,8 @@ def validate_magi_ep(case: dict, world: int) -> None:
         and (not case["sequence_parallel"] or topo["tp"] > 1),
         f"{name}: SP requires TP",
     )
+    if topo["tp"] > 1:
+        require(case["backend"] == "fsdp2", f"{name}: MAGI-2 TP requires FSDP2")
     if topo["cp"] > 1:
         require(
             case["backend"] == "fsdp2" and topo["dp_replicate"] == 1 and 8 % topo["cp"] == 0,
@@ -166,8 +177,10 @@ def validate_topology(case: dict) -> None:
         f"{name}: topology dimensions must be positive integers",
     )
     world = topo["nodes"] * topo["ranks_per_node"]
-    magi_ep = case.get("execution_capability") in (MAGI_EP, MAGI_FULL_EP)
+    magi_ep = case.get("execution_capability") in (MAGI_EP, MAGI_FULL_EP, MAGI_LOCAL_EP)
     axes = AXES
+    if backend in ("fsdp1", "zero1"):
+        require(magi_ep, f"{name}: {backend} requires a declared MAGI-2 EP capability")
     if magi_ep:
         validate_magi_ep(case, world)
         axes = tuple(axis for axis in AXES if axis != "ep")
@@ -571,12 +584,17 @@ def validate_topology(case: dict) -> None:
             topo["dp_replicate"] >= 2 and topo["dp_shard"] == topo["tp"] == 1,
             f"{name}: DDP requires replicated data ranks and no TP/sharding",
         )
+    if backend == "fsdp1":
+        require(
+            topo["dp_shard"] >= 2 and topo["dp_replicate"] == 1,
+            f"{name}: FSDP1 requires one shard group with at least two ranks",
+        )
     if backend == "fsdp2":
         require(topo["dp_shard"] >= 2, f"{name}: sharded training requires dp_shard >= 2")
-    if backend == "zero2":
+    if backend in ("zero1", "zero2"):
         require(
             topo["dp_replicate"] >= 2 and topo["tp"] == topo["dp_shard"] == 1,
-            f"{name}: ZeRO-2 requires replicated data ranks; TP/model sharding is unsupported",
+            f"{name}: ZeRO-{backend[-1]} requires replicated data ranks. TP/model sharding is unsupported",
         )
     if backend == "tp":
         require(
@@ -686,7 +704,17 @@ def validate_observations(case: dict, result: dict) -> None:
             observed.get("execution_capability") == case["execution_capability"],
             f"{name}: observed execution_capability disagrees with plan",
         )
-    if case.get("execution_capability") == MAGI_FULL_EP:
+    if case.get("execution_capability") == MAGI_LOCAL_EP:
+        error = observed.get("optimizer_norm_tolerance_fraction")
+        require(
+            type(error) in (int, float)
+            and 0 <= error <= 1
+            and type(observed.get("optimizer_reference_steps")) is int
+            and observed["optimizer_reference_steps"] == 3
+            and observed.get("expert_update_parity") is True,
+            f"{name}: missing clipped EP1 optimizer comparison",
+        )
+    if case.get("execution_capability") in (MAGI_FULL_EP, MAGI_LOCAL_EP):
         deltas = observed.get("deltas")
         required = {
             f"{role}.{part}"
@@ -699,7 +727,7 @@ def validate_observations(case: dict, result: dict) -> None:
             and all(type(v) in (int, float) and 0 < v < float("inf") for v in deltas.values()),
             f"{name}: missing or invalid per-role expert, router or dense update",
         )
-    if case.get("execution_capability") in (MAGI_EP, MAGI_FULL_EP):
+    if case.get("execution_capability") in (MAGI_EP, MAGI_FULL_EP, MAGI_LOCAL_EP):
         require(
             observed.get("ep_backend") == case["ep_backend"]
             and observed.get("sequence_parallel") is case["sequence_parallel"]
@@ -774,6 +802,8 @@ def validate_runtime(case: dict, result: dict) -> None:
             "process_group_backend": "nccl",
         },
         "ddp": {"device": "cuda", "distributed_type": "MULTI_GPU"},
+        "zero1": {"device": "cuda", "distributed_type": "DEEPSPEED", "zero_stage": 1},
+        "fsdp1": {"device": "cuda", "distributed_type": "FSDP", "fsdp_version": 1},
         "zero2": {"device": "cuda", "distributed_type": "DEEPSPEED", "zero_stage": 2},
         "fsdp2": {"device": "cuda", "distributed_type": "FSDP", "fsdp_version": 2},
     }[backend]

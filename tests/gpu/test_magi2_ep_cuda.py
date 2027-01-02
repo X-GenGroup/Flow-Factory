@@ -106,6 +106,32 @@ def _check_grouped_gemm() -> None:
         torch.testing.assert_close(lhs, rhs, rtol=0.03, atol=0.015)
 
 
+def _check_routing_profile(ep: ExpertParallel) -> None:
+    """Route all rows to rank zero and verify that the profiler accounts for every slot."""
+    from flow_factory.models.magi2.moe import MultiHeadExperts
+    from tests.distributed.magi2_fixture import tiny_config
+    from tests.gpu.benchmark_magi2_ep import profile_routing
+
+    config = tiny_config().moe_config.model_copy(
+        update=dict(num_experts=ep.size * 2, split_merge_intermediate_size=1024)
+    )
+    layer = MultiHeadExperts(config, ep).cuda().requires_grad_(False)
+    for shard in layer.shards:
+        shard.W_gate_up.zero_()
+        shard.W_down.zero_()
+    layer.router.expert_bias.view(config.num_heads, -1)[:, :2] = 2
+    inputs = torch.randn(5, 1024, device="cuda", dtype=torch.bfloat16)
+    routing = profile_routing(layer, inputs)
+    assert layer.ep is ep
+    assert routing["min_rank_rows"] == routing["padding"] == 0
+    assert (
+        routing["max_rank_rows"]
+        == routing["assignments"]
+        == 5 * ep.size * config.num_heads * config.top_k
+    )
+    assert routing["max_over_mean"] == ep.size
+
+
 def check_kernels(*, deep_ep: bool) -> None:
     """Compare transport and kernel adjoints on the active single-node NCCL world."""
     _check_attention_replay()
@@ -114,6 +140,7 @@ def check_kernels(*, deep_ep: bool) -> None:
         ep = ExpertParallel(dist.get_world_size(), backend)
         for skewed in (False, True):
             _check_dispatch(ep, skewed)
+        _check_routing_profile(ep)
         print(f"rank {ep.rank} {backend} passed", flush=True)
 
 

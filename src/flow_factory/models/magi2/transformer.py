@@ -337,6 +337,9 @@ class MagiTransformer(ModelMixin, ConfigMixin):
 
     def enable_gradient_checkpointing(self, gradient_checkpointing_func=None) -> None:
         self._checkpoint = gradient_checkpointing_func or partial(checkpoint, use_reentrant=False)
+        for module in self.modules():
+            if isinstance(module, MultiHeadExperts) and module.ep.size > 1:
+                module.checkpoint_experts = module.shards[0].W_down.requires_grad
 
     def forward(
         self,

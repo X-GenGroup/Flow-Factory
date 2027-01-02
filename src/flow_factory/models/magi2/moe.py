@@ -96,6 +96,14 @@ def _expert_forward(
     return torch.empty_like(result).index_copy(0, order, result)
 
 
+def _local_weight(weight: torch.Tensor, shard: ExpertShard) -> torch.Tensor:
+    """Use only the local interval, including during a frozen reference pass."""
+    local = weight.to_local() if isinstance(weight, DTensor) else weight
+    if local.requires_grad and shard.gradient_scale != 1:
+        return scale_backward_gradient(local, shard.gradient_scale)
+    return local
+
+
 class HeadRouter(nn.Linear):
     """Run through the module boundary so TP installs the correct local parameter view."""
 
@@ -146,12 +154,8 @@ class MultiHeadExperts(nn.Module):
         if self.ep.size == 1:
             gates, downs = self.W_gate_up.chunk(heads), self.W_down.chunk(heads)
         else:
-            gates = [shard.W_gate_up for shard in self.shards]
-            downs = [shard.W_down for shard in self.shards]
-            if isinstance(gates[0], DTensor):
-                scale = self.shards[0].gradient_scale
-                gates = [scale_backward_gradient(w.to_local(), scale) for w in gates]
-                downs = [scale_backward_gradient(w.to_local(), scale) for w in downs]
+            gates = [_local_weight(shard.W_gate_up, shard) for shard in self.shards]
+            downs = [_local_weight(shard.W_down, shard) for shard in self.shards]
         biases = self.router.expert_bias.chunk(heads)
         outputs = []
         for h, rows in enumerate(x.chunk(heads, dim=-1)):
