@@ -685,3 +685,19 @@ def _full_mesh_worker(rank, rendezvous):
 def test_expert_scale_with_replicated_and_sequence_sharded_tp(tmp_path):
     """Compare expert gradients to a two-sample dense batch across CP and TP."""
     torch.multiprocessing.spawn(_full_mesh_worker, args=((tmp_path / "mesh").as_uri(),), nprocs=8)
+
+
+@pytest.mark.parametrize(("steps", "expected"), [(None, 2), (4, 4)])
+def test_tdm_training_probe_accumulates_a_complete_trajectory(
+    tmp_path, monkeypatch, steps, expected
+):
+    from tests.gpu.test_magi2_training import _config, _parser
+
+    monkeypatch.setenv("WORLD_SIZE", "8")
+    monkeypatch.chdir(Path(__file__).resolve().parents[3])
+    args = ["tdm", "--layout", "combo", "--transport", "torch", "--output", str(tmp_path)]
+    if steps is not None:
+        args.extend(["--denoising-steps", str(steps)])
+    config = _config(tmp_path, _parser().parse_args(args), world=8)
+    assert config.training_args.num_inference_steps == expected
+    assert config.training_args.gradient_accumulation_steps == expected

@@ -145,7 +145,7 @@ def _config(root, options, world):
         resolution=options.resolution,
         num_frames=frames,
         frame_rate=options.fps,
-        num_inference_steps=options.denoising_steps or 3,
+        num_inference_steps=options.denoising_steps or (2 if mode == "tdm" else 3),
         max_epochs=options.epochs,
         seed=17,
     )
@@ -192,9 +192,9 @@ def _config(root, options, world):
             )
             conf["rewards"] = []
             if mode == "tdm":
-                train.update(
-                    num_inference_steps=options.denoising_steps or 2, gradient_accumulation_steps=2
-                )
+                # TDM backpropagates once per boundary. Accumulate one
+                # complete trajectory per optimizer update.
+                train["gradient_accumulation_steps"] = train["num_inference_steps"]
             conf["optimizers"] = [
                 dict(
                     name=role,
@@ -543,7 +543,7 @@ def _run(trainer, options, config):
     print("RESULT", json.dumps(result), flush=True)
 
 
-def main():
+def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "algorithm", choices=("sft", "offline_dpo", "grpo", "nft", "refl", "dmd2", "tdm")
@@ -601,7 +601,14 @@ def main():
     parser.add_argument(
         "--compare", type=Path, help="Directory containing the uninterrupted run's rank files."
     )
+    return parser
+
+
+def main():
+    parser = _parser()
     options = parser.parse_args()
+    if options.denoising_steps is not None and options.denoising_steps < 1:
+        parser.error("--denoising-steps must be positive")
     rank, local, world = (int(os.environ[k]) for k in ("RANK", "LOCAL_RANK", "WORLD_SIZE"))
     torch.cuda.set_device(local)
     ep = options.ep or world

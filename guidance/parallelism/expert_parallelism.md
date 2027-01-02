@@ -309,7 +309,9 @@ Choose `offline_dpo` for preference pairs. For `grpo`, `nft` or `refl`, pass
 `--rewards path/to/rewards.yaml` with a top-level `rewards` list and the
 corresponding media scoring model. Use differentiable PickScore for ReFL.
 Use prompts alone for `dmd2` and `tdm`. For online or distillation runs,
-set `--epochs` and `--denoising-steps` explicitly. Each rank writes a JSON
+set `--epochs` and `--denoising-steps` explicitly. For TDM, the probe sets
+gradient accumulation to the number of denoising steps so that each update
+covers all boundaries of a trajectory. Each rank writes a JSON
 record with synchronized update intervals, losses, pre-clip gradient norms,
 parameter changes, setup peak and per-interval peak allocated and reserved
 CUDA memory. The intervals include acquisition, reward and replay when used.

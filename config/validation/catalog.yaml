@@ -19918,6 +19918,7 @@ cases:
   - dataset/offline_smoke/profiles.py
   - tests/models/magi2/test_training.py
   - tests/distributed/magi2_fixture.py
+  - tests/gpu/test_magi2_training.py
   - examples/sft/lora/magi2/default.yaml
   - examples/sft/lora/magi2/tp_sp_cp_ep.yaml
   - examples/sft/full/magi2/default.yaml
