@@ -21,9 +21,12 @@ from functools import partial
 import torch
 from pydantic import BaseModel, ConfigDict, PositiveInt
 from torch import nn
+from torch.distributed.tensor import DTensor
 from torch.nn import functional as F
+from torch.utils.checkpoint import checkpoint
 
 from ...loading.expert_shards import ExpertShard
+from ..parallelism.collectives import scale_backward_gradient
 from ..parallelism.expert import ExpertParallel
 
 
@@ -54,16 +57,22 @@ def _expert_forward(
 ) -> torch.Tensor:
     """Sort once for two grouped GEMMs and return rows in incoming order."""
     if not x.shape[0]:
+        # Empty destinations still participate in every optimizer update.
+        if gate_up.requires_grad or down.requires_grad:
+            return x + (gate_up.flatten()[0] + down.flatten()[0]).to(x.dtype) * 0
         return x
     order = ids.argsort(stable=True)
     rows = x[order]
     counts = torch.bincount(ids, minlength=len(gate_up))
     if (
         rows.is_cuda
-        and rows.dtype == gate_up.dtype == torch.bfloat16
+        and rows.dtype == torch.bfloat16
         and hasattr(F, "grouped_mm")
         and torch.cuda.get_device_capability(x.device)[0] >= 9
     ):
+        # FSDP does not cast ignored parameters for us. Only cast the local
+        # bank for the grouped GEMMs, preserving its FP32 optimizer state.
+        gate_up, down = gate_up.to(rows.dtype), down.to(rows.dtype)
         offsets = counts.cumsum(0, dtype=torch.int32)
         hidden = F.grouped_mm(rows, gate_up.transpose(1, 2), offs=offsets)
         result = F.grouped_mm(swiglu(hidden), down.transpose(1, 2), offs=offsets)
@@ -106,6 +115,7 @@ class MultiHeadExperts(nn.Module):
             raise ValueError(f"Invalid MoE head width or top_k in {config}")
         width = config.split_merge_intermediate_size // heads
         self.sequence_mesh = None
+        self.checkpoint_experts = False
         self.router = HeadRouter(width, heads * experts, bias=False, dtype=torch.float32)
         self.router.register_buffer(
             "expert_bias", torch.zeros(heads * experts, dtype=torch.float32)
@@ -138,6 +148,10 @@ class MultiHeadExperts(nn.Module):
         else:
             gates = [shard.W_gate_up for shard in self.shards]
             downs = [shard.W_down for shard in self.shards]
+            if isinstance(gates[0], DTensor):
+                scale = self.shards[0].gradient_scale
+                gates = [scale_backward_gradient(w.to_local(), scale) for w in gates]
+                downs = [scale_backward_gradient(w.to_local(), scale) for w in downs]
         biases = self.router.expert_bias.chunk(heads)
         outputs = []
         for h, rows in enumerate(x.chunk(heads, dim=-1)):
@@ -145,5 +159,11 @@ class MultiHeadExperts(nn.Module):
             ids = (scores + biases[h].float()).topk(self.config.top_k, dim=-1).indices
             probs = F.normalize(scores.gather(1, ids), p=1, dim=1) * self.config.route_scale
             compute = partial(_expert_forward, gate_up=gates[h], down=downs[h])
+            if self.checkpoint_experts and torch.is_grad_enabled():
+                # During block recomputation avoid retaining FP32 SwiGLU intermediates
+                # for all heads at once. Only replay local math, never the transport.
+                compute = partial(
+                    checkpoint, compute, use_reentrant=False, preserve_rng_state=False
+                )
             outputs.append(self.ep(rows, ids, probs, self.config.num_experts, compute))
         return torch.cat(outputs, dim=-1)

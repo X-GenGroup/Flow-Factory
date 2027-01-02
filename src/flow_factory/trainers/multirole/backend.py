@@ -112,6 +112,8 @@ def resolve_target_materialization(
         resolved = "replicated"
     else:
         blocker = sharded_target_materialization_blocker(accelerator, adapter_cls)
+        if blocker is None and getattr(parallelism_args, "ep_size", 1) > 1:
+            blocker = "expert parallelism owns rank-local weights and requires replicated target materialization"
         if blocker is None:
             resolved = "sharded"
             if requested is None and getattr(accelerator, "is_main_process", True):

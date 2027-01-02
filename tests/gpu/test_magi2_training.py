@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Run an actual MAGI-2 LoRA update with torchrun. See guidance/parallelism/expert_parallelism.md."""
+"""Run an actual MAGI-2 update with torchrun. See guidance/parallelism/expert_parallelism.md."""
 
 from __future__ import annotations
 
@@ -111,7 +111,11 @@ def _config(root, options, world):
         config_file=None,
         num_processes=world,
         num_machines=int(os.getenv("GROUP_WORLD_SIZE", 1)),
-        parallelism=dict(ep_size=ep, ep_backend=transport, target_materialization="replicated"),
+        parallelism=dict(
+            ep_size=ep,
+            ep_backend=transport,
+            target_materialization="sharded" if ep == 1 else "replicated",
+        ),
     )
     if backend != "ddp":
         conf["parallelism"].update(
@@ -132,6 +136,10 @@ def _config(root, options, world):
         lora_rank=options.lora_rank,
         lora_alpha=2 * options.lora_rank,
     )
+    if options.full:
+        for key in ("lora_rank", "lora_alpha"):
+            conf["model"].pop(key, None)
+        conf["model"].update(finetune_type="full", target_modules="all")
     train = conf["train"]
     train.update(
         resolution=options.resolution,
@@ -171,7 +179,7 @@ def _config(root, options, world):
                 )
             ]
             train.pop("kl_beta")
-            train.update(refl_reward_scale=0.001, refl_reward_target=1.0)
+            train.update(refl_reward_scale=0.001)
         if mode == "nft":
             train.update(nft_beta=0.1)
         if distill:
@@ -197,6 +205,9 @@ def _config(root, options, world):
                 )
                 for role in ("generator", "fake")
             ]
+    if options.full:
+        for optimizer in conf["optimizers"]:
+            optimizer["foreach"] = False
     if options.rewards is not None:
         conf["rewards"] = yaml.safe_load(options.rewards.read_text())["rewards"]
     conf["log"].update(
@@ -212,7 +223,7 @@ def _config(root, options, world):
     return Arguments.from_dict(conf)
 
 
-def _verify_bank(model, base, ep, transport):
+def _verify_bank(model, base, ep, transport, options):
     """Verify actual buffers after preparation against the canonical head-major checkpoint."""
     index = json.loads((base / "model.safetensors.index.json").read_text())["weight_map"]
     banks = [m for m in model.modules() if isinstance(m, MultiHeadExperts)]
@@ -223,7 +234,25 @@ def _verify_bank(model, base, ep, transport):
             and bank.ep.backend == transport
             and bank.ep.rank == dist.get_rank() % ep
         )
+        # The probe requests FSDP2 checkpointing. Verify the effective
+        # expert policy on prepared modules, including distillation roles.
+        assert bank.checkpoint_experts == options.full
         count = bank.config.num_experts // ep
+        if ep == 1:
+            from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
+
+            for attr in ("W_gate_up", "W_down"):
+                actual = getattr(bank, attr)
+                shape, offset = compute_local_shape_and_global_offset(
+                    actual.shape, actual.device_mesh, actual.placements
+                )
+                name = f"block.layers.{layer}.mlp.moe_mlp.{attr}"
+                with safe_open(base / index[name], framework="pt") as f:
+                    expected = f.get_slice(name)[offset[0] : offset[0] + shape[0], :2, :8]
+                torch.testing.assert_close(
+                    actual.to_local()[:, :2, :8].cpu(), expected.to(actual.dtype), rtol=0, atol=0
+                )
+            continue
         assert len(bank.shards) == bank.config.num_heads
         # Check each layer on every rank, rotating the selected head across layers.
         head = layer % len(bank.shards)
@@ -231,10 +260,20 @@ def _verify_bank(model, base, ep, transport):
         for attr in ("W_gate_up", "W_down"):
             name = f"block.layers.{layer}.mlp.moe_mlp.{attr}"
             actual = getattr(bank.shards[head], attr)
-            assert actual.shape[0] == count and actual.is_cuda and not actual.requires_grad
+            assert actual.requires_grad == options.full
+            if options.full:
+                assert actual.shape[0] == bank.config.num_experts
+                assert all(getattr(p, "dim", None) == 0 for p in actual.placements)
+                actual = actual.to_local()
+                assert actual.dtype == torch.float32
+            assert actual.shape[0] == count and actual.is_cuda
+            if options.full and options.resume:
+                continue
             with safe_open(base / index[name], framework="pt") as f:
                 expected = f.get_slice(name)[start : start + count, :2, :8]
-            torch.testing.assert_close(actual[:, :2, :8].cpu(), expected, rtol=0, atol=0)
+            torch.testing.assert_close(
+                actual[:, :2, :8].cpu(), expected.to(actual.dtype), rtol=0, atol=0
+            )
     return banks
 
 
@@ -247,10 +286,15 @@ def _run(trainer, options, config):
     accelerator = trainer.accelerator
     rank = dist.get_rank()
     plan = config.parallelism_args
-    modules = trainer.adapter.component_variant_registry.bundle_members()
+    registry = trainer.adapter.component_variant_registry
+    modules = registry.bundle_members()
     model = modules["transformer"]
     banks = _verify_bank(
-        model, Path(config.model_args.model_name_or_path) / "base", plan.ep_size, plan.ep_backend
+        model,
+        Path(config.model_args.model_name_or_path) / "base",
+        plan.ep_size,
+        plan.ep_backend,
+        options,
     )
     assert (banks[0].sequence_mesh is not None) == bool(plan.sequence_parallel)
     expected = "MULTI_GPU" if options.layout == "ddp" else "FSDP"
@@ -264,8 +308,39 @@ def _run(trainer, options, config):
             for name, param in model.named_parameters()
         )
     params = {name: p for name, p in model.named_parameters() if ".lora_" in name}
+    if options.full:
+        assert not params
+        groups = {}
+        for role in registry.variant_names:
+            module = modules[registry.resolve_route(role, "transformer")]
+            if module is not model:
+                _verify_bank(
+                    module,
+                    Path(config.model_args.model_name_or_path) / "base",
+                    plan.ep_size,
+                    plan.ep_backend,
+                    options,
+                )
+            owned = {id(p) for p in registry.parameters(role)}
+            assert owned == {id(p) for p in module.parameters()}
+            for name, p in module.named_parameters():
+                group = (
+                    "experts" if ".shards." in name else "router" if ".router." in name else "dense"
+                )
+                key = f"{role}.{name}"
+                params[key] = p
+                groups[key] = f"{role}.{group}"
     assert params
-    initial = {k: _local(p) for k, p in params.items()}
+
+    def snapshot():
+        if options.native and options.full:
+            # Avoid copying the full model into memory for the update probe.
+            return {
+                k: p.detach().to_local().flatten()[:4096].float().clone() for k, p in params.items()
+            }
+        return {k: _local(p) for k, p in params.items()}
+
+    initial = snapshot()
     metrics = {}
     log_data = trainer.log_data
     updates = []
@@ -394,18 +469,24 @@ def _run(trainer, options, config):
             ep = ep.intra_node
             assert ep is not None and ep.size == int(os.environ["LOCAL_WORLD_SIZE"])
         assert ep.buffer is not None
-    values = {k: _local(p) for k, p in params.items()}
+    values = snapshot()
     roles = ["default", "fake"] if options.algorithm in ("dmd2", "tdm") else ["default"]
     deltas = {}
     norms = ["fake_grad_norm", "generator_grad_norm"] if len(roles) > 1 else ["grad_norm"]
     for key in norms:
         value = float(metrics[key])
         assert 0 < value < float("inf"), (key, value)
+    if options.full:
+        roles = [
+            f"{role}.{group}"
+            for role in registry.variant_names
+            for group in ("experts", "router", "dense")
+        ]
     for role in roles:
         changes = [
             (values[k] - initial[k]).abs().max()
             for k in params
-            if f".{role}." in k and values[k].numel()
+            if (groups[k] == role if options.full else f".{role}." in k) and values[k].numel()
         ]
         # Some LoRA dimensions can be smaller than the FSDP shard group.
         delta = (
@@ -426,6 +507,7 @@ def _run(trainer, options, config):
         rank=rank,
         mode=options.algorithm,
         case="native" if options.native else "tiny",
+        tuning="full" if options.full else "lora",
         backend=expected,
         world=dist.get_world_size(),
         ep=plan.ep_size,
@@ -508,6 +590,7 @@ def main():
     )
     parser.add_argument("--min-updates", type=int, default=1)
     parser.add_argument("--epochs", type=int, default=1)
+    parser.add_argument("--full", action="store_true")
     parser.add_argument("--save-state", action="store_true")
     parser.add_argument(
         "--check-kernels",
@@ -538,8 +621,12 @@ def main():
         parser.error("--rewards requires an online trainer")
     if options.min_updates != 1 and not options.profile:
         parser.error("--min-updates requires --profile")
-    if ep < 2 or world % ep or dp < 2 or world % mesh:
+    if ep == 1 and (options.layout == "ddp" or options.transport != "torch" or options.full):
+        parser.error("Run the EP1 comparison using FSDP2 LoRA and torch.")
+    if ep < 1 or world % ep or dp < 2 or world % mesh:
         parser.error("Use at least two data ranks with EP and TP × CP dividing the world.")
+    if options.full:
+        os.environ["FSDP_STATE_DICT_TYPE"] = "SHARDED_STATE_DICT"
     if options.layout != "ddp":
         os.environ.update(
             ACCELERATE_USE_FSDP="true",

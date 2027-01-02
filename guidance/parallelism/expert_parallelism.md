@@ -6,15 +6,17 @@ base denoiser on a text prompt and a joint video/audio target. Start with
 [offline DPO](../../examples/offline_dpo/lora/magi2/default.yaml) and
 [GRPO](../../examples/grpo/lora/magi2/default.yaml).
 The [combined SFT configuration](../../examples/sft/lora/magi2/tp_sp_cp_ep.yaml)
-enables FSDP2, TP, SP, CP and EP together. The examples start with two eight-GPU nodes.
+enables FSDP2, TP, SP, CP and EP together. The LoRA examples start with two eight-GPU nodes.
+The [full SFT example](../../examples/sft/full/magi2/default.yaml) uses eight nodes and
+a [sharded FSDP2 checkpoint policy](../../config/accelerate_configs/fsdp2_sharded.yaml).
 Size the job for the actual sequence lengths, reward model and hardware.
 
 ## Choose a layout
 
 | Setting | Ownership and training scope |
 |---|---|
-| `ep_size: 1`, `ep_backend: torch` | Every rank owns every expert. LoRA and full tuning use the ordinary parameter and checkpoint paths. Full tuning includes the router and expert matrices. |
-| `ep_size: P` with P > 1 | Each rank holds 1/P of the routed weights in each head. Use LoRA on replicated projections. Routed matrices stay frozen and reload from the same base. |
+| `ep_size: 1`, `ep_backend: torch` | All experts participate locally. FSDP2 can load them directly into their prepared shards with `target_materialization: sharded`. This still requires all-gathering each layer. |
+| `ep_size: P` with P > 1 | Each rank holds 1/P of every head. LoRA updates the projections and keeps the routed matrices frozen. Full training updates the experts, router and dense weights under the conditions below. |
 | `ep_backend: torch` | PyTorch collectives use the process group's backend. Use Gloo for CPU controls or NCCL on CUDA. |
 | `ep_backend: deep_ep` | Optional [DeepEP](https://github.com/deepseek-ai/DeepEP) normal-mode `Buffer` transport for node-local groups. Requires CUDA, NCCL and BF16 activations. |
 | `ep_backend: deep_ep_internode` | Native DeepEP normal mode over RDMA. Requires a compatible NVSHMEM installation and complete eight-GPU nodes in contiguous, node-major order. |
@@ -40,9 +42,9 @@ samples per microbatch and 16 experts per head on each GPU.
   for heads and removes padding before attention. The attention sink, grouped
   query layout and rotary positions follow those heads. The native base has eight KV
   heads, so CP must divide eight. Use the native attention backend.
-- Keep `target_materialization: replicated`. The MAGI-2 loader slices the routed
+- For P > 1 use `target_materialization: replicated`. The MAGI-2 loader slices the routed
   matrices at read time. Dense projections use the framework's normal preparation.
-  EP supports LoRA under DDP or FSDP2. Use FSDP2 when enabling TP or CP.
+  EP supports LoRA under DDP or FSDP2. Use FSDP2 for full training or when enabling TP or CP.
   ZeRO and FSDP1 lack a contract for excluding these local buffers from synchronization.
 
 ### Weight budget
@@ -100,15 +102,46 @@ modality-specific MLPs stay on the source.
    transport transfers one activation per assignment across nodes. Measure the
    traffic for your routing distribution.
 6. Token gradients are summed through the inverse permutation. DDP averages the
-   replicated trainable gradients once. Each rank's immutable expert buffers move
+   replicated trainable gradients once. Under LoRA each rank's expert buffers move
    with the model and stay outside replica broadcasts, master casts, optimizer and
    LoRA files. Training-state identity records the enabled EP size and transport.
    Keep the original native base available when reloading a LoRA checkpoint.
 
-Training routed weights under EP would also require an expert replica group for each
-owner across data groups, correct normalization over source samples, global clipping
-without counting duplicates, and per-owner optimizer, EMA, reference and checkpoint
-state. A rank-zero dense export would omit experts. This combination is rejected.
+## Train the full transformer
+
+For `finetune_type: full` with EP, set `target_modules: all` and
+`trainable_parameters_dtype: fp32`. Use FSDP2 with one world-wide EP group,
+`dp_replicate_size: 1`, and `fsdp_cpu_ram_efficient_loading: false`. Every rank
+reads its own expert interval. Smaller groups would replicate expert masters
+without synchronizing their gradients. DDP cannot include these independent
+partitions in its replicated norm and state handling. FSDP1 and ZeRO do not
+provide the FSDP2 mesh used here.
+
+Each expert matrix becomes a per-head DTensor sharded along expert IDs over
+the prepared mesh. FSDP2 excludes these parameters from its own sharding.
+The optimizer, global gradient clipping and training-state code still see
+global parameters. BF16 grouped matrix products use the local interval only.
+With SP, each TP peer sends distinct rows, so the local expert gradient is
+scaled by TP / world size. Without SP, each TP peer sends a copy and the
+factor is 1 / world size. Both factors account for the trainer's CP loss
+scaling and average over logical data replicas.
+
+With gradient checkpointing enabled, each trainable routed head recomputes
+its local GEMMs and SwiGLU separately during backward. This limits the lifetime
+of FP32 intermediates without duplicating the dispatch inside that checkpoint.
+Budget for the FP32 masters, gradients, AdamW moments and communication.
+For variable token counts, consider `PYTORCH_ALLOC_CONF=expandable_segments:True`
+on supported CUDA builds to reduce allocator fragmentation.
+Set `foreach: false` on each AdamW entry to avoid tensor-list temporaries.
+Unspecified entries retain PyTorch's default. A second trainable variant,
+reference snapshots or EMA may need substantially more memory and storage.
+
+Use `save_model_only: false` with `fsdp_state_dict_type: SHARDED_STATE_DICT`
+and a shared checkpoint directory. Restore the same topology and transport
+with `resume_type: state`. A model-only export would write the per-head
+training layout instead of the original flattened checkpoint. It is rejected.
+Keep the native base available on every worker. Set `save_freq: 0` for
+short profiling runs without a checkpoint.
 
 ## Prepare the components and data
 
@@ -262,6 +295,15 @@ torchrun --nnodes=8 --nproc-per-node=8 --node-rank="$NODE_RANK" \
   --dataset-dir "$DATASET" --resolution 512 896 --frames 25 --fps 12.5 \
   --epochs 1 --profile --min-updates 3 --output "$NEW_RUN"
 ```
+
+For a whole-model control use `--ep 1 --transport torch`. The harness selects
+checkpoint-backed FSDP2 loading for this control. Each full layer is
+large, so sharded loading also uses the framework's default-stream unshard and
+disables backward prefetch. Budget separately for all-gather buffers. Pass `--full` to measure all
+weights with a world-wide EP group. The harness checks nonzero updates in the
+router, dense layers and experts of each trainable role. For the native model
+it samples the first 4,096 entries of each local tensor to bound probe memory.
+The small fixture compares all entries, including a fresh-process resume.
 
 Choose `offline_dpo` for preference pairs. For `grpo`, `nft` or `refl`, pass
 `--rewards path/to/rewards.yaml` with a top-level `rewards` list and the

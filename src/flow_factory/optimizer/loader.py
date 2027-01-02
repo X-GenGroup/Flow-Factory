@@ -68,7 +68,7 @@ def _adamw_group(
     eps: float,
 ) -> Dict[str, Any]:
     """Build one AdamW parameter group tagged with the variant it belongs to."""
-    return {
+    group = {
         "params": list(parameters),
         "role_name": config.name,
         "lr": config.learning_rate,
@@ -76,6 +76,9 @@ def _adamw_group(
         "weight_decay": config.weight_decay,
         "eps": eps,
     }
+    if isinstance(config, AdamWOptimizerArguments) and config.foreach is not None:
+        group["foreach"] = config.foreach
+    return group
 
 
 def build_optimizer(

@@ -23,18 +23,21 @@ from pathlib import Path
 import torch
 from safetensors import safe_open
 
+from ...loading.checkpoint_slices import CheckpointParameter, CheckpointSlices, SliceReader
 from ..parallelism.expert import ExpertParallel
 from .transformer import MagiConfig, MagiTransformer
 
 
 def load_transformer(
-    base: Path, ep: ExpertParallel, *, metadata_only: bool = False
+    base: Path, ep: ExpertParallel, *, metadata_only: bool = False, checkpoint_backed: bool = False
 ) -> MagiTransformer:
     """Check every source shape and dtype before mapping replicated or local weights.
 
     A native expert tensor flattens (head, expert). Each rank takes the same
     expert interval from *every* head, never a contiguous chunk of heads.
     """
+    if checkpoint_backed and ep.size > 1:
+        raise ValueError("Checkpoint-backed dense loading requires ep_size=1")
     arch = MagiConfig.model_validate_json((base / "config.json").read_text())
     with torch.device("meta"):
         model = MagiTransformer(arch, ep)
@@ -72,6 +75,17 @@ def load_transformer(
                         f"{key} expected {shape} {dtype}, got {source.get_shape()} {source.get_dtype()} in {path}"
                     )
     if metadata_only:
+        return model
+
+    if checkpoint_backed:
+        slices = CheckpointSlices(base, basename="model")
+        for name, parameter in list(model.named_parameters()):
+            owner, _, attr = name.rpartition(".")
+            reader = SliceReader(slices, name, parameter.dtype)
+            setattr(model.get_submodule(owner), attr, CheckpointParameter(parameter.shape, reader))
+        for name, _ in list(model.named_buffers()):
+            owner, _, attr = name.rpartition(".")
+            setattr(model.get_submodule(owner), attr, slices.read_full(name))
         return model
 
     for path, keys in files.items():

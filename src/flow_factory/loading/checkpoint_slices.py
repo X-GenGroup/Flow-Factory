@@ -53,14 +53,17 @@ class CheckpointSlices:
         folder: Component directory holding a single safetensors file or a
             sharded index.
         variant: Optional Diffusers weight variant, for example ``"fp16"``.
+        basename: Filename stem used by the checkpoint producer.
 
     Raises:
         FileNotFoundError: If the folder holds no safetensors weights for the variant.
     """
 
-    def __init__(self, folder: Union[str, Path], variant: Optional[str] = None) -> None:
+    def __init__(
+        self, folder: Union[str, Path], variant: Optional[str] = None, *, basename: str = _WEIGHTS
+    ) -> None:
         self.folder = Path(folder)
-        stem = _WEIGHTS if variant is None else f"{_WEIGHTS}.{variant}"
+        stem = basename if variant is None else f"{basename}.{variant}"
         index = self.folder / f"{stem}.safetensors.index.json"
         single = self.folder / f"{stem}.safetensors"
         if index.is_file():

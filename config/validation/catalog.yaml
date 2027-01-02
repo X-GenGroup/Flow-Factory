@@ -19893,7 +19893,8 @@ cases:
 - id: magi2-adapter
   covers: [magi2.adapter]
   facets: [model_adapter, trajectory, loading]
-  owners: [src/flow_factory/models/magi2/**, dataset/offline_smoke/profiles.py, examples/*/lora/magi2/*.yaml]
+  owners: [src/flow_factory/models/magi2/**, dataset/offline_smoke/profiles.py, examples/*/*/magi2/*.yaml,
+           config/accelerate_configs/fsdp2_sharded.yaml]
   command:
   - python3
   - -m
@@ -19902,7 +19903,7 @@ cases:
   - tests/dataset/test_offline_smoke_profiles.py
   - tests/models/magi2/test_training.py
   - -k
-  - not native_checkpoint_headers and not released and not ep_magi2_matches_unsharded_lora_with_checkpointing
+  - not native_checkpoint_headers and not released and not ep_magi2_matches_unsharded_lora_with_checkpointing and not full_expert_gradients and not expert_scale_with_replicated
   fixture: Generated MAGI-2 checkpoint and media codecs, with native profile and example parsing.
   fixture_kind: model_structure
   qa: Q0
@@ -19919,6 +19920,8 @@ cases:
   - tests/distributed/magi2_fixture.py
   - examples/sft/lora/magi2/default.yaml
   - examples/sft/lora/magi2/tp_sp_cp_ep.yaml
+  - examples/sft/full/magi2/default.yaml
+  - config/accelerate_configs/fsdp2_sharded.yaml
   - examples/offline_dpo/lora/magi2/default.yaml
   - examples/grpo/lora/magi2/default.yaml
   cost_seconds: 15
@@ -19939,7 +19942,9 @@ cases:
   - -q
   - tests/distributed/test_expert_parallel.py
   - tests/models/magi2/test_training.py::test_ep_magi2_matches_unsharded_lora_with_checkpointing
-  fixture: CPU controller spawning two and four Gloo workers with a generated checkpoint.
+  - tests/models/magi2/test_training.py::test_full_expert_gradients_clipping_and_update
+  - tests/models/magi2/test_training.py::test_expert_scale_with_replicated_and_sequence_sharded_tp
+  fixture: CPU controller spawning two, four and eight Gloo workers with a generated checkpoint.
   fixture_kind: model_structure
   qa: Q0
   backend: cpu
@@ -19996,4 +20001,72 @@ cases:
     gpus: 8
     packages: [torch, accelerate, diffusers, transformers, peft, numpy, Pillow, av, safetensors, deep_ep]
     environment: {OMP_NUM_THREADS: '1', MKL_NUM_THREADS: '1', TOKENIZERS_PARALLELISM: 'false'}
+    model_paths: []
+- id: magi2-full-prepared
+  covers: [magi2.full_prepared]
+  facets: [distributed, loading, model_runtime]
+  owners: [src/flow_factory/models/magi2/**, src/flow_factory/models/parallelism/expert.py,
+           src/flow_factory/models/parallelism/deep_ep.py, src/flow_factory/loading/expert_shards.py]
+  command:
+  - python3
+  - -m
+  - torch.distributed.run
+  - --standalone
+  - --nproc-per-node=8
+  - tests/gpu/test_magi2_training.py
+  - sft
+  - --layout
+  - combo
+  - --transport
+  - deep_ep
+  - --full
+  - --epochs
+  - "2"
+  - --profile
+  - --min-updates=2
+  - --output
+  - .scratch/validation/magi2-full-sft
+  fixture: Two full MAGI-2 SFT updates with fixture codecs on eight ranks.
+  fixture_kind: model_structure
+  qa: Q2
+  backend: fsdp2
+  execution_capability: magi2-full-ep-v1
+  expert_roles: [base]
+  ep_backend: deep_ep
+  sequence_parallel: true
+  topology: {nodes: 1, ranks_per_node: 8, dp_replicate: 1, dp_shard: 2, tp: 2, cp: 2, ep: 8}
+  oracle:
+    kind: numerical
+    description: Check DTensor expert ownership, gradient norms, and changes in router, dense and routed weights.
+    reward: none
+  artifacts: [tests/gpu/test_magi2_training.py, tests/distributed/magi2_fixture.py,
+              examples/sft/lora/magi2/default.yaml, examples/sft/full/magi2/default.yaml,
+              config/accelerate_configs/fsdp2_sharded.yaml]
+  cost_seconds: 75
+  resources:
+    gpus: 8
+    packages: [torch, accelerate, diffusers, transformers, peft, numpy, Pillow, av, safetensors, deep_ep]
+    environment: {OMP_NUM_THREADS: '1', MKL_NUM_THREADS: '1', TOKENIZERS_PARALLELISM: 'false'}
+    model_paths: []
+
+- id: optimizer-arguments
+  covers: [optimizer.arguments]
+  facets: [optimizer]
+  owners: [src/flow_factory/hparams/optimizer_args/**, src/flow_factory/optimizer/loader.py]
+  command: [python3, -m, pytest, -q, tests/hparams/test_optimizer_args.py]
+  fixture: Small CPU tensors and per-role optimizer configurations.
+  fixture_kind: model_structure
+  qa: Q0
+  backend: cpu
+  topology: {nodes: 1, ranks_per_node: 1, dp_replicate: 1, dp_shard: 1, tp: 1, cp: 1, ep: 1}
+  oracle:
+    kind: assertions
+    description: Check optimizer parsing, per-role foreach selection, updates and state restoration.
+    reward: none
+  artifacts: [tests/hparams/test_optimizer_args.py]
+  cost_seconds: 10
+  resources:
+    gpus: 0
+    packages: [pytest, torch, accelerate, diffusers, transformers, peft]
+    environment: {CUDA_VISIBLE_DEVICES: '-1', OMP_NUM_THREADS: '1', MKL_NUM_THREADS: '1'}
     model_paths: []

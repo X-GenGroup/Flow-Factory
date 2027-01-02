@@ -1319,3 +1319,43 @@ def test_magi_ep_overlays_existing_ranks_and_requires_observed_ownership(plan, t
     case["backend"] = "ddp"
     with pytest.raises(ValueError, match="requires FSDP2"):
         validator.validate_plan(plan)
+
+
+def test_full_magi_ep_requires_updates_in_every_role(plan):
+    case = plan["cases"][0]
+    case.update(
+        backend="fsdp2",
+        qa="Q2",
+        execution_capability="magi2-full-ep-v1",
+        ep_backend="torch",
+        expert_roles=["generator", "fake"],
+        sequence_parallel=True,
+    )
+    case["topology"].update(ranks_per_node=8, dp_shard=2, tp=2, cp=2, ep=8)
+    case["oracle"].update(kind="numerical")
+    actual = results(plan)
+    observed = actual["cases"][0]["observations"]
+    changes = {
+        f"{role}.{kind}": 0.1
+        for role in case["expert_roles"]
+        for kind in ("experts", "router", "dense")
+    }
+    observed.update(
+        execution_capability=case["execution_capability"],
+        ep_backend="torch",
+        ep_size=8,
+        sequence_parallel=True,
+        expert_ownership=True,
+        optimizer_update=True,
+        elementwise_comparison=True,
+        nonzero_gradients=True,
+        deltas=changes,
+    )
+    assert check(plan, actual)["status"] == "pass"
+    for bad in [0.0, float("inf"), True]:
+        changes["fake.experts"] = bad
+        with pytest.raises(ValueError, match="per-role"):
+            check(plan, actual)
+    case["topology"]["ep"] = 4
+    with pytest.raises(ValueError, match="world-wide"):
+        validator.validate_plan(plan)

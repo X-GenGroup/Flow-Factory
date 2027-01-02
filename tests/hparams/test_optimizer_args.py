@@ -245,3 +245,14 @@ def test_the_flat_clip_norm_still_feeds_the_synthesized_entry() -> None:
 
     assert config.optimizer_args[0].max_grad_norm == 0.25
     assert config.training_args.max_grad_norm == 0.25
+
+
+def test_adamw_foreach_is_per_role_and_defaults_to_torch_policy() -> None:
+    configs = MultiOptimizerArguments.from_dict(
+        [{"name": "generator", "foreach": False}, {"name": "fake"}]
+    )
+    params = {name: [torch.nn.Parameter(torch.ones(2))] for name in ("generator", "fake")}
+    optimizer = build_optimizer(configs, params)
+    assert [g["foreach"] for g in optimizer.param_groups] == [False, None]
+    with pytest.raises(ValueError, match="foreach"):
+        MultiOptimizerArguments.from_dict([{"name": "default", "foreach": "false"}])

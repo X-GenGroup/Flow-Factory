@@ -12,24 +12,45 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Frozen expert partitions loaded independently from the base checkpoint."""
+"""Local expert partitions loaded independently from the base checkpoint."""
 
 from collections.abc import Iterator
 
+import torch
 from torch import nn
+from torch.distributed.device_mesh import DeviceMesh
+from torch.distributed.tensor import DTensor, Shard
 
 
 class ExpertShard(nn.Module):
-    """Own local, immutable expert buffers that must follow module movement.
+    """Own the local expert matrices of one head.
 
-    These non-persistent buffers are restored from the pretrained checkpoint,
-    independently on each rank. They are never replica initialization sources.
+    Frozen matrices are non-persistent buffers. Full training uses one DTensor
+    per matrix with a global expert axis and no further FSDP all-gather.
     """
 
+    def make_trainable(self, mesh: DeviceMesh, *, sequence_degree: int) -> None:
+        """Expose the already partitioned slices as global optimizer parameters."""
+        # The gathered output loss is scaled by CP. SP sends each row only
+        # once across TP, ordinary TP sends the same rows from every peer.
+        # EP sums all source gradients, so divide out the remaining replicas.
+        self.gradient_scale = sequence_degree / mesh.size()
+        for name, value in list(self.named_buffers(recurse=False)):
+            delattr(self, name)
+            # Set the master dtype before wrapping. Changing DTensor.data later
+            # can leave local storage and optimizer moments in the old dtype.
+            weight = DTensor.from_local(
+                value.float(), mesh, [Shard(0)] * mesh.ndim, run_check=False
+            )
+            self.register_parameter(name, nn.Parameter(weight))
 
-def local_expert_buffers(root: nn.Module) -> Iterator[str]:
-    """Find shard buffers by their prepared names, including any PEFT or role prefixes."""
+
+def local_expert_tensors(root: nn.Module) -> Iterator[str]:
+    """Names to skip during replica initialization, including PEFT or role prefixes."""
     for prefix, module in root.named_modules():
         if isinstance(module, ExpertShard):
-            for name, _ in module.named_buffers(recurse=False):
+            for name, _ in (
+                *module.named_buffers(recurse=False),
+                *module.named_parameters(recurse=False),
+            ):
                 yield f"{prefix}.{name}" if prefix else name

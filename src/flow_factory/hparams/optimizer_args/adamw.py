@@ -27,15 +27,21 @@ class AdamWOptimizerArguments(OptimizerArguments):
     Attributes:
         betas: Exponential decay rates for the first and second moment estimates.
         eps: Term added to the denominator for numerical stability.
+        foreach: Select the PyTorch tensor-list implementation. Set to False
+            to reduce transient storage for large optimizer groups. Leave unset
+            to retain PyTorch's device-dependent default.
     """
 
     optimizer: str = "adamw"
     betas: Tuple[float, float] = (0.9, 0.999)
     eps: float = 1e-8
+    foreach: bool | None = None
 
     def __post_init__(self) -> None:
         """Validate the AdamW moment parameters."""
         super().__post_init__()
+        if self.foreach is not None and not isinstance(self.foreach, bool):
+            raise ValueError(f"Expected a boolean foreach for {self.name!r}, got {self.foreach!r}")
         if len(tuple(self.betas)) != 2:
             raise ValueError(
                 f"expected two betas for optimizer {self.name!r}, received {self.betas!r}"

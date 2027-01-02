@@ -88,12 +88,23 @@ def indexed(items: Any, where: str, *, allow_empty: bool = False) -> dict:
 
 
 MAGI_EP = "magi2-lora-ep-v1"
+MAGI_FULL_EP = "magi2-full-ep-v1"
 
 
 def validate_magi_ep(case: dict, world: int) -> None:
     """EP partitions the expert bank across physical ranks of the existing mesh."""
     name, topo = case["id"], case["topology"]
     degree = topo["ep"]
+    if case.get("execution_capability") == MAGI_FULL_EP:
+        require(
+            case["backend"] == "fsdp2" and topo["dp_replicate"] == 1 and degree == world,
+            f"{name}: trainable experts require world-wide FSDP2 EP",
+        )
+        roles = case.get("expert_roles")
+        require(
+            isinstance(roles, list) and roles in (["base"], ["generator", "fake"]),
+            f"{name}: expected declared expert roles",
+        )
     require(
         case.get("execution_scope", "runtime") == "runtime"
         and case["backend"] in {"ddp", "fsdp2"}
@@ -155,7 +166,7 @@ def validate_topology(case: dict) -> None:
         f"{name}: topology dimensions must be positive integers",
     )
     world = topo["nodes"] * topo["ranks_per_node"]
-    magi_ep = case.get("execution_capability") == MAGI_EP
+    magi_ep = case.get("execution_capability") in (MAGI_EP, MAGI_FULL_EP)
     axes = AXES
     if magi_ep:
         validate_magi_ep(case, world)
@@ -675,7 +686,20 @@ def validate_observations(case: dict, result: dict) -> None:
             observed.get("execution_capability") == case["execution_capability"],
             f"{name}: observed execution_capability disagrees with plan",
         )
-    if case.get("execution_capability") == MAGI_EP:
+    if case.get("execution_capability") == MAGI_FULL_EP:
+        deltas = observed.get("deltas")
+        required = {
+            f"{role}.{part}"
+            for role in case["expert_roles"]
+            for part in ("experts", "router", "dense")
+        }
+        require(
+            isinstance(deltas, dict)
+            and set(deltas) == required
+            and all(type(v) in (int, float) and 0 < v < float("inf") for v in deltas.values()),
+            f"{name}: missing or invalid per-role expert, router or dense update",
+        )
+    if case.get("execution_capability") in (MAGI_EP, MAGI_FULL_EP):
         require(
             observed.get("ep_backend") == case["ep_backend"]
             and observed.get("sequence_parallel") is case["sequence_parallel"]

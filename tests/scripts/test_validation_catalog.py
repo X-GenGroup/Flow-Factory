@@ -240,9 +240,13 @@ def test_magi2_paths_require_placement_routing_and_training_evidence(document):
     for path, expected in (
         ("examples/sft/lora/magi2/tp_sp_cp_ep.yaml", {"magi2-adapter"}),
         ("dataset/offline_smoke/profiles.py", {"magi2-adapter"}),
+        ("examples/sft/full/magi2/default.yaml", {"magi2-adapter"}),
+        ("config/accelerate_configs/fsdp2_sharded.yaml", {"magi2-adapter"}),
+        ("src/flow_factory/hparams/optimizer_args/adamw.py", {"optimizer-arguments"}),
+        ("tests/hparams/test_optimizer_args.py", {"optimizer-arguments"}),
         (
             "src/flow_factory/models/magi2/moe.py",
-            {"magi2-adapter", "magi2-routing", "magi2-prepared"},
+            {"magi2-adapter", "magi2-routing", "magi2-prepared", "magi2-full-prepared"},
         ),
         ("src/flow_factory/models/parallelism/deep_ep.py", {"magi2-routing", "magi2-prepared"}),
         ("tests/gpu/test_magi2_ep_cuda.py", {"magi2-prepared"}),

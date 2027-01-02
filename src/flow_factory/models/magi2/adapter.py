@@ -30,6 +30,7 @@ from torch.distributed.tensor import Replicate, Shard
 from torch.distributed.tensor.parallel import RowwiseParallel
 
 from ...contracts import BatchCapability, GeometrySource, NegativePromptPolicy
+from ...loading.expert_shards import ExpertShard
 from ...samples import ComponentTimes, LatentState, MultiModalStepOutput, NoisedState, T2AVSample
 from ...scheduler import MiniMaxH3SDEScheduler, SchedulerGroup, load_scheduler
 from ...utils.media import signed_unit_to_unit_pixels
@@ -51,6 +52,7 @@ from ..runtime import PseudoPipelineRuntime
 from ..sft_dropout import CAPTION_DROPOUT
 from .checkpoint import load_transformer
 from .media import SAMPLE_RATE, Geometry, MagiOutputCodec, load_media
+from .moe import MultiHeadExperts
 from .parallel import MagiLayout, RoutedSequenceParallel
 from .trajectory import AUDIO_SHIFT, ORDER, VIDEO_SHIFT, denoise, step, training_times
 
@@ -117,6 +119,8 @@ class Magi2Adapter(BaseAdapter):
     """One text-conditioned AV sample per data replica, with optional expert parallelism."""
 
     supports_expert_parallel = True
+    supports_sharded_target_materialization = True
+    supports_checkpoint_slice_loading = True
     backbone_feature_surface = BackboneFeatureSurface(
         stacks={
             "blocks": BlockStackSpec(
@@ -196,7 +200,7 @@ class Magi2Adapter(BaseAdapter):
         args, plan = self.model_args, self.config.parallelism_args
         if args.target_components != ["transformer"]:
             raise ValueError("MAGI-2 requires model.target_components=[transformer]")
-        if plan.materializes_targets_sharded:
+        if plan.ep_size > 1 and plan.materializes_targets_sharded:
             raise ValueError(
                 "MAGI-2 native expert slicing requires replicated target materialization"
             )
@@ -205,10 +209,6 @@ class Magi2Adapter(BaseAdapter):
         ) and self.accelerator.distributed_type != "FSDP":
             raise ValueError("MAGI-2 TP and CP require FSDP2")
         if plan.ep_size > 1:
-            if args.finetune_type != "lora" or args.resume_type == "full":
-                raise ValueError(
-                    "MAGI-2 EP keeps routed experts frozen. Use LoRA with the native base or ep_size=1 for full weights."
-                )
             backend = getattr(self.accelerator, "distributed_type", None)
             plugin = getattr(getattr(self.accelerator, "state", None), "fsdp_plugin", None)
             if backend == "DEEPSPEED" or (
@@ -217,6 +217,35 @@ class Magi2Adapter(BaseAdapter):
                 raise ValueError(
                     "MAGI-2 EP requires DDP or FSDP2 to exclude local experts from replica synchronization"
                 )
+            if args.resume_type == "full":
+                raise ValueError("MAGI-2 EP requires a native base or a training-state checkpoint")
+            if args.finetune_type == "full":
+                if backend != "FSDP":
+                    raise ValueError("Trainable MAGI-2 experts require FSDP2")
+                if (
+                    plan.ep_size != self.accelerator.num_processes
+                    or (plan.dp_replicate_size or 1) != 1
+                ):
+                    raise ValueError(
+                        "Trainable experts require a single world-wide EP group without DP replication"
+                    )
+                if plugin.cpu_ram_efficient_loading:
+                    raise ValueError("Trainable experts require cpu_ram_efficient_loading=false")
+                if args.trainable_parameters_dtype != torch.float32:
+                    raise ValueError("Trainable MAGI-2 experts require FP32 master parameters")
+                if args.target_modules != "all":
+                    raise ValueError("Trainable experts require target_modules=all")
+                if isinstance(getattr(plugin, "ignored_modules", None), str):
+                    raise ValueError("Trainable experts cannot combine with ignored_modules regex")
+                logging = self.config.log_args
+                if logging.save_freq and logging.save_model_only:
+                    raise ValueError("Trainable experts require save_model_only=false")
+                if (logging.save_freq or args.resume_type == "state") and getattr(
+                    plugin.state_dict_type, "name", None
+                ) != "SHARDED_STATE_DICT":
+                    raise ValueError(
+                        "Trainable experts require SHARDED_STATE_DICT for training state"
+                    )
         if args.component_load_dtypes is not None or args.frozen_parameters_dtype is not None:
             raise ValueError(
                 "MAGI-2 uses mixed FP32/BF16 checkpoint tensors. Leave component_load_dtypes and frozen_parameters_dtype unset."
@@ -248,7 +277,32 @@ class Magi2Adapter(BaseAdapter):
             raise FileNotFoundError(
                 f"MAGI-2 needs a local component root containing base/config.json, received {root}"
             )
-        transformer = load_transformer(root / "base", ep)
+        if plan.materializes_targets_sharded:
+            # A single unpartitioned layer holds 24 GiB of routed weights in
+            # BF16. Share the default stream's allocator pool and avoid keeping
+            # the next layer's all-gather live during backward.
+            self.fsdp2_use_default_stream_unshard = True
+            self.fsdp2_disable_backward_prefetch = True
+        transformer = load_transformer(
+            root / "base", ep, checkpoint_backed=bool(self._checkpoint_backed_request())
+        )
+        if ep.size > 1 and self.model_args.finetune_type == "full":
+            # Keep the optimizer and norm reductions on the same mesh as the
+            # prepared dense parameters. Each mesh axis subdivides expert IDs.
+            parallel = self.accelerator.parallelism_config
+            names = tuple(parallel.fsdp_dim_names) + (("tp",) if parallel.tp_enabled else ())
+            mesh = self.accelerator.torch_device_mesh[names]
+            if mesh.mesh.flatten().tolist() != list(range(ep.size)):
+                raise ValueError("Trainable experts require contiguous EP rank order")
+            sequence_degree = plan.effective_tensor_parallel_size if plan.sequence_parallel else 1
+            # FSDP2 owns block checkpointing. The trainer clears the model
+            # flag before load when it transfers that policy to the plugin.
+            checkpoint_experts = bool(self.accelerator.state.fsdp_plugin.activation_checkpointing)
+            for module in transformer.modules():
+                if isinstance(module, ExpertShard):
+                    module.make_trainable(mesh, sequence_degree=sequence_degree)
+                elif isinstance(module, MultiHeadExperts):
+                    module.checkpoint_experts = checkpoint_experts
         media = load_media(root)
         if self.model_args.resume_type == "full" and self.model_args.finetune_type == "full":
             # BaseAdapter restores into the live model before applying trainable dtypes.
@@ -256,6 +310,12 @@ class Magi2Adapter(BaseAdapter):
                 "transformer", transformer, self.model_args.trainable_parameters_dtype, None
             )
         return SimpleNamespace(transformer=transformer, **media)
+
+    def _save_full_model(self, model, save_directory, **kwargs):
+        """Prevent a dense export containing the per-head optimizer layout."""
+        if self.config.parallelism_args.ep_size > 1:
+            raise ValueError("Save MAGI-2 EP training state with save_model_only=false")
+        return super()._save_full_model(model, save_directory, **kwargs)
 
     def build_component_runtime(self) -> PseudoPipelineRuntime:
         pipeline = self.load_pipeline()

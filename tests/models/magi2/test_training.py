@@ -507,3 +507,181 @@ def test_released_magi2_cpu_step(tmp_path, monkeypatch):
         from inference.model import ear_vae
     monkeypatch.setattr(ear_vae, "flash_attn_func", attention)
     _offline_epoch(tmp_path, Path(os.environ["MAGI2_CKPT_ROOT"]), "sft", 2, monkeypatch)
+
+
+def _full_worker(rank, rendezvous, base):
+    from torch import distributed as dist
+    from torch.distributed.device_mesh import init_device_mesh
+
+    from flow_factory.models.magi2.moe import MultiHeadExperts
+
+    dist.init_process_group("gloo", init_method=rendezvous, world_size=2, rank=rank)
+    try:
+        mesh = init_device_mesh("cpu", (2,), mesh_dim_names=("dp_shard_cp",))
+
+        def build(ep):
+            model = load_transformer(base, ep)
+            return next(m for m in model.modules() if isinstance(m, MultiHeadExperts))
+
+        expected = build(ExpertParallel()).float()
+        actual = build(ExpertParallel(2))
+        actual.checkpoint_experts = True
+        for shard in actual.shards:
+            shard.make_trainable(mesh, sequence_degree=1)
+        assert actual.shards[0].W_down.to_local().dtype == torch.float32
+        actual.float()
+        torch.manual_seed(17 + rank)
+        rows = torch.randn(9 + rank, expected.config.split_merge_intermediate_size)
+        baseline = expected(rows)
+        # Exercise nested recomputation as in an FSDP2-wrapped transformer block.
+        result = torch.utils.checkpoint.checkpoint(actual, rows, use_reentrant=False)
+        torch.testing.assert_close(result, baseline)
+        baseline.square().mean().backward()
+        result.square().mean().backward()
+        for p in expected.parameters():
+            dist.all_reduce(p.grad)
+            p.grad.div_(2)
+        dist.all_reduce(actual.router.weight.grad)
+        actual.router.weight.grad.div_(2)
+
+        def compare(attr):
+            for name in ("W_gate_up", "W_down"):
+                parts = [getattr(shard, name) for shard in actual.shards]
+                full = getattr(expected, name)
+                if attr == "grad":
+                    parts = [p.grad for p in parts]
+                    full = full.grad
+                gathered = torch.cat([p.full_tensor() for p in parts])
+                assert full.abs().max() > 0
+                torch.testing.assert_close(gathered, full, rtol=3e-5, atol=2e-7)
+
+        compare("grad")
+        norm = torch.nn.utils.clip_grad_norm_(expected.parameters(), 1e-4)
+        local = [p for shard in actual.shards for p in shard.parameters()]
+        from torch.distributed.tensor import DTensor, Replicate
+
+        router = actual.router.weight
+        replicated = torch.nn.Parameter(DTensor.from_local(router.detach(), mesh, [Replicate()]))
+        replicated.grad = DTensor.from_local(router.grad, mesh, [Replicate()])
+        observed = torch.nn.utils.clip_grad_norm_([*local, replicated], 1e-4)
+        torch.testing.assert_close(observed.full_tensor(), norm)
+        compare("grad")
+        torch.optim.AdamW(expected.parameters(), lr=1e-4).step()
+        torch.optim.AdamW([*local, replicated], lr=1e-4).step()
+        compare("value")
+    finally:
+        dist.destroy_process_group()
+
+
+def test_full_expert_gradients_clipping_and_update(root):
+    torch.multiprocessing.spawn(
+        _full_worker, args=((root / "gloo").as_uri(), root / "base"), nprocs=2
+    )
+
+
+def test_native_slice_materialization_matches_dense_checkpoint(root):
+    from flow_factory.loading.checkpoint_slices import checkpoint_reader
+
+    dense = load_transformer(root / "base", ExpertParallel())
+    lazy = load_transformer(root / "base", ExpertParallel(), checkpoint_backed=True)
+    for (name, weight), (key, placeholder) in zip(
+        dense.named_parameters(), lazy.named_parameters(), strict=True
+    ):
+        reader = checkpoint_reader(placeholder)
+        assert reader.key == key == name
+        assert placeholder.shape == weight.shape
+        block = reader.read([0] * weight.ndim, weight.shape)
+        torch.testing.assert_close(block, weight, rtol=0, atol=0)
+    torch.testing.assert_close(
+        dict(lazy.named_buffers()), dict(dense.named_buffers()), rtol=0, atol=0
+    )
+    ep = ExpertParallel()
+    ep.size = 2
+    with pytest.raises(ValueError, match="ep_size=1"):
+        load_transformer(root / "base", ep, checkpoint_backed=True)
+
+
+def test_full_magi2_example(monkeypatch):
+    """Admit the EP64 configuration with sharded training-state checkpoints."""
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("WORLD_SIZE", "64")
+    root = Path(__file__).resolve().parents[3]
+    args = Arguments.load_from_yaml(str(root / "examples/sft/full/magi2/default.yaml"))
+    adapter = object.__new__(Magi2Adapter)
+    adapter.config = args
+    adapter.model_args = args.model_args
+    adapter.training_args = args.training_args
+    adapter.eval_args = args.eval_args
+    fsdp = yaml.safe_load((root / args.config_file).read_text())["fsdp_config"]
+    plugin = SimpleNamespace(
+        fsdp_version=fsdp["fsdp_version"],
+        cpu_ram_efficient_loading=fsdp["fsdp_cpu_ram_efficient_loading"],
+        state_dict_type=SimpleNamespace(name=fsdp["fsdp_state_dict_type"]),
+    )
+    adapter.accelerator = SimpleNamespace(
+        distributed_type="FSDP", num_processes=64, state=SimpleNamespace(fsdp_plugin=plugin)
+    )
+    adapter._validate_plan()
+    assert args.model_args.finetune_type == "full"
+    assert args.parallelism_args.resolve_topology(64).data_parallel_size == 4
+    assert args.parallelism_args.ep_size == 64
+    assert args.parallelism_args.ep_backend == "deep_ep_internode"
+    with pytest.raises(ValueError, match="save_model_only=false"):
+        adapter._save_full_model(None, "unused")
+
+
+def _full_mesh_worker(rank, rendezvous):
+    from torch import distributed as dist
+    from torch.distributed.device_mesh import init_device_mesh
+
+    from flow_factory.models.magi2.moe import MultiHeadExperts
+    from tests.distributed.magi2_fixture import tiny_config
+
+    dist.init_process_group("gloo", init_method=rendezvous, world_size=8, rank=rank)
+    try:
+        mesh = init_device_mesh("cpu", (4, 2), mesh_dim_names=("dp_shard_cp", "tp"))
+        cfg = tiny_config().moe_config.model_copy(update={"num_experts": 8})
+        ep = ExpertParallel(8)
+        torch.manual_seed(92)
+        dense = MultiHeadExperts(cfg, ExpertParallel()).float()
+        with torch.no_grad():
+            for weight in (dense.W_gate_up, dense.W_down):
+                weight.copy_(torch.randn_like(weight).bfloat16() * 0.1)
+        torch.manual_seed(112 + rank // 4)
+        rows = torch.randn(24, cfg.split_merge_intermediate_size)
+        expected = dense(rows)
+        expected.square().mean().backward()
+        for p in dense.parameters():
+            dist.all_reduce(p.grad)
+            p.grad.div_(8)
+        # DP2 x CP2 x TP2. The replicated output objective receives the
+        # complete gradient for each CP slice, then the trainer multiplies by CP.
+        for sequence_degree in (1, 2):
+            local = MultiHeadExperts(cfg, ep)
+            local.router.load_state_dict(dense.router.state_dict())
+            for head, shard in enumerate(local.shards):
+                for name in ("W_gate_up", "W_down"):
+                    start = head * cfg.num_experts + rank
+                    weight = getattr(dense, name).detach()
+                    getattr(shard, name).copy_(weight[start : start + 1])
+                shard.make_trainable(mesh, sequence_degree=sequence_degree)
+
+            def chunk(t):
+                return t.chunk(2)[rank // 2 % 2].chunk(sequence_degree)[rank % sequence_degree]
+
+            actual = local(chunk(rows))
+            torch.testing.assert_close(actual, chunk(expected))
+            (2 * actual.square().sum() / expected.numel()).backward()
+            for name in ("W_gate_up", "W_down"):
+                gathered = torch.cat([getattr(s, name).grad.full_tensor() for s in local.shards])
+                oracle = getattr(dense, name).grad
+                assert oracle.abs().max() > 0
+                torch.testing.assert_close(gathered, oracle, rtol=1e-4, atol=2e-6)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_expert_scale_with_replicated_and_sequence_sharded_tp(tmp_path):
+    """Compare expert gradients to a two-sample dense batch across CP and TP."""
+    torch.multiprocessing.spawn(_full_mesh_worker, args=((tmp_path / "mesh").as_uri(),), nprocs=8)

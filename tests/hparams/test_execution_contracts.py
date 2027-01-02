@@ -342,8 +342,8 @@ def test_registered_models_declare_shared_parallelism_and_capability_contracts()
             is not BaseAdapter.compose_context_parallel_sequence_boundaries
         ), f"{model_type} must declare compose_context_parallel_sequence_boundaries()"
         # Sharded FSDP2 materialization, differentiable decoding, and offline output codec
-        assert adapter_cls.supports_sharded_target_materialization is (
-            model_type != "magi2"
+        assert (
+            adapter_cls.supports_sharded_target_materialization is True
         ), f"{model_type} must declare supports_sharded_target_materialization=True"
         assert (
             adapter_cls.differentiable_decode_fields
@@ -450,8 +450,8 @@ def test_registered_trainers_declare_parallelism_and_no_ad_hoc_backend_gates(
     [
         ({"tp_size": 2}, "lora", "MULTI_GPU", "TP and CP require FSDP2"),
         ({"cp_size": 2}, "lora", "MULTI_GPU", "TP and CP require FSDP2"),
-        ({"target_materialization": "sharded"}, "lora", "FSDP", "replicated target"),
-        ({"ep_size": 2}, "full", "MULTI_GPU", "routed experts frozen"),
+        ({"ep_size": 2, "target_materialization": "sharded"}, "lora", "FSDP", "replicated target"),
+        ({"ep_size": 2}, "full", "MULTI_GPU", "Trainable MAGI-2 experts require FSDP2"),
         ({"ep_size": 2}, "lora", "DEEPSPEED", "DDP or FSDP2"),
         ({"ep_size": 2}, "lora", "FSDP", "DDP or FSDP2"),
     ],
@@ -476,3 +476,45 @@ def test_ep_rejects_unimplemented_adapter_before_construction(monkeypatch):
     data["parallelism"] = {"ep_size": 2}
     with pytest.raises(ValueError, match="no expert-parallel implementation"):
         load_model(Arguments.from_dict(data), SimpleNamespace())
+
+
+@pytest.mark.parametrize(
+    "change,reason",
+    [
+        ("replicas", "single world-wide EP group"),
+        ("efficient", "cpu_ram_efficient_loading"),
+        ("regex", "ignored_modules regex"),
+        ("dtype", "FP32 master"),
+        ("partial", "target_modules=all"),
+        ("export", "save_model_only=false"),
+        ("gather", "SHARDED_STATE_DICT"),
+        ("resume", "native base or a training-state checkpoint"),
+    ],
+)
+def test_full_magi2_expert_plan_rejects_unsafe_layouts(monkeypatch, change, reason):
+    """Fail before the checkpoint loader can allocate the native transformer."""
+    monkeypatch.setenv("WORLD_SIZE", "4")
+    data = _minimal_preload_config("sft", "magi2", finetune_type="full")
+    data["parallelism"] = dict(ep_size=2 if change == "replicas" else 4, dp_shard_size=4)
+    data["model"].update(
+        target_modules="default" if change == "partial" else "all",
+        trainable_parameters_dtype="bf16" if change == "dtype" else "fp32",
+    )
+    data["log"].update(save_freq=1, save_model_only=change == "export")
+    plugin = SimpleNamespace(
+        fsdp_version=2,
+        cpu_ram_efficient_loading=change == "efficient",
+        state_dict_type=SimpleNamespace(
+            name="FULL_STATE_DICT" if change == "gather" else "SHARDED_STATE_DICT"
+        ),
+        ignored_modules=".*" if change == "regex" else None,
+    )
+    accelerator = SimpleNamespace(
+        distributed_type="FSDP", num_processes=4, state=SimpleNamespace(fsdp_plugin=plugin)
+    )
+    config = Arguments.from_dict(data)
+    if change == "resume":
+        config.model_args.resume_type = "full"
+    cls = get_model_adapter_class("magi2")
+    with pytest.raises(ValueError, match=reason):
+        cls(config, accelerator)

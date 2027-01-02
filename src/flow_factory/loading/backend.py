@@ -31,7 +31,7 @@ from torch.distributed.tensor import DTensor
 from ..utils.logger_utils import setup_logger
 from .checkpoint_slices import checkpoint_reader
 from .domain import ComponentRole, LoadPlan
-from .expert_shards import local_expert_buffers
+from .expert_shards import ExpertShard, local_expert_tensors
 from .materialization import ParameterSource, detach_parameters_to_meta
 
 logger = setup_logger(__name__)
@@ -190,9 +190,9 @@ class FSDPBackendLoadRuntime(BackendLoadRuntime):
             return
         tensors = {}
         for index, module in enumerate(modules):
-            local_buffers = set(local_expert_buffers(module))
+            local_experts = set(local_expert_tensors(module))
             for name, tensor in (*module.named_parameters(), *module.named_buffers()):
-                if name in local_buffers:
+                if name in local_experts:
                     continue
                 # Every rank reads checkpoint-backed values from the same checkpoint.
                 if checkpoint_reader(tensor) is None:
@@ -317,6 +317,22 @@ class FSDPBackendLoadRuntime(BackendLoadRuntime):
         materialize = self._target_source is not None
         group_names = self._optimizer_group_names(objects) if materialize else None
         efficient_loading = plugin.cpu_ram_efficient_loading
+        # Accelerate otherwise treats EP DTensors as ordinary TP parameters
+        # and FSDP shards the local expert interval a second time.
+        owned = [
+            m
+            for obj in objects
+            if isinstance(obj, nn.Module)
+            for m in obj.modules()
+            if isinstance(m, ExpertShard) and next(m.parameters(recurse=False), None) is not None
+        ]
+        ignored = getattr(plugin, "ignored_modules", None)
+        if owned:
+            if isinstance(ignored, str):
+                raise ValueError(
+                    "FSDP ignored_modules regex cannot be combined with trainable experts"
+                )
+            plugin.ignored_modules = [*(ignored or ()), *owned]
         try:
             self._extend_fsdp2_wrap_policy(objects)
             if materialize:
@@ -328,6 +344,8 @@ class FSDPBackendLoadRuntime(BackendLoadRuntime):
             if use_in_forward_checkpointing:
                 plugin.activation_checkpointing = True
             plugin.cpu_ram_efficient_loading = efficient_loading
+            if owned:
+                plugin.ignored_modules = ignored
 
         if (getattr(plugin, "fsdp_version", 1) or 1) < 2:
             if materialize:
