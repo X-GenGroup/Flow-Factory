@@ -54,6 +54,14 @@ for the production schema and media requirements.
 - [`tdm-r1` SD3.5 OCR recipe](tdm_r1/lora/sd3_5/ocr.yaml) — official G24
   fake-surrogate-generator objective initialized from the released TDM adapter.
 
+## MAGI-2 examples
+
+Read the [EP setup and memory budget](../guidance/parallelism/expert_parallelism.md) before
+running [SFT](sft/lora/magi2/default.yaml), [offline DPO](offline_dpo/lora/magi2/default.yaml)
+or [GRPO](grpo/lora/magi2/default.yaml). These examples require the native
+MAGI-2 base and frozen encoders. The [FSDP2 SFT variant](sft/lora/magi2/tp_sp_cp_ep.yaml)
+combines TP2, SP, CP2 and EP16 on two eight-GPU nodes.
+
 ## MiniMax H3 examples
 
 - [`minimax-h3-t2va`](grpo/lora/minimax_h3_t2va/default.yaml)

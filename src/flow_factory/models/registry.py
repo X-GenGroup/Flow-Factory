@@ -39,6 +39,7 @@ _MODEL_ADAPTER_REGISTRY: Dict[str, str] = {
     "wan2_t2v": "flow_factory.models.wan.wan2_t2v.Wan2_T2V_Adapter",
     "bagel": "flow_factory.models.bagel.bagel.BagelAdapter",
     "sensenova": "flow_factory.models.sensenova.sensenova.SenseNovaAdapter",
+    "magi2": "flow_factory.models.magi2.adapter.Magi2Adapter",
     "ltx2_t2av": "flow_factory.models.ltx2.ltx2_t2av.LTX2_T2AV_Adapter",
     "ltx2_i2av": "flow_factory.models.ltx2.ltx2_i2av.LTX2_I2AV_Adapter",
     "minimax-h3-t2va": "flow_factory.models.minimax_h3.adapters.MiniMaxH3T2VAAdapter",

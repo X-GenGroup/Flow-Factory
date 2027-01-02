@@ -300,6 +300,7 @@ def test_all_registered_adapters_have_an_audited_load_pipeline() -> None:
         "flow_factory.models.flux.flux3.Flux3Adapter",
         "flow_factory.models.bagel.bagel.BagelAdapter",
         "flow_factory.models.sensenova.sensenova.SenseNovaAdapter",
+        "flow_factory.models.magi2.adapter.Magi2Adapter",
         "flow_factory.models.minimax_h3.adapters.MiniMaxH3T2VAAdapter",
         "flow_factory.models.minimax_h3.adapters.MiniMaxH3FL2VAAdapter",
         "flow_factory.models.minimax_h3.adapters.MiniMaxH3Ref2VAAdapter",

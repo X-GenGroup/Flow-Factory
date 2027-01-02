@@ -755,7 +755,8 @@ The supported memory controls are:
 | Sampling EMA | `train.ema_device: cpu` or `cuda` |
 | Variant-local EMA snapshots | Kept on the owning variant's device; no manual move API |
 | Rollout samples | `train.offload_samples_to_cpu: true` |
-| Prepared full/LoRA variants and optimizer state | Backend-managed DDP/FSDP/ZeRO placement only |
+| Prepared full/LoRA variants | Backend-managed DDP/FSDP/ZeRO placement |
+| AdamW moments | Optimizer device by default. Use `offload_state: true` on every role for CPU storage between updates under DDP or FSDP2. |
 
 For whole-root CPU offload, configure the FSDP or DeepSpeed backend rather than
 moving one role manually. CPU snapshots reduce persistent VRAM but add a synchronous
@@ -768,15 +769,22 @@ hyperparameters never share a class:
 
 | Optimizer | Own fields |
 |---|---|
-| `adamw` | `betas`, `eps` |
+| `adamw` | `betas`, `eps`, `foreach`, `offload_state` |
 | `muon` | `momentum`, `nesterov`, `ns_coefficients`, `ns_steps`, `adjust_lr_fn`, `fallback_betas`, `fallback_eps` |
 
 `torch.optim.Muon` orthogonalizes matrices and rejects any parameter that is not 2D,
 so a Muon variant is driven by two algorithms at once: Muon for its matrices and
 AdamW for its biases, normalization scales and embeddings, which the `fallback_`
 fields configure. `optimizer/loader.py` wraps that pair in a `CompositeOptimizer` so
-the framework still prepares exactly one root. An all-AdamW run gets a plain
-`torch.optim.AdamW`, unchanged. Muon requires a PyTorch build that exposes
+the framework still prepares exactly one root. An all-AdamW run uses
+`torch.optim.AdamW` by default. With `offload_state: true`, the optimizer stages
+one parameter's two moments at a time, runs the PyTorch AdamW update and copies
+the moments back to CPU synchronously. This selects `foreach: false`. Every role
+must opt in and use AdamW. It keeps parameters and gradients on their prepared
+devices. Configure DeepSpeed offload through the backend. FSDP1 does not support
+this optimizer option.
+
+Muon requires a PyTorch build that exposes
 `torch.optim.Muon` (included in standard releases from PyTorch 2.9; runtime capability detection
 is authoritative). Muon combined with
 DeepSpeed is refused at startup as unverified, and FSDP1 flattens matrices into

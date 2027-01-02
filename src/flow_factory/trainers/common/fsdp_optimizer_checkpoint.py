@@ -36,11 +36,13 @@ from torch.distributed.checkpoint.state_dict import (
     set_optimizer_state_dict,
 )
 
+from ...optimizer.offloaded_adamw import OffloadedAdamW
+
 
 def _native_adamw(optimizer: Any) -> torch.optim.AdamW | None:
     if isinstance(optimizer, AcceleratedOptimizer):
         optimizer = optimizer.optimizer
-    return optimizer if type(optimizer) is torch.optim.AdamW else None
+    return optimizer if type(optimizer) in (torch.optim.AdamW, OffloadedAdamW) else None
 
 
 def _parameter_groups(model: torch.nn.Module, optimizer: torch.optim.AdamW) -> list[dict]:

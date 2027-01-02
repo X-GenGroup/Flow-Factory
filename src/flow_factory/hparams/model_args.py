@@ -182,6 +182,7 @@ class ModelArguments(ArgABC):
         "wan2_i2v",
         "bagel",
         "sensenova",
+        "magi2",
         "ltx2_t2av",
         "ltx2_i2av",
         "minimax-h3-t2va",

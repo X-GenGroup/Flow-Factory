@@ -9,6 +9,25 @@ static_paths:
   - .dockerignore
   - assets/**
 owners:
+  - paths: [src/flow_factory/hparams/optimizer_args/**, src/flow_factory/optimizer/loader.py,
+            src/flow_factory/optimizer/offloaded_adamw.py]
+    requires: [optimizer.arguments]
+    reason: Exercise the registered optimizer loader with real per-role configurations.
+  - paths: [dataset/offline_smoke/profiles.py, examples/*/*/magi2/*.yaml,
+            config/accelerate_configs/fsdp2_sharded.yaml]
+    requires: [magi2.adapter]
+    reason: Validate the offline profile inventory, YAML admission and registered AV training paths.
+  - paths: [src/flow_factory/models/magi2/**, src/flow_factory/loading/expert_shards.py,
+            src/flow_factory/loading/deepspeed_experts.py, src/flow_factory/trainers/common/gradient_clipping.py]
+    requires: [magi2.local_ddp, magi2.local_fsdp1, magi2.local_zero1, magi2.local_zero2]
+    reason: Check local expert updates and global clipping against EP1 on each preparation backend.
+  - paths: [src/flow_factory/models/magi2/**]
+    requires: [magi2.adapter, magi2.routing, magi2.prepared, magi2.full_prepared]
+    reason: Verify native loading and AV trajectory contracts, EP adjoints and a real FSDP2 optimizer update.
+  - paths: [src/flow_factory/models/parallelism/expert.py,
+            src/flow_factory/models/parallelism/deep_ep.py, src/flow_factory/loading/expert_shards.py]
+    requires: [magi2.routing, magi2.prepared, magi2.full_prepared]
+    reason: Check rank-local ownership, empty destinations and the registered consumer under combined parallelism.
   - paths:
     - src/flow_factory/models/trajectory_bridge/noising.py
     - src/flow_factory/scheduler/minimax_h3.py

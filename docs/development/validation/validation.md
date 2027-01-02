@@ -50,9 +50,9 @@ tests that require it in the appropriate test environment.
 Plans record `nodes`, `ranks_per_node`, `dp_replicate`, `dp_shard`, `tp`, `cp` and `ep`. The product
 of mesh dimensions must equal the placement's rank count. The current schema describes a uniform
 placement; CPU/Gloo cases use CPU processes, all other backends use one GPU per rank.
-DDP and ZeRO-2 use `dp_replicate` for their full model copies. ZeRO-2 optimizer-state
-partitioning is backend storage and does not create a `dp_shard` model dimension; FSDP2
-uses `dp_shard` for its model shard group.
+DDP and ZeRO-1/2 use `dp_replicate` for replicated dense weights. ZeRO optimizer
+state partitioning leaves `dp_shard` at one. FSDP1 and FSDP2 use `dp_shard` for
+the dense model shard group. FSDP1 and ZeRO-1 evidence currently covers MAGI-2 EP only.
 
 | Claim | Example minimum |
 |---|---|
@@ -69,7 +69,31 @@ complete TP2/CP2/DP4 logical membership proof. These are distinct required oblig
 case cannot replace the multiple-subgroup cases. This plan does not qualify native 16-GPU training
 or cross-node placement.
 
-Runtime cases reject smaller FSDP2 sharding, DDP/ZeRO-2 TP and EP. CP requires the explicit
+MAGI-2 uses the following EP capabilities on Q2 or Q3 runtime cases.
+
+| Capability | Required placement and evidence |
+|---|---|
+| `magi2-lora-ep-v1` | Frozen expert intervals with trainable adapters on DDP, FSDP1/2 or ZeRO-1/2. |
+| `magi2-full-ep-v1` | One world-wide EP group on FSDP2 with replicated-DP=1 and a sharded expert DTensor per head. |
+| `magi2-full-local-ep-v1` | One world-wide EP group on DDP, FSDP1 or ZeRO-1/2. Run `--check-optimizer` and record `expert_update_parity`, `optimizer_reference_steps` (three) and the maximum `optimizer_norm_tolerance_fraction` over ranks and steps. |
+
+Full training requires positive finite expert, router and dense updates in
+`deltas` for every declared `expert_roles` entry. For local expert parameters,
+compare each clipped AdamW update against EP1. Divide the absolute error in
+the pre-clip norm by the allowed absolute plus relative tolerance. The fraction
+must lie between zero and one. Record the actual FSDP version or ZeRO stage
+when applicable.
+
+The EP degree must divide the world size and 256. Declare `ep_backend` and
+`sequence_parallel` explicitly. For `deep_ep`, the group must fit entirely within
+a node. For `deep_ep_hybrid`, it must span at least two whole multi-GPU nodes.
+Native `deep_ep_internode` requires at least two complete eight-rank nodes.
+SP requires TP. TP and CP require FSDP2. CP also requires replicated-DP=1 and
+a CP degree dividing the eight KV heads. Record the observed placement,
+transport, local expert ownership and optimizer update alongside a numerical
+oracle. See the [MAGI-2 checks](../../../guidance/parallelism/expert_parallelism.md#verify-a-deployment).
+
+For Wan, CP requires the explicit
 `execution_capability: wan-sft-ulysses-bf16-v1`: FSDP2 Q2, TP=1, replicated-DP=1, sharded-DP>=2,
 a numerical oracle and no rewards. `wan-sft-tp-ulysses-bf16-fp32-sdpa-v1` admits TP>=2 with the same
 remaining constraints. Results must repeat the observed capability. SP follows the

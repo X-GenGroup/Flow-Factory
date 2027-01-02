@@ -24,6 +24,7 @@ from ..hparams.optimizer_args import (
     OptimizerArguments,
 )
 from .composite import CompositeOptimizer
+from .offloaded_adamw import OffloadedAdamW
 
 # Muon orthogonalizes matrices. Anything else - biases, normalization scales,
 # 1D embeddings - is rejected by torch.optim.Muon and goes to the AdamW half.
@@ -68,7 +69,7 @@ def _adamw_group(
     eps: float,
 ) -> Dict[str, Any]:
     """Build one AdamW parameter group tagged with the variant it belongs to."""
-    return {
+    group = {
         "params": list(parameters),
         "role_name": config.name,
         "lr": config.learning_rate,
@@ -76,6 +77,19 @@ def _adamw_group(
         "weight_decay": config.weight_decay,
         "eps": eps,
     }
+    if isinstance(config, AdamWOptimizerArguments) and config.foreach is not None:
+        group["foreach"] = config.foreach
+    return group
+
+
+def offloads_adamw_state(configs: Sequence[OptimizerArguments]) -> bool:
+    """Resolve host moment storage consistently across the single prepared optimizer."""
+    enabled = [isinstance(c, AdamWOptimizerArguments) and c.offload_state for c in configs]
+    if any(enabled) and not all(enabled):
+        raise ValueError(
+            "AdamW offload_state requires all roles to use AdamW with offload_state=True"
+        )
+    return any(enabled)
 
 
 def build_optimizer(
@@ -86,7 +100,8 @@ def build_optimizer(
 ) -> torch.optim.Optimizer:
     """Build the single optimizer root covering every configured variant.
 
-    All-AdamW runs, the common case, produce one ``torch.optim.AdamW``. As soon as one
+    All-AdamW runs, the common case, produce one ``torch.optim.AdamW`` or its
+    CPU-moment subclass when every role requests offload. As soon as one
     variant asks for Muon the result is a :class:`CompositeOptimizer`, because
     ``torch.optim.Muon`` accepts only matrices and the remaining parameters (including
     any algorithm-owned auxiliary heads passed via ``fallback_parameters_by_name``)
@@ -106,6 +121,7 @@ def build_optimizer(
             selects Muon without matrix parameters, or the current PyTorch build lacks
             ``torch.optim.Muon``.
     """
+    offload = offloads_adamw_state(configs)
     adamw_groups: List[Dict[str, Any]] = []
     muon_groups: List[Dict[str, Any]] = []
     fallback_map = fallback_parameters_by_name or {}
@@ -149,13 +165,27 @@ def build_optimizer(
             continue
         if isinstance(config, AdamWOptimizerArguments):
             combined = [*parameters, *fallback_parameters]
-            adamw_groups.append(_adamw_group(config, combined, betas=config.betas, eps=config.eps))
+            group = _adamw_group(config, combined, betas=config.betas, eps=config.eps)
+            if any(hasattr(p, "_flow_factory_expert_group") for p in combined):
+                from deepspeed.moe.utils import split_params_into_different_moe_groups_for_optimizer
+
+                # The controller owns all groups carrying this role name. The
+                # engine looks up the expert data group by its own name field.
+                group["name"] = config.name
+                split = split_params_into_different_moe_groups_for_optimizer(
+                    [group], max_group_size=None
+                )
+                adamw_groups.extend(g for g in split if g["params"])
+            else:
+                adamw_groups.append(group)
             continue
         raise ValueError(
             f"expected a registered optimizer arguments type for {config.name!r}, "
             f"received {type(config).__name__}"
         )
 
+    if offload:
+        return OffloadedAdamW(adamw_groups)
     if not muon_groups:
         return torch.optim.AdamW(adamw_groups)
 

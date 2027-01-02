@@ -27,6 +27,7 @@ from flow_factory.models.multiscale import (
     ScaleGeometry,
     ScaleSchedule,
     ScaleStage,
+    resample_spatial_grid,
     validate_multiscale_schedule_for_adapter_class,
 )
 from flow_factory.samples import BaseSample, LatentState
@@ -259,3 +260,20 @@ def _run_multiscale_model_audit(tmp_path, model: str):
 @pytest.mark.parametrize("model", ALL_MODELS)
 def test_multiscale_surface_native_models(tmp_path, model):
     _run_multiscale_model_audit(tmp_path, model)
+
+
+def test_fractional_spatial_resampling_values_and_gradients():
+    """Check the area jump used in progressive sampling against explicit cell overlaps."""
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    # Two unit cells sampled in three equal bins. Only the middle bin straddles a boundary.
+    overlap = torch.tensor([[1.0, 0.0], [0.5, 0.5], [0.0, 1.0]], dtype=torch.float64)
+    source = torch.arange(8, dtype=torch.float64).reshape(2, 2, 2)
+    probe = torch.arange(1, 19, dtype=torch.float64).reshape(2, 3, 3)
+    latent = source.to(device, torch.float32).requires_grad_()
+    output = resample_spatial_grid(latent, (3, 3), mode="area")
+    (gradient,) = torch.autograd.grad(output, latent, probe.to(output))
+    torch.testing.assert_close(
+        output.detach().cpu().double(), overlap @ source @ overlap.T, rtol=0, atol=0
+    )
+    torch.testing.assert_close(gradient.cpu().double(), overlap.T @ probe @ overlap, rtol=0, atol=0)
+    assert torch.count_nonzero(gradient) == gradient.numel()

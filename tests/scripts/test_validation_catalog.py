@@ -31,9 +31,14 @@ catalog = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(catalog)
 
 
-@pytest.fixture
-def document():
+@pytest.fixture(scope="module")
+def validated_catalog():
     return catalog.load_catalog()
+
+
+@pytest.fixture
+def document(validated_catalog):
+    return copy.deepcopy(validated_catalog)
 
 
 def test_shared_tp_plan_test_selects_its_cpu_case_without_weakening_gpu_coverage():
@@ -231,3 +236,50 @@ def test_immutable_reader_does_not_consult_worktree_targets(document, tmp_path):
     data.pop(document["cases"][0]["artifacts"][0])
     with pytest.raises(ValueError, match="missing or external"):
         catalog.validate_catalog(document, root=tmp_path, source=data.get)
+
+
+def test_magi2_paths_require_placement_routing_and_training_evidence(document):
+    from test_validation_planner import planner
+
+    policy = yaml.safe_load((ROOT / planner.POLICY).read_text())
+    for path, expected in (
+        ("examples/sft/lora/magi2/tp_sp_cp_ep.yaml", {"magi2-adapter"}),
+        ("dataset/offline_smoke/profiles.py", {"magi2-adapter"}),
+        ("examples/sft/full/magi2/default.yaml", {"magi2-adapter"}),
+        ("config/accelerate_configs/fsdp2_sharded.yaml", {"magi2-adapter"}),
+        ("src/flow_factory/hparams/optimizer_args/adamw.py", {"optimizer-arguments"}),
+        ("tests/hparams/test_optimizer_args.py", {"optimizer-arguments"}),
+        (
+            "src/flow_factory/models/magi2/moe.py",
+            {"magi2-adapter", "magi2-routing", "magi2-prepared", "magi2-full-prepared"},
+        ),
+        ("src/flow_factory/models/parallelism/deep_ep.py", {"magi2-routing", "magi2-prepared"}),
+        ("tests/gpu/test_magi2_ep_cuda.py", {"magi2-prepared"}),
+        ("src/flow_factory/optimizer/offloaded_adamw.py", {"optimizer-arguments"}),
+        (
+            "src/flow_factory/loading/deepspeed_experts.py",
+            {"magi2-local-zero1", "magi2-local-zero2"},
+        ),
+        (
+            "src/flow_factory/trainers/common/gradient_clipping.py",
+            {"magi2-local-ddp", "magi2-local-fsdp1"},
+        ),
+        (
+            "tests/gpu/magi2_optimizer_reference.py",
+            {"magi2-local-ddp", "magi2-local-fsdp1", "magi2-local-zero1", "magi2-local-zero2"},
+        ),
+    ):
+        scope = dict(
+            paths=[path], facets=[], docs_only_paths=[], logging_only_paths=[], scope_complete=True
+        )
+        requirements = planner.requirements_for(scope, {}, document, policy)
+        cases, missing = planner.select_cases(document, requirements, [])
+        assert not missing, path
+        selected = {case["id"]: case for case in cases if case["selected"]}
+        assert expected <= set(selected), path
+        if "magi2-prepared" in expected:
+            case = selected["magi2-prepared"]
+            assert case["execution_capability"] == "magi2-lora-ep-v1"
+            assert case["sequence_parallel"] is True
+            assert case["ep_backend"] == "deep_ep"
+            assert "--check-kernels" in case["command"]

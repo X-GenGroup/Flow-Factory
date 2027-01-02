@@ -27,15 +27,39 @@ class AdamWOptimizerArguments(OptimizerArguments):
     Attributes:
         betas: Exponential decay rates for the first and second moment estimates.
         eps: Term added to the denominator for numerical stability.
+        foreach: Select the PyTorch tensor-list implementation. Set to False
+            to reduce transient storage for large optimizer groups. Leave unset
+            to retain PyTorch's device-dependent default.
+        offload_state: Keep both AdamW moments on CPU between updates. All
+            roles must opt in. Requires single-tensor AdamW.
     """
 
     optimizer: str = "adamw"
     betas: Tuple[float, float] = (0.9, 0.999)
     eps: float = 1e-8
+    foreach: bool | None = None
+    offload_state: bool = False
+
+    def to_dict(self) -> dict:
+        """Keep the runtime identity of existing device-resident optimizers."""
+        values = super().to_dict()
+        if not self.offload_state:
+            values.pop("offload_state")
+        return values
 
     def __post_init__(self) -> None:
         """Validate the AdamW moment parameters."""
         super().__post_init__()
+        if self.foreach is not None and not isinstance(self.foreach, bool):
+            raise ValueError(f"Expected a boolean foreach for {self.name!r}, got {self.foreach!r}")
+        if not isinstance(self.offload_state, bool):
+            raise ValueError(
+                f"Expected boolean offload_state for {self.name!r}, got {self.offload_state!r}"
+            )
+        if self.offload_state:
+            if self.foreach:
+                raise ValueError(f"offload_state cannot use foreach=True for {self.name!r}")
+            self.foreach = False
         if len(tuple(self.betas)) != 2:
             raise ValueError(
                 f"expected two betas for optimizer {self.name!r}, received {self.betas!r}"

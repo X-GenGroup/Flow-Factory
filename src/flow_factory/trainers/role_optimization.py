@@ -22,6 +22,8 @@ from typing import Any, Dict, Iterator, Mapping, Optional, Tuple, cast
 import torch
 from accelerate import Accelerator, DistributedType
 
+from .common.gradient_clipping import clip_grad_norm_
+
 # Roles are the trainer's vocabulary. The model layer only knows component
 # variants under caller-chosen names; the mapping from a role to a variant is
 # made here, by the algorithm that owns the meaning of those names.
@@ -442,10 +444,10 @@ class RoleOptimizationCoordinator:
         # Kept so a caller can report it: a role whose gradient norm collapses or spikes
         # is the first sign that its objective went wrong, and the losses alone do not
         # show it.
-        clip_parameters = (
-            self.model_bundle.parameters() if self._uses_fsdp1() else role.parameters
-        )
-        grad_norm = self.accelerator.clip_grad_norm_(
+        clip_parameters = self.model_bundle.parameters() if self._uses_fsdp1() else role.parameters
+        grad_norm = clip_grad_norm_(
+            self.accelerator,
+            self.model_bundle,
             clip_parameters,
             role.config.max_grad_norm,
         )

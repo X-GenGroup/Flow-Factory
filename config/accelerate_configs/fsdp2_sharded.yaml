@@ -1,0 +1,26 @@
+compute_environment: LOCAL_MACHINE
+distributed_type: FSDP
+downcast_bf16: 'no'
+fsdp_config:
+  fsdp_version: 2
+  fsdp_auto_wrap_policy: TRANSFORMER_BASED_WRAP
+  # Accelerate 1.14+ FSDP2 always uses original DTensor parameters and normalizes
+  # use_orig_params to None. Do not add the obsolete fsdp_use_orig_params key.
+  # FSDP2 also rejects any explicit forward_prefetch value, including false.
+  fsdp_offload_params: false
+  fsdp_reshard_after_forward: true # FULL_SHARD. `false` for SHARD_GRAD_OP
+  fsdp_state_dict_type: SHARDED_STATE_DICT
+  fsdp_cpu_ram_efficient_loading: false # Set `false` to let all process load frozen weights like text_encoder for preprocessing.
+  fsdp_activation_checkpointing: true
+  fsdp_sync_module_states: true
+machine_rank: 0
+main_training_function: main
+mixed_precision: bf16  # or fp16
+num_machines: 1  # the number of nodes
+num_processes: 8  # the number of GPUs in all nodes
+rdzv_backend: static
+same_network: true
+tpu_env: []
+tpu_use_cluster: false
+tpu_use_sudo: false
+use_cpu: false

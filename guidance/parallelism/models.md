@@ -1,6 +1,6 @@
 # Model coverage
 
-All **19 registered model adapters** declare TP, an optional SP plan, and Ulysses CP with TP
+All **20 registered model adapters** declare TP, an optional SP plan, and Ulysses CP with TP
 composition. These are model-specific capabilities: the loaded variant, token geometry, tuning
 mode, algorithm and backend must also satisfy their contracts. A declaration does not establish
 that every model × algorithm × GPU layout has been measured.
@@ -32,6 +32,7 @@ registered adapter. All CP rows below use Ulysses; none admits Ring.
 | `sensenova` | U1.0/U1.5 generation branches with whole prefix/cache preparation. Ordinary MLP and spatial pixel heads have distinct output boundaries; the optional deep-head variant is unqualified. | [SenseNova](../../docs/reference/parallelism/models/sensenova.md) |
 | `bagel` | Packed generation queries with detached prefixes and role-specific branches. SP enables attention TP as well as residual sharding; supported attention TP degrees are 2/4. | [Bagel](../../docs/reference/parallelism/models/bagel.md) |
 | `minimax-h3-t2va`, `minimax-h3-fl2va`, `minimax-h3-ref2va` | Packed video/audio/text, independent text refinement and ordered heterogeneous references. Ref2VA prepares its declared reference transformer. | [MiniMax H3](../../docs/reference/parallelism/models/minimax-h3.md) |
+| `magi2` | Packed video/audio/text with GQA and attention sinks. TP shards the four packed projections by input feature. SP shards rows between split and merge. EP overlays the physical mesh. | [MAGI-2](expert_parallelism.md) |
 
 Model loading remains subject to each adapter's dependencies. In particular, optional model
 packages and native attention kernels remain model-specific. Current adapters use released

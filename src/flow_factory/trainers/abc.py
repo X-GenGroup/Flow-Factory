@@ -126,6 +126,7 @@ from ..utils.logger_utils import setup_logger
 from ..utils.noise_schedule import TimeSampler
 from .common.context_parallel import full_output_context_parallel_loss
 from .common.evaluation import EvaluationBatchPlan, summarize_evaluation_rewards
+from .common.gradient_clipping import clip_grad_norm_
 from .common.group_noise import rollout_initial_latent_generators
 from .common.model_preparation import ModelPreparation
 from .common.runtime_identity import (
@@ -3142,7 +3143,9 @@ class BaseTrainer(MultiRoleCheckpointingMixin, MultiRoleBackendValidationMixin, 
         # this rank's shard alone and clips inconsistently across ranks. Frozen
         # parameters carry no gradient, so including them changes nothing for the
         # backends that do not shard.
-        grad_norm = self.accelerator.clip_grad_norm_(
+        grad_norm = clip_grad_norm_(
+            self.accelerator,
+            self.model_bundle,
             self.model_bundle.parameters(),
             self.training_args.max_grad_norm,
         )

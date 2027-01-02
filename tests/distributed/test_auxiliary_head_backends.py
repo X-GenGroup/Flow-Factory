@@ -186,6 +186,7 @@ def _build_gan_harness(
                 "lora_rank": 4,
                 "lora_alpha": 4,
             },
+            "scheduler": {"dynamics_type": "ODE"},
             "train": {
                 "trainer_type": "dmd2",
                 "per_device_batch_size": 1,
