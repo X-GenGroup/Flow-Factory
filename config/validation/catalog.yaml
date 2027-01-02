@@ -19988,7 +19988,8 @@ cases:
     kind: numerical
     description: Check prepared expert slices, LoRA change and gradients, then compare Torch and DeepEP adjoints to a local oracle.
     reward: none
-  artifacts: [tests/gpu/test_magi2_training.py, tests/gpu/test_magi2_ep_cuda.py, tests/distributed/magi2_fixture.py,
+  artifacts: [tests/gpu/test_magi2_training.py, tests/gpu/test_magi2_ep_cuda.py,
+              tests/gpu/benchmark_magi2_ep.py, tests/distributed/magi2_fixture.py,
               examples/sft/lora/magi2/default.yaml]
   cost_seconds: 75
   resources:

@@ -72,7 +72,7 @@ def build_trainer_runtime_identity(trainer: Any) -> dict[str, Any]:
             "size": parallelism_args.ep_size,
             "backend": parallelism_args.ep_backend,
         }
-        if parallelism_args.ep_backend == "deep_ep_hybrid":
+        if parallelism_args.ep_backend in ("deep_ep_hybrid", "deep_ep_internode"):
             backend_schema["expert_parallel"]["local_world_size"] = int(
                 os.environ["LOCAL_WORLD_SIZE"]
             )

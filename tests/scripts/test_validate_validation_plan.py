@@ -1306,6 +1306,13 @@ def test_magi_ep_overlays_existing_ranks_and_requires_observed_ownership(plan, t
         validator.validate_plan(hybrid)
     test["topology"].update(nodes=2, ranks_per_node=4)
     validator.validate_plan(hybrid)
+    native = copy.deepcopy(hybrid)
+    rdma = native["cases"][0]
+    rdma["ep_backend"] = "deep_ep_internode"
+    with pytest.raises(ValueError, match="eight-rank"):
+        validator.validate_plan(native)
+    rdma["topology"].update(ranks_per_node=8, ep=16, dp_shard=4)
+    validator.validate_plan(native)
     test["ep_backend"] = "deep_ep"
     with pytest.raises(ValueError, match="node-local"):
         validator.validate_plan(hybrid)

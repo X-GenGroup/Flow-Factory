@@ -44,7 +44,7 @@ class ExpertParallel:
         self.buffer = None
         self.intra_node = None
         self.row_bytes = None
-        if backend not in ("torch", "deep_ep", "deep_ep_hybrid") or (
+        if backend not in ("torch", "deep_ep", "deep_ep_hybrid", "deep_ep_internode") or (
             size == 1 and backend != "torch"
         ):
             raise ValueError(f"Invalid expert backend {backend!r} for ep_size={size}")
@@ -57,21 +57,24 @@ class ExpertParallel:
             if local_size < size or local_size % size:
                 raise ValueError(
                     "deep_ep requires node-local expert groups. For inter-node EP use "
-                    "deep_ep_hybrid (NCCL between nodes and DeepEP within nodes) or torch."
+                    "deep_ep_internode (RDMA), deep_ep_hybrid, or torch."
                 )
         if backend != "torch":
             from .deep_ep import require_buffer
 
             require_buffer()
-        if backend == "deep_ep_hybrid":
+        if backend in ("deep_ep_hybrid", "deep_ep_internode"):
             local_size = int(os.environ.get("LOCAL_WORLD_SIZE", "0"))
             if local_size < 2 or size <= local_size or size % local_size:
                 raise ValueError(
-                    "deep_ep_hybrid requires at least two complete multi-GPU nodes per EP group"
+                    f"{backend} requires at least two complete multi-GPU nodes per EP group"
                 )
             if int(os.environ.get("LOCAL_RANK", "-1")) != dist.get_rank() % local_size:
-                raise ValueError("deep_ep_hybrid requires contiguous, node-major ranks")
-            self.intra_node = ExpertParallel(local_size, "deep_ep")
+                raise ValueError(f"{backend} requires contiguous, node-major ranks")
+            if backend == "deep_ep_hybrid":
+                self.intra_node = ExpertParallel(local_size, "deep_ep")
+            elif local_size != 8:
+                raise ValueError("deep_ep_internode normal mode requires eight ranks per node")
         # All world ranks must construct subgroups in the same order, even non-members.
         self.group, _ = dist.new_subgroups(group_size=size)
         self.rank = dist.get_rank(self.group)
@@ -109,7 +112,7 @@ class ExpertParallel:
             raise ValueError(
                 f"Expected activations [N,D], int64 ids and weights [N,K], received {x.shape}, {ids.shape}/{ids.dtype}, {weights.shape}"
             )
-        if self.backend == "deep_ep":
+        if self.backend in ("deep_ep", "deep_ep_internode"):
             from .deep_ep import combine, create_buffer, dispatch
 
             if x.dtype != torch.bfloat16 or not x.is_cuda:
@@ -122,6 +125,19 @@ class ExpertParallel:
                 raise ValueError(
                     f"DeepEP workspace expects {self.row_bytes} bytes per token, got {row_bytes}"
                 )
+            if self.backend == "deep_ep_internode":
+                # A native multi-node combine can sum partial BF16 rows in a
+                # different order on each replay. Send one row per assignment
+                # and combine slots on the source in a fixed FP32 order. This
+                # keeps the reference, rollout and trainable passes comparable.
+                slots = x[:, None, :].expand(-1, ids.size(1), -1).reshape(-1, x.size(1))
+                unit = weights.new_ones((len(slots), 1))
+                rows, local_ids, _, handle = dispatch(
+                    self.buffer, slots, ids.reshape(-1, 1), unit, experts
+                )
+                values = compute(rows, local_ids.flatten().long())
+                returned = combine(self.buffer, values, handle)
+                return _combine_slots(returned, weights)
             rows, local_ids, probs, handle = dispatch(self.buffer, x, ids, weights, experts)
             partial = _weighted_experts(rows, local_ids, probs, compute)
             return combine(self.buffer, partial, handle)

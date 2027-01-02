@@ -34,7 +34,7 @@ def _check_dispatch(ep: ExpertParallel, skewed: bool) -> None:
     source = torch.randn(n, 512, device=device, dtype=torch.bfloat16)
     scores = torch.randn(n, experts, device=device)
     if skewed:
-        scores[:, experts // ep.size :] = -100
+        scores[:, max(k, experts // ep.size) :] = -100
     ids = scores.topk(k, dim=-1).indices
     gains = torch.linspace(0.3, 1.5, experts, device=device)
     upstream = torch.randn_like(source)
@@ -59,6 +59,9 @@ def _check_dispatch(ep: ExpertParallel, skewed: bool) -> None:
 
     expected = run(False)
     actual = run(True)
+    if ep.backend == "deep_ep_internode":
+        torch.testing.assert_close(actual[0], expected[0], rtol=0, atol=0)
+        torch.testing.assert_close(run(True)[0], actual[0], rtol=0, atol=0)
     dist.all_reduce(expected[-1])
     for observed, oracle in zip(actual[:-1], expected[:-1], strict=True):
         torch.testing.assert_close(observed, oracle, rtol=0.025, atol=0.035)
@@ -116,8 +119,10 @@ def check_kernels(*, deep_ep: bool) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--deep-ep", action="store_true")
-    parser.add_argument(
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--deep-ep", action="store_true")
+    modes.add_argument("--internode", action="store_true", help="Test native DeepEP RDMA.")
+    modes.add_argument(
         "--hybrid",
         action="store_true",
         help="Exercise NCCL + node-local DeepEP across whole nodes.",
@@ -126,11 +131,12 @@ def main() -> None:
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
     dist.init_process_group("nccl", timeout=timedelta(seconds=180))
     try:
-        if args.hybrid:
-            ep = ExpertParallel(dist.get_world_size(), "deep_ep_hybrid")
+        if args.hybrid or args.internode:
+            transport = "deep_ep_internode" if args.internode else "deep_ep_hybrid"
+            ep = ExpertParallel(dist.get_world_size(), transport)
             for skewed in (False, True):
                 _check_dispatch(ep, skewed)
-            print(f"rank {ep.rank} deep_ep_hybrid passed", flush=True)
+            print(f"rank {ep.rank} {transport} passed", flush=True)
             return
         if dist.get_world_size() != 2:
             raise ValueError("Launch this check with two GPUs")

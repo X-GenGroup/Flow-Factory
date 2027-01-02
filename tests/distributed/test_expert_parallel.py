@@ -36,6 +36,7 @@ from flow_factory.models.parallelism.expert import ExpertParallel, _weighted_exp
         {"ep_size": 0},
         {"ep_backend": "deep_ep"},
         {"ep_backend": "deep_ep_hybrid"},
+        {"ep_backend": "deep_ep_internode"},
         {"ep_backend": "guess"},
     ],
 )
@@ -244,3 +245,14 @@ def test_deep_ep_placement_errors_precede_collectives(monkeypatch):
         ExpertParallel(16, "deep_ep")
     with pytest.raises(ValueError, match="complete"):
         ExpertParallel(8, "deep_ep_hybrid")
+    with pytest.raises(ValueError, match="complete"):
+        ExpertParallel(8, "deep_ep_internode")
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    monkeypatch.setattr(dist, "get_rank", lambda group=None: 0)
+    monkeypatch.setattr(dist, "new_subgroups", lambda group_size: ("world", None))
+    with pytest.raises(ValueError, match="eight ranks"):
+        monkeypatch.setenv("LOCAL_WORLD_SIZE", "4")
+        ExpertParallel(16, "deep_ep_internode")
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "8")
+    native = ExpertParallel(16, "deep_ep_internode")
+    assert native.group == "world" and native.intra_node is None

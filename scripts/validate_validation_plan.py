@@ -105,11 +105,16 @@ def validate_magi_ep(case: dict, world: int) -> None:
         f"{name}: MAGI-2 EP must divide both the placement and the expert count",
     )
     require(
-        case.get("ep_backend") in ("torch", "deep_ep", "deep_ep_hybrid"),
+        case.get("ep_backend") in ("torch", "deep_ep", "deep_ep_hybrid", "deep_ep_internode"),
         f"{name}: missing EP transport",
     )
     if case["ep_backend"] == "deep_ep":
         require(topo["ranks_per_node"] % degree == 0, f"{name}: deep_ep groups must be node-local")
+    if case["ep_backend"] == "deep_ep_internode":
+        require(
+            topo["ranks_per_node"] == 8 and degree > 8 and degree % 8 == 0,
+            f"{name}: native RDMA requires complete eight-rank nodes",
+        )
     if case["ep_backend"] == "deep_ep_hybrid":
         width = topo["ranks_per_node"]
         require(

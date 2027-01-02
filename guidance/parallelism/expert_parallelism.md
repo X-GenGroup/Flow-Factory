@@ -17,6 +17,7 @@ Size the job for the actual sequence lengths, reward model and hardware.
 | `ep_size: P` with P > 1 | Each rank holds 1/P of the routed weights in each head. Use LoRA on replicated projections. Routed matrices stay frozen and reload from the same base. |
 | `ep_backend: torch` | PyTorch collectives use the process group's backend. Use Gloo for CPU controls or NCCL on CUDA. |
 | `ep_backend: deep_ep` | Optional [DeepEP](https://github.com/deepseek-ai/DeepEP) normal-mode `Buffer` transport for node-local groups. Requires CUDA, NCCL and BF16 activations. |
+| `ep_backend: deep_ep_internode` | Native DeepEP normal mode over RDMA. Requires a compatible NVSHMEM installation and complete eight-GPU nodes in contiguous, node-major order. |
 | `ep_backend: deep_ep_hybrid` | NCCL between nodes, then DeepEP normal mode within each node. Use two or more whole nodes per group with contiguous, node-major ranks. |
 
 `P` must divide both the world size and 256. Groups contain consecutive ranks. Under DDP with 16
@@ -56,6 +57,7 @@ of routed weights. Under DDP the original BF16/FP32 checkpoint requires approxim
 | 8 | 32 | 142.81 GiB |
 | 16 | 16 | 88.81 GiB |
 | 32 | 8 | 61.81 GiB |
+| 64 | 4 | 48.31 GiB |
 
 Budget separately for activations, Qwen, VAEs, adapters, optimizer, reward models,
 communication buffers and temporary initialization copies. Eight 80 GiB GPUs cannot
@@ -81,18 +83,23 @@ modality-specific MLPs stay on the source.
    and activations, evaluates local experts, and reverses the exchange. The source
    applies the routing weights in FP32 and sums by original token. Autograd reverses
    the all-to-all operations, including empty receive sets.
-3. DeepEP sends one token per destination. The destination skips masked `-1` slots,
+3. Node-local DeepEP sends one token per destination. The destination skips masked `-1` slots,
    multiplies by the local router probabilities, then returns BF16 partial sums.
    Dispatch backward uses combine for activation and probability gradients. Combine
    backward redispatches through the saved handle. Partial-sum rounding can differ
    from the PyTorch path. Each group uses one synchronous workspace per model.
-4. For the hybrid transport, each source sends assignments to the same local rank
+4. The native inter-node mode sends one BF16 row per assignment through
+   DeepEP dispatch and combine. The source applies the original probabilities in
+   FP32 in slot order. This uses more traffic than a single row per destination
+   when a token selects several experts on that rank. It avoids variable BF16
+   reduction order during trajectory replay and preference reference scoring.
+5. For the hybrid transport, each source sends assignments to the same local rank
    on each destination node through NCCL. DeepEP routes node-relative IDs with
    unit coefficients. The original source restores the top-k order and weights in
    FP32. Empty receivers still participate in the two backward exchanges. This
    transport transfers one activation per assignment across nodes. Measure the
    traffic for your routing distribution.
-5. Token gradients are summed through the inverse permutation. DDP averages the
+6. Token gradients are summed through the inverse permutation. DDP averages the
    replicated trainable gradients once. Each rank's immutable expert buffers move
    with the model and stay outside replica broadcasts, master casts, optimizer and
    LoRA files. Training-state identity records the enabled EP size and transport.
@@ -229,10 +236,49 @@ The native smoke test uses the released weights and codecs with six frames at
 ReFL differentiates through a test media reward. Test full-resolution data and
 your production reward service separately.
 
-To use both transports in one job, set `--transport deep_ep_hybrid` in the
-multi-node command. Run `tests/gpu/test_magi2_ep_cuda.py --hybrid` under the same
-launcher first. It compares output, input, router and expert gradients against
-a local reference, including routing all tokens to one rank. The node width
-comes from `LOCAL_WORLD_SIZE` and is part of the resume identity. Both DeepEP
-modes fail explicitly if their dependencies or placement are missing. The
-native inter-node NVSHMEM dispatch path is outside this contract.
+### Verify cross-node transports
+
+Use an RDMA-capable build of DeepEP exposing the normal-mode `Buffer` API.
+Match its PyTorch, CUDA and NVSHMEM binaries on all ranks. Confirm RDMA
+interfaces, GPU affinity and distinct host identities with your cluster operator.
+Run `tests/gpu/test_magi2_ep_cuda.py --internode` under the same multi-node
+launcher before training. It checks exact slot-order replay, unbalanced routing,
+empty receivers and the input, router and expert derivatives. For the hybrid
+backend, use `--hybrid` instead. Neither mode auto-selects the other. Node width
+is part of the resume identity for these transports.
+
+### Profile real training
+
+The following example uses eight nodes with eight GPUs each. Supply at least
+12 complete SFT samples for three global optimizer updates. Use a fresh output
+directory for each run. Keep the dataset, order, seed, topology and precision
+fixed when comparing EP sizes or transports.
+
+```bash
+torchrun --nnodes=8 --nproc-per-node=8 --node-rank="$NODE_RANK" \
+  --master-addr="$MASTER_ADDR" --master-port="$MASTER_PORT" \
+  tests/gpu/test_magi2_training.py sft --layout combo --native \
+  --ep 64 --cp 8 --transport deep_ep_internode --lora-rank 16 \
+  --dataset-dir "$DATASET" --resolution 512 896 --frames 25 --fps 12.5 \
+  --epochs 1 --profile --min-updates 3 --output "$NEW_RUN"
+```
+
+Choose `offline_dpo` for preference pairs. For `grpo`, `nft` or `refl`, pass
+`--rewards path/to/rewards.yaml` with a top-level `rewards` list and the
+corresponding media scoring model. Use differentiable PickScore for ReFL.
+Use prompts alone for `dmd2` and `tdm`. For online or distillation runs,
+set `--epochs` and `--denoising-steps` explicitly. Each rank writes a JSON
+record with synchronized update intervals, losses, pre-clip gradient norms,
+parameter changes, setup peak and per-interval peak allocated and reserved
+CUDA memory. The intervals include acquisition, reward and replay when used.
+Exclude startup and report warmup separately. Take the maximum rank time for
+each update and distinguish pairs, trajectories and optimizer updates.
+
+Optionally pass `--capture-ep-input` to store one rank-local activation for
+each process. Treat these files as private data. Replay them under the same
+launcher using `tests/gpu/benchmark_magi2_ep.py --input-dir "$NEW_RUN" --ep 64
+--transport deep_ep_internode`. This compares one routed layer at EP1 and
+EP64 on identical activations and upstream gradients. It reports the median
+and p95 maximum-rank latency, tokens/s, allocator peaks and relative L2
+errors. These measurements exclude the rest of the transformer, the codecs,
+the optimizer and external allocations such as NVSHMEM.

@@ -46,7 +46,8 @@ class ParallelismArguments(ArgABC):
     ``ep_size`` overlays contiguous groups of physical ranks. It never reduces
     sample count or adds an Accelerate mesh dimension. The ``ep_backend``
     dispatcher uses PyTorch all-to-all, DeepEP normal mode, or NCCL between
-    nodes with DeepEP within each node (deep_ep_hybrid).
+    nodes with DeepEP within each node (deep_ep_hybrid), or native DeepEP
+    RDMA across complete eight-rank nodes (deep_ep_internode).
 
     Every size is optional and defaults to ``None``. An omitted ``dp_shard_size``
     uses ``world_size / (dp_replicate_size * tp_size * cp_size)``; other omitted
@@ -153,9 +154,9 @@ class ParallelismArguments(ArgABC):
             raise ValueError(
                 f"parallelism.ep_size must be a positive integer, received {self.ep_size!r}"
             )
-        if self.ep_backend not in ("torch", "deep_ep", "deep_ep_hybrid"):
+        if self.ep_backend not in ("torch", "deep_ep", "deep_ep_hybrid", "deep_ep_internode"):
             raise ValueError(
-                f"parallelism.ep_backend must be torch, deep_ep or deep_ep_hybrid, received {self.ep_backend!r}"
+                f"parallelism.ep_backend must be torch, deep_ep, deep_ep_hybrid or deep_ep_internode, received {self.ep_backend!r}"
             )
         if self.ep_backend != "torch" and self.ep_size == 1:
             raise ValueError(f"parallelism.ep_backend={self.ep_backend} requires ep_size > 1")

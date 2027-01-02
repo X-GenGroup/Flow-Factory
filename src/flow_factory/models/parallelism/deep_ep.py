@@ -61,6 +61,8 @@ def create_buffer(group: dist.ProcessGroup, row_bytes: int) -> Any:
         configs.append(config(size, **kwargs))
     nvl = max(c.get_nvl_buffer_size_hint(row_bytes, size) for c in configs)
     rdma = max(c.get_rdma_buffer_size_hint(row_bytes, size) for c in configs)
+    if size > 8 and rdma <= 0:
+        raise RuntimeError("DeepEP returned no RDMA workspace for multi-node dispatch")
     return buffer(group, nvl, rdma)
 
 

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import time
 import wave
@@ -96,10 +97,11 @@ def _fixture(root, native, ep, dp, mode):
 def _config(root, options, world):
     mode, backend, transport = options.algorithm, options.layout, options.transport
     ep = options.ep or world
-    tp = cp = 2 if backend == "combo" else 1
+    tp = 2 if backend == "combo" else 1
+    cp = options.cp if backend == "combo" else 1
     dp = world // tp // cp
     native = options.native
-    frames = 6
+    frames = options.frames
     offline = mode in ("sft", "offline_dpo")
     distill = mode in ("tdm", "dmd2")
     conf = yaml.safe_load(
@@ -124,17 +126,18 @@ def _config(root, options, world):
         dataloader_num_workers=0,
         preprocess_parallelism="local" if options.node_local else "global",
     )
-    conf["data"]["datasets"][0].update(dataset_dir=str(root))
+    conf["data"]["datasets"][0].update(dataset_dir=str(options.dataset_dir or root))
     conf["model"].update(
         model_name_or_path=os.environ["MAGI2_CKPT_ROOT"] if native else str(root),
-        lora_rank=2,
-        lora_alpha=4,
+        lora_rank=options.lora_rank,
+        lora_alpha=2 * options.lora_rank,
     )
     train = conf["train"]
     train.update(
-        resolution=[16, 16],
+        resolution=options.resolution,
         num_frames=frames,
-        num_inference_steps=3,
+        frame_rate=options.fps,
+        num_inference_steps=options.denoising_steps or 3,
         max_epochs=options.epochs,
         seed=17,
     )
@@ -181,7 +184,9 @@ def _config(root, options, world):
             )
             conf["rewards"] = []
             if mode == "tdm":
-                train.update(num_inference_steps=2, gradient_accumulation_steps=2)
+                train.update(
+                    num_inference_steps=options.denoising_steps or 2, gradient_accumulation_steps=2
+                )
             conf["optimizers"] = [
                 dict(
                     name=role,
@@ -192,6 +197,8 @@ def _config(root, options, world):
                 )
                 for role in ("generator", "fake")
             ]
+    if options.rewards is not None:
+        conf["rewards"] = yaml.safe_load(options.rewards.read_text())["rewards"]
     conf["log"].update(
         save_dir=str(options.output / "runs"),
         save_freq=int(options.save_state),
@@ -251,7 +258,7 @@ def _run(trainer, options, config):
     if expected == "FSDP":
         assert accelerator.state.fsdp_plugin.fsdp_version == 2
     if options.layout == "combo":
-        assert model.context_mesh.size() == 2 and banks[0].sequence_mesh.size() == 2
+        assert model.context_mesh.size() == options.cp and banks[0].sequence_mesh.size() == 2
         assert any(
             "linear_qkv" in name and any(getattr(p, "dim", None) == 1 for p in param.placements)
             for name, param in model.named_parameters()
@@ -261,8 +268,57 @@ def _run(trainer, options, config):
     initial = {k: _local(p) for k, p in params.items()}
     metrics = {}
     log_data = trainer.log_data
+    updates = []
+    reward_stats = {}
+    last_time = None
+    setup_peak = torch.cuda.max_memory_allocated()
 
     def observe(data, step):
+        nonlocal last_time
+        if options.profile:
+            if updates and any(k.startswith("timing/") for k in data):
+                timing = {
+                    k.removeprefix("timing/"): float(v)
+                    for k, v in data.items()
+                    if k.startswith("timing/")
+                }
+                assert all(math.isfinite(t) and t >= 0 for t in timing.values()), timing
+                updates[-1].setdefault("timing", {}).update(timing)
+            # Online acquisition reports its group statistics before replay.
+            reward_stats.update(
+                {
+                    k.removeprefix("train/"): float(v)
+                    for k, v in data.items()
+                    if k.startswith("train/reward_")
+                }
+            )
+        if options.profile and any(
+            key.startswith("train/") and key.endswith("grad_norm") for key in data
+        ):
+            torch.cuda.synchronize()
+            now = time.perf_counter()
+            stats = {
+                k.removeprefix("train/"): float(v)
+                for k, v in data.items()
+                if k.startswith("train/")
+                and ("loss" in k or k.endswith("grad_norm") or "ratio_" in k or "reward" in k)
+            }
+            stats.update(reward_stats)
+            reward_stats.clear()
+            assert all(math.isfinite(value) for value in stats.values()), stats
+            assert all(v > 0 for k, v in stats.items() if k.endswith("grad_norm")), stats
+            row = dict(
+                step=int(step),
+                seconds=now - last_time,
+                allocated_bytes=torch.cuda.max_memory_allocated(),
+                reserved_bytes=torch.cuda.max_memory_reserved(),
+                metrics=stats,
+            )
+            updates.append(row)
+            if rank == 0:
+                print("UPDATE", json.dumps(row), flush=True)
+            torch.cuda.reset_peak_memory_stats()
+            last_time = now
         for key, value in data.items():
             if key.startswith("train/"):
                 metrics.setdefault(key.removeprefix("train/"), value)
@@ -271,8 +327,20 @@ def _run(trainer, options, config):
     scores = []
     with ExitStack() as stack:
         stack.enter_context(patch.object(trainer, "log_data", observe))
+        if options.capture_ep_input:
+
+            def capture(module, inputs):
+                handle.remove()
+                rows = inputs[0].detach().to(device="cpu", copy=True).contiguous()
+                torch.save(rows, options.output / f"ep-input-{rank}.pt")
+
+            handle = banks[0].register_forward_pre_hook(capture)
+            stack.callback(handle.remove)
         if options.algorithm == "refl":
-            from tests.distributed.refl_reward import MediaReward
+            if options.rewards is not None:
+                from flow_factory.rewards.pick_score import PickScoreRewardModel as MediaReward
+            else:
+                from tests.distributed.refl_reward import MediaReward
 
             score = MediaReward.score_differentiable
 
@@ -283,11 +351,26 @@ def _run(trainer, options, config):
                 return result
 
             stack.enter_context(patch.object(MediaReward, "score_differentiable", record_reward))
+        if options.profile:
+            dist.barrier()
+            torch.cuda.synchronize()
+            torch.cuda.reset_peak_memory_stats()
+            last_time = time.perf_counter()
         trainer.start()
+        if options.profile:
+            assert len(updates) >= options.min_updates, len(updates)
     assert trainer.step > 0
     checks = {}
     if options.algorithm in ("grpo", "nft"):
-        checks["reward_std"] = float(metrics["reward_member_std"])
+        # Names come from the reward configuration. Between-prompt variance
+        # alone cannot produce advantages within a rollout group.
+        deviations = [
+            float(value)
+            for name, value in metrics.items()
+            if name.startswith("reward_") and name.endswith("_group_std_mean")
+        ]
+        assert deviations and all(math.isfinite(x) for x in deviations), deviations
+        checks["reward_std"] = max(deviations)
         assert 0 < checks["reward_std"] < float("inf")
     if options.algorithm == "refl":
         values = torch.cat(scores)
@@ -356,8 +439,24 @@ def _run(trainer, options, config):
         checks=checks,
         fsdp_version=accelerator.state.fsdp_plugin.fsdp_version if expected == "FSDP" else None,
         gradient_norms={k: float(metrics[k]) for k in norms},
-        peak_GiB=round(torch.cuda.max_memory_allocated() / 2**30, 3),
+        peak_GiB=round(
+            max(
+                setup_peak,
+                torch.cuda.max_memory_allocated(),
+                *(u["allocated_bytes"] for u in updates),
+            )
+            / 2**30,
+            3,
+        ),
     )
+    if options.profile:
+        result.update(
+            updates=updates,
+            setup_peak_bytes=setup_peak,
+            resolution=options.resolution,
+            frames=options.frames,
+            fps=options.fps,
+        )
     (options.output / f"rank-{rank}.json").write_text(json.dumps(result))
     print("RESULT", json.dumps(result), flush=True)
 
@@ -369,7 +468,9 @@ def main():
     )
     parser.add_argument("--layout", choices=("ddp", "fsdp2", "combo"), default="combo")
     parser.add_argument(
-        "--transport", choices=("torch", "deep_ep", "deep_ep_hybrid"), default="torch"
+        "--transport",
+        choices=("torch", "deep_ep", "deep_ep_hybrid", "deep_ep_internode"),
+        default="torch",
     )
     parser.add_argument("--ep", type=int)
     parser.add_argument("--output", type=Path, required=True)
@@ -381,6 +482,31 @@ def main():
     parser.add_argument(
         "--node-local", action="store_true", help="Generate identical node-local inputs and caches."
     )
+    parser.add_argument(
+        "--dataset-dir", type=Path, help="Existing local Flow-Factory dataset, read-only."
+    )
+    parser.add_argument(
+        "--rewards",
+        type=Path,
+        help="YAML rewards for the online benchmark. Use PickScore for ReFL.",
+    )
+    parser.add_argument(
+        "--resolution", type=int, nargs=2, default=[16, 16], metavar=("HEIGHT", "WIDTH")
+    )
+    parser.add_argument("--frames", type=int, default=6)
+    parser.add_argument("--fps", type=float, default=25.0)
+    parser.add_argument("--cp", type=int, choices=(2, 4, 8), default=2)
+    parser.add_argument("--denoising-steps", type=int)
+    parser.add_argument("--lora-rank", type=int, default=2)
+    parser.add_argument(
+        "--capture-ep-input",
+        action="store_true",
+        help="Export the first routed layer's local inputs for a private benchmark replay.",
+    )
+    parser.add_argument(
+        "--profile", action="store_true", help="Record synchronized per-update metrics."
+    )
+    parser.add_argument("--min-updates", type=int, default=1)
     parser.add_argument("--epochs", type=int, default=1)
     parser.add_argument("--save-state", action="store_true")
     parser.add_argument(
@@ -398,11 +524,22 @@ def main():
     ep = options.ep or world
     if options.check_kernels and int(os.environ["LOCAL_WORLD_SIZE"]) != world:
         parser.error("Use --check-kernels on a single node or run the standalone --hybrid oracle.")
-    dp = world // 4 if options.layout == "combo" else world
-    if ep < 2 or world % ep or dp < 2 or (options.layout == "combo" and world % 4):
-        parser.error(
-            "Use at least two data ranks, EP dividing world, and a multiple of four ranks for combo."
-        )
+    mesh = 2 * options.cp if options.layout == "combo" else 1
+    dp = world // mesh
+    online = options.algorithm in ("grpo", "nft", "refl")
+    if options.dataset_dir is not None:
+        if not options.dataset_dir.is_dir() or not options.native:
+            parser.error("Supply a local dataset directory and --native")
+        if online and not options.rewards:
+            parser.error("Specify real --rewards when using an online dataset")
+    elif (options.frames, options.resolution, options.fps) != (6, [16, 16], 25.0):
+        parser.error("Changing fixture geometry requires --dataset-dir")
+    if options.rewards is not None and not online:
+        parser.error("--rewards requires an online trainer")
+    if options.min_updates != 1 and not options.profile:
+        parser.error("--min-updates requires --profile")
+    if ep < 2 or world % ep or dp < 2 or world % mesh:
+        parser.error("Use at least two data ranks with EP and TP × CP dividing the world.")
     if options.layout != "ddp":
         os.environ.update(
             ACCELERATE_USE_FSDP="true",
@@ -422,7 +559,8 @@ def main():
         if (local if options.node_local else rank) == 0:
             if (root / "ready").exists():
                 raise FileExistsError("Use a new output directory for each run")
-            _fixture(root, options.native, ep, dp, options.algorithm)
+            if options.dataset_dir is None:
+                _fixture(root, options.native, ep, dp, options.algorithm)
             (root / "ready").touch()
         else:
             deadline = time.monotonic() + 180
