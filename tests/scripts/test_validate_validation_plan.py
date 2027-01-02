@@ -1256,3 +1256,59 @@ def test_reward_cp_evidence_requires_declared_eight_rank_numerical_case(plan, ca
     case["topology"].update(ranks_per_node=4, tp=1)
     with pytest.raises(ValueError, match="DP2 TP2 CP2"):
         validator.validate_plan(plan)
+
+
+@pytest.mark.parametrize("transport", ["torch", "deep_ep"])
+def test_magi_ep_overlays_existing_ranks_and_requires_observed_ownership(plan, transport):
+    case = plan["cases"][0]
+    case.update(
+        backend="fsdp2",
+        qa="Q2",
+        execution_capability="magi2-lora-ep-v1",
+        ep_backend=transport,
+        sequence_parallel=True,
+    )
+    case["topology"].update(ranks_per_node=8, dp_shard=2, tp=2, cp=2, ep=8)
+    case["oracle"].update(kind="numerical")
+    actual = results(plan)
+    observed = actual["cases"][0]["observations"]
+    observed.update(
+        execution_capability=case["execution_capability"],
+        elementwise_comparison=True,
+        nonzero_gradients=True,
+        ep_backend=transport,
+        ep_size=8,
+        sequence_parallel=True,
+        expert_ownership=True,
+        optimizer_update=True,
+    )
+    assert check(plan, actual)["status"] == "pass"
+    for key in (
+        "expert_ownership",
+        "ep_backend",
+        "ep_size",
+        "sequence_parallel",
+        "optimizer_update",
+    ):
+        invalid = copy.deepcopy(actual)
+        del invalid["cases"][0]["observations"][key]
+        with pytest.raises(ValueError, match="ownership"):
+            check(plan, invalid)
+    for change in ({"ep": 3}, {"ep": 16}, {"tp": 1}, {"dp_shard": 1}, {"ranks_per_node": 64}):
+        invalid = copy.deepcopy(plan)
+        invalid["cases"][0]["topology"].update(change)
+        with pytest.raises(ValueError):
+            validator.validate_plan(invalid)
+    hybrid = copy.deepcopy(plan)
+    test = hybrid["cases"][0]
+    test["ep_backend"] = "deep_ep_hybrid"
+    with pytest.raises(ValueError, match="complete nodes"):
+        validator.validate_plan(hybrid)
+    test["topology"].update(nodes=2, ranks_per_node=4)
+    validator.validate_plan(hybrid)
+    test["ep_backend"] = "deep_ep"
+    with pytest.raises(ValueError, match="node-local"):
+        validator.validate_plan(hybrid)
+    case["backend"] = "ddp"
+    with pytest.raises(ValueError, match="requires FSDP2"):
+        validator.validate_plan(plan)

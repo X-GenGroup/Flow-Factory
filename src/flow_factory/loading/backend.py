@@ -31,6 +31,7 @@ from torch.distributed.tensor import DTensor
 from ..utils.logger_utils import setup_logger
 from .checkpoint_slices import checkpoint_reader
 from .domain import ComponentRole, LoadPlan
+from .expert_shards import local_expert_buffers
 from .materialization import ParameterSource, detach_parameters_to_meta
 
 logger = setup_logger(__name__)
@@ -189,7 +190,10 @@ class FSDPBackendLoadRuntime(BackendLoadRuntime):
             return
         tensors = {}
         for index, module in enumerate(modules):
+            local_buffers = set(local_expert_buffers(module))
             for name, tensor in (*module.named_parameters(), *module.named_buffers()):
+                if name in local_buffers:
+                    continue
                 # Every rank reads checkpoint-backed values from the same checkpoint.
                 if checkpoint_reader(tensor) is None:
                     tensors.setdefault(id(tensor), (f"{index}.{name}", tensor))

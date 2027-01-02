@@ -12,7 +12,7 @@ updates, source routing and checkpointing use the shared trainer owners.
 
 ## Model coverage
 
-All 19 registered adapters expose differentiable decoding. Existing model-specific
+All registered adapters expose differentiable decoding. Existing model-specific
 input conditions, supported batch sizes and parallel layouts continue to apply.
 
 | Model adapters | Decoded media | Model-owned operations |

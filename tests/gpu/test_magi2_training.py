@@ -1,0 +1,440 @@
+# Copyright 2026 Jayce-Ping
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Run an actual MAGI-2 LoRA update with torchrun. See guidance/parallelism/expert_parallelism.md."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import time
+import wave
+from contextlib import ExitStack, nullcontext
+from pathlib import Path
+from unittest.mock import patch
+
+import av
+import numpy as np
+import torch
+import yaml
+from safetensors import safe_open
+from torch import distributed as dist
+
+from flow_factory.hparams import Arguments
+from flow_factory.models.magi2.moe import MultiHeadExperts
+from flow_factory.models.magi2.transformer import MagiConfig
+from flow_factory.trainers.loader import load_trainer
+from tests.distributed import magi2_fixture
+
+
+def _clip(root, index, frames):
+    with av.open(str(root / f"v{index}.mp4"), mode="w") as file:
+        stream = file.add_stream("mpeg4", rate=25)
+        stream.width = stream.height = 16
+        stream.pix_fmt = "yuv420p"
+        for j in range(frames):
+            frame = av.VideoFrame.from_ndarray(
+                np.full((16, 16, 3), index * 154 + 10 * j, dtype=np.uint8), format="rgb24"
+            )
+            file.mux(stream.encode(frame))
+        file.mux(stream.encode())
+    with wave.open(str(root / f"a{index}.wav"), "wb") as w:
+        w.setnchannels(2)
+        w.setsampwidth(2)
+        w.setframerate(44100)
+        x = (np.sin(np.arange(1764 * frames) * 0.112) * 2400 * (index + 1)).astype("<i2")
+        w.writeframes(np.repeat(x, 2).tobytes())
+    return {
+        "media": [
+            {"type": "video", "path": f"v{index}.mp4", "fps": 25.0},
+            {"type": "audio", "path": f"a{index}.wav", "sample_rate": 44100},
+        ]
+    }
+
+
+def _fixture(root, native, ep, dp, mode):
+    if not native:
+        cfg = magi2_fixture.tiny_config().model_dump()
+        cfg.update(hidden_size=64, num_heads_q=4, num_heads_kv=2, head_dim=32)
+        cfg["moe_config"].update(
+            num_experts=max(16, ep), split_merge_intermediate_size=128, expert_intermediate_size=64
+        )
+        magi2_fixture.write_checkpoint(root / "base", MagiConfig(**cfg))
+    if mode in ("sft", "offline_dpo"):
+        sup = (
+            {"type": "demonstration", "target": _clip(root, 0, 6)}
+            if mode == "sft"
+            else {"type": "preference", "chosen": _clip(root, 0, 6), "rejected": _clip(root, 1, 6)}
+        )
+        recs = [
+            json.dumps(
+                {
+                    "schema_version": 2,
+                    "input": {"prompt": f"A blue bird {i}", "media": []},
+                    "supervision": sup,
+                }
+            )
+            for i in range(dp)
+        ]
+        (root / "train.jsonl").write_text("\n".join(recs) + "\n")
+    else:
+        (root / "train.txt").write_text("".join(f"A blue bird {i}\n" for i in range(max(4, dp))))
+
+
+def _config(root, options, world):
+    mode, backend, transport = options.algorithm, options.layout, options.transport
+    ep = options.ep or world
+    tp = cp = 2 if backend == "combo" else 1
+    dp = world // tp // cp
+    native = options.native
+    frames = 6
+    offline = mode in ("sft", "offline_dpo")
+    distill = mode in ("tdm", "dmd2")
+    conf = yaml.safe_load(
+        Path(f"examples/{mode if offline else 'grpo'}/lora/magi2/default.yaml").read_text()
+    )
+    conf.update(
+        config_file=None,
+        num_processes=world,
+        num_machines=int(os.getenv("GROUP_WORLD_SIZE", 1)),
+        parallelism=dict(ep_size=ep, ep_backend=transport, target_materialization="replicated"),
+    )
+    if backend != "ddp":
+        conf["parallelism"].update(
+            dp_shard_size=dp, tp_size=tp, cp_size=cp, sequence_parallel=tp > 1
+        )
+    if cp > 1:
+        conf["acceleration"] = {
+            "shared": [dict(name="attention_backend", params={"backend": "native"})]
+        }
+    conf["data"].update(
+        cache_dir=str(root / "cache"),
+        dataloader_num_workers=0,
+        preprocess_parallelism="local" if options.node_local else "global",
+    )
+    conf["data"]["datasets"][0].update(dataset_dir=str(root))
+    conf["model"].update(
+        model_name_or_path=os.environ["MAGI2_CKPT_ROOT"] if native else str(root),
+        lora_rank=2,
+        lora_alpha=4,
+    )
+    train = conf["train"]
+    train.update(
+        resolution=[16, 16],
+        num_frames=frames,
+        num_inference_steps=3,
+        max_epochs=options.epochs,
+        seed=17,
+    )
+    if not offline:
+        train.update(
+            trainer_type=mode,
+            shuffle_samples=False,
+            unique_sample_num_per_epoch=dp,
+            group_size=1 if distill or mode == "refl" else 2,
+            offload_samples_to_cpu=False,
+        )
+        conf["scheduler"] = (
+            dict(dynamics_type="ODE", noise_level=0.0)
+            if mode != "grpo"
+            else dict(dynamics_type="CPS", noise_level=0.8, num_sde_steps=1, sde_steps=[0], seed=17)
+        )
+        conf["rewards"] = [
+            dict(
+                name="member",
+                reward_model="tests.distributed.wan_online_reward.MemberReward",
+                device="cpu",
+                batch_size=2,
+            )
+        ]
+        if mode == "refl":
+            conf["rewards"] = [
+                dict(
+                    name="media",
+                    reward_model="tests.distributed.refl_reward.MediaReward",
+                    device="cuda",
+                )
+            ]
+            train.pop("kl_beta")
+            train.update(refl_reward_scale=0.001, refl_reward_target=1.0)
+        if mode == "nft":
+            train.update(nft_beta=0.1)
+        if distill:
+            train.pop("kl_beta")
+            train.update(
+                real_guidance_scale=1.0,
+                replay_rtol=0.0,
+                replay_atol=0.0,
+                gradient_accumulation_steps=1,
+            )
+            conf["rewards"] = []
+            if mode == "tdm":
+                train.update(num_inference_steps=2, gradient_accumulation_steps=2)
+            conf["optimizers"] = [
+                dict(
+                    name=role,
+                    learning_rate=1.0e-4,
+                    eps=1.0e-4,
+                    max_grad_norm=1.0,
+                    update_frequency=1,
+                )
+                for role in ("generator", "fake")
+            ]
+    conf["log"].update(
+        save_dir=str(options.output / "runs"),
+        save_freq=int(options.save_state),
+        run_name="magi2",
+        verbose=False,
+        save_model_only=not options.save_state,
+    )
+
+    if options.resume:
+        conf["model"].update(resume_type="state", resume_path=str(options.resume))
+    return Arguments.from_dict(conf)
+
+
+def _verify_bank(model, base, ep, transport):
+    """Verify actual buffers after preparation against the canonical head-major checkpoint."""
+    index = json.loads((base / "model.safetensors.index.json").read_text())["weight_map"]
+    banks = [m for m in model.modules() if isinstance(m, MultiHeadExperts)]
+    assert banks and len(banks) == len(banks[0].config.moe_layers)
+    for layer, bank in zip(banks[0].config.moe_layers, banks, strict=True):
+        assert (
+            bank.ep.size == ep
+            and bank.ep.backend == transport
+            and bank.ep.rank == dist.get_rank() % ep
+        )
+        count = bank.config.num_experts // ep
+        assert len(bank.shards) == bank.config.num_heads
+        # Check each layer on every rank, rotating the selected head across layers.
+        head = layer % len(bank.shards)
+        start = head * bank.config.num_experts + bank.ep.rank * count
+        for attr in ("W_gate_up", "W_down"):
+            name = f"block.layers.{layer}.mlp.moe_mlp.{attr}"
+            actual = getattr(bank.shards[head], attr)
+            assert actual.shape[0] == count and actual.is_cuda and not actual.requires_grad
+            with safe_open(base / index[name], framework="pt") as f:
+                expected = f.get_slice(name)[start : start + count, :2, :8]
+            torch.testing.assert_close(actual[:, :2, :8].cpu(), expected, rtol=0, atol=0)
+    return banks
+
+
+def _local(value):
+    value = value.detach()
+    return (value.to_local() if hasattr(value, "to_local") else value).float().clone()
+
+
+def _run(trainer, options, config):
+    accelerator = trainer.accelerator
+    rank = dist.get_rank()
+    plan = config.parallelism_args
+    modules = trainer.adapter.component_variant_registry.bundle_members()
+    model = modules["transformer"]
+    banks = _verify_bank(
+        model, Path(config.model_args.model_name_or_path) / "base", plan.ep_size, plan.ep_backend
+    )
+    assert (banks[0].sequence_mesh is not None) == bool(plan.sequence_parallel)
+    expected = "MULTI_GPU" if options.layout == "ddp" else "FSDP"
+    assert accelerator.distributed_type.value == expected
+    if expected == "FSDP":
+        assert accelerator.state.fsdp_plugin.fsdp_version == 2
+    if options.layout == "combo":
+        assert model.context_mesh.size() == 2 and banks[0].sequence_mesh.size() == 2
+        assert any(
+            "linear_qkv" in name and any(getattr(p, "dim", None) == 1 for p in param.placements)
+            for name, param in model.named_parameters()
+        )
+    params = {name: p for name, p in model.named_parameters() if ".lora_" in name}
+    assert params
+    initial = {k: _local(p) for k, p in params.items()}
+    metrics = {}
+    log_data = trainer.log_data
+
+    def observe(data, step):
+        for key, value in data.items():
+            if key.startswith("train/"):
+                metrics.setdefault(key.removeprefix("train/"), value)
+        return log_data(data, step)
+
+    scores = []
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(trainer, "log_data", observe))
+        if options.algorithm == "refl":
+            from tests.distributed.refl_reward import MediaReward
+
+            score = MediaReward.score_differentiable
+
+            def record_reward(self, **kwargs):
+                result = score(self, **kwargs)
+                assert result.rewards.requires_grad
+                scores.append(result.rewards.detach().float().flatten())
+                return result
+
+            stack.enter_context(patch.object(MediaReward, "score_differentiable", record_reward))
+        trainer.start()
+    assert trainer.step > 0
+    checks = {}
+    if options.algorithm in ("grpo", "nft"):
+        checks["reward_std"] = float(metrics["reward_member_std"])
+        assert 0 < checks["reward_std"] < float("inf")
+    if options.algorithm == "refl":
+        values = torch.cat(scores)
+        low, high = values.min(), values.max()
+        dist.all_reduce(low, op=dist.ReduceOp.MIN)
+        dist.all_reduce(high, op=dist.ReduceOp.MAX)
+        checks["reward_range"] = float(high - low)
+        assert 0 < checks["reward_range"] < float("inf")
+    if options.algorithm == "grpo" and not options.resume:
+        checks.update(ratio_min=float(metrics["ratio_min"]), ratio_max=float(metrics["ratio_max"]))
+        assert checks["ratio_min"] == checks["ratio_max"] == 1.0
+    if options.algorithm == "offline_dpo" and not options.resume:
+        for arm in ("w", "l"):
+            checks[f"initial_{arm}_error_delta"] = float(metrics[f"theta_{arm}_err"]) - float(
+                metrics[f"ref_{arm}_err"]
+            )
+            assert checks[f"initial_{arm}_error_delta"] == 0
+    if options.transport != "torch":
+        ep = banks[0].ep
+        if options.transport == "deep_ep_hybrid":
+            ep = ep.intra_node
+            assert ep is not None and ep.size == int(os.environ["LOCAL_WORLD_SIZE"])
+        assert ep.buffer is not None
+    values = {k: _local(p) for k, p in params.items()}
+    roles = ["default", "fake"] if options.algorithm in ("dmd2", "tdm") else ["default"]
+    deltas = {}
+    norms = ["fake_grad_norm", "generator_grad_norm"] if len(roles) > 1 else ["grad_norm"]
+    for key in norms:
+        value = float(metrics[key])
+        assert 0 < value < float("inf"), (key, value)
+    for role in roles:
+        changes = [
+            (values[k] - initial[k]).abs().max()
+            for k in params
+            if f".{role}." in k and values[k].numel()
+        ]
+        # Some LoRA dimensions can be smaller than the FSDP shard group.
+        delta = (
+            torch.stack(changes).max() if changes else torch.zeros((), device=accelerator.device)
+        )
+        dist.all_reduce(delta, op=dist.ReduceOp.MAX)
+        assert torch.isfinite(delta) and delta > 0, (role, delta)
+        deltas[role] = float(delta)
+    if options.compare:
+        baseline = torch.load(
+            options.compare / f"rank-{rank}.pt", map_location="cpu", weights_only=True
+        )
+        torch.testing.assert_close(
+            {k: v.cpu() for k, v in values.items()}, baseline, rtol=0, atol=0
+        )
+    torch.save({k: v.cpu() for k, v in values.items()}, options.output / f"rank-{rank}.pt")
+    result = dict(
+        rank=rank,
+        mode=options.algorithm,
+        case="native" if options.native else "tiny",
+        backend=expected,
+        world=dist.get_world_size(),
+        ep=plan.ep_size,
+        tp=plan.effective_tensor_parallel_size,
+        cp=plan.effective_context_parallel_size,
+        sp=bool(plan.sequence_parallel),
+        transport=plan.ep_backend,
+        step=trainer.step,
+        deltas=deltas,
+        checked_banks=len(banks),
+        checks=checks,
+        fsdp_version=accelerator.state.fsdp_plugin.fsdp_version if expected == "FSDP" else None,
+        gradient_norms={k: float(metrics[k]) for k in norms},
+        peak_GiB=round(torch.cuda.max_memory_allocated() / 2**30, 3),
+    )
+    (options.output / f"rank-{rank}.json").write_text(json.dumps(result))
+    print("RESULT", json.dumps(result), flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "algorithm", choices=("sft", "offline_dpo", "grpo", "nft", "refl", "dmd2", "tdm")
+    )
+    parser.add_argument("--layout", choices=("ddp", "fsdp2", "combo"), default="combo")
+    parser.add_argument(
+        "--transport", choices=("torch", "deep_ep", "deep_ep_hybrid"), default="torch"
+    )
+    parser.add_argument("--ep", type=int)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument(
+        "--native",
+        action="store_true",
+        help="Use MAGI2_CKPT_ROOT, including native text and AV codecs.",
+    )
+    parser.add_argument(
+        "--node-local", action="store_true", help="Generate identical node-local inputs and caches."
+    )
+    parser.add_argument("--epochs", type=int, default=1)
+    parser.add_argument("--save-state", action="store_true")
+    parser.add_argument("--resume", type=Path)
+    parser.add_argument(
+        "--compare", type=Path, help="Directory containing the uninterrupted run's rank files."
+    )
+    options = parser.parse_args()
+    rank, local, world = (int(os.environ[k]) for k in ("RANK", "LOCAL_RANK", "WORLD_SIZE"))
+    torch.cuda.set_device(local)
+    ep = options.ep or world
+    dp = world // 4 if options.layout == "combo" else world
+    if ep < 2 or world % ep or dp < 2 or (options.layout == "combo" and world % 4):
+        parser.error(
+            "Use at least two data ranks, EP dividing world, and a multiple of four ranks for combo."
+        )
+    if options.layout != "ddp":
+        os.environ.update(
+            ACCELERATE_USE_FSDP="true",
+            FSDP_VERSION="2",
+            FSDP_AUTO_WRAP_POLICY="TRANSFORMER_BASED_WRAP",
+            FSDP_TRANSFORMER_CLS_TO_WRAP="MagiBlock",
+            FSDP_CPU_RAM_EFFICIENT_LOADING="false",
+            FSDP_RESHARD_AFTER_FORWARD="true",
+            FSDP_ACTIVATION_CHECKPOINTING="true",
+        )
+
+    options.output = options.output.resolve()
+    root = options.resume.resolve().parents[3] if options.resume else options.output
+    options.output.mkdir(parents=True, exist_ok=True)
+    # The marker follows the last closed input file. Never consume a previous run's marker.
+    if not options.resume:
+        if (local if options.node_local else rank) == 0:
+            if (root / "ready").exists():
+                raise FileExistsError("Use a new output directory for each run")
+            _fixture(root, options.native, ep, dp, options.algorithm)
+            (root / "ready").touch()
+        else:
+            deadline = time.monotonic() + 180
+            while not (root / "ready").exists():
+                if time.monotonic() > deadline:
+                    raise TimeoutError(f"Missing fixture at {root}")
+                time.sleep(0.2)
+    config = _config(root, options, world)
+    with (
+        nullcontext()
+        if options.native
+        else patch("flow_factory.models.magi2.adapter.load_media", magi2_fixture.media_components)
+    ):
+        trainer = load_trainer(config)
+    try:
+        _run(trainer, options, config)
+    finally:
+        trainer.cleanup(wait=True)
+
+
+if __name__ == "__main__":
+    main()

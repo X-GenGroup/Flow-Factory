@@ -238,7 +238,7 @@ _MODEL_TYPES = {
     "text_to_video": "wan2_t2v",
     "first_frame_to_video": "wan2_i2v",
     "first_last_frame_to_video": "wan2_i2v",
-    "text_to_audio_video": "ltx2_t2av minimax-h3-t2va",
+    "text_to_audio_video": "ltx2_t2av minimax-h3-t2va magi2",
     "first_frame_to_audio_video": "ltx2_i2av minimax-h3-fl2va",
     "first_last_frame_to_audio_video": "minimax-h3-fl2va",
     "ordered_references_to_audio_video": "minimax-h3-ref2va",

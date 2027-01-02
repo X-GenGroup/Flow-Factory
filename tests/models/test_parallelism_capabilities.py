@@ -38,6 +38,7 @@ CAPABILITIES = {
     "wan2_t2v": (True, True, True),
     "bagel": (True, True, False),
     "sensenova": (True, True, False),
+    "magi2": (True, True, False),
     "ltx2_t2av": (True, True, False),
     "ltx2_i2av": (True, True, False),
     "minimax-h3-t2va": (True, True, False),

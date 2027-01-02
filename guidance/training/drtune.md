@@ -58,7 +58,7 @@ parallelism:
 
 ## Support and qualification
 
-DRTune composes orthogonally across all 19 registered image, video, and joint
+DRTune uses the shared training interface for registered image, video, and joint
 audio-video adapters (using each model's declared `differentiable_decode_fields`
 and `differentiable_decode_modules`, supporting `FlowMatchEulerDiscreteSDEScheduler`,
 `UniPCMultistepSDEScheduler`, and `MiniMaxH3SDEScheduler` in `ODE` mode), both

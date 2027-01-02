@@ -68,6 +68,14 @@ def load_model(config: Arguments, accelerator: Accelerator) -> BaseAdapter:
         # Get adapter class from registry or direct import
         adapter_class = get_model_adapter_class(model_type)
 
+        parallelism = getattr(config, "parallelism_args", None)
+        if getattr(parallelism, "ep_size", 1) > 1 and not getattr(
+            adapter_class, "supports_expert_parallel", False
+        ):
+            raise ValueError(
+                f"{model_type} has no expert-parallel implementation, set parallelism.ep_size=1"
+            )
+
         # Instantiate adapter
         adapter = adapter_class(config=config, accelerator=accelerator)
         if requests is not None:

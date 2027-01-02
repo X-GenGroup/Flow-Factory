@@ -1436,3 +1436,23 @@ def test_sensenova_capability_preserves_cp1_identity_and_versions_cp2(monkeypatc
         assert {key: value for key, value in current.items() if key != "backend_schema_digest"} == {
             key: value for key, value in previous.items() if key != "backend_schema_digest"
         }
+
+
+def test_enabled_expert_parallelism_locks_backend_identity(monkeypatch) -> None:
+    from flow_factory.hparams import ParallelismArguments
+
+    trainer = _Trainer()
+    signatures = []
+    for layout in ({}, {"ep_size": 2}, {"ep_size": 2, "ep_backend": "deep_ep"}):
+        trainer.config.parallelism_args = ParallelismArguments.from_dict(
+            {"sequence_parallel": False, **layout}
+        )
+        signatures.append(build_trainer_runtime_identity(trainer)["backend_schema_digest"])
+    assert len(set(signatures)) == 3
+    trainer.config.parallelism_args = ParallelismArguments.from_dict(
+        {"sequence_parallel": False, "ep_size": 16, "ep_backend": "deep_ep_hybrid"}
+    )
+    for width in (4, 8):
+        monkeypatch.setenv("LOCAL_WORLD_SIZE", str(width))
+        signatures.append(build_trainer_runtime_identity(trainer)["backend_schema_digest"])
+    assert len(set(signatures)) == 5

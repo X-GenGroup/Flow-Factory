@@ -267,6 +267,8 @@ class BaseAdapter(ABC):
     # Opt in only after gloo parity proves that meta-first TP/FSDP2 preparation plus
     # materialization reproduces this adapter's replicated local shards bitwise.
     supports_sharded_target_materialization: ClassVar[bool] = False
+    # Adapters opt in only when their routed layers and loader share EP ownership.
+    supports_expert_parallel: ClassVar[bool] = False
     # Opt in only after parity tests prove that checkpoint-backed construction matches the
     # native loader's parameter dtypes and values for every component this adapter targets.
     supports_checkpoint_slice_loading: ClassVar[bool] = False

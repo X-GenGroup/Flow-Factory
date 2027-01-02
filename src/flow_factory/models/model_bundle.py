@@ -47,6 +47,7 @@ from typing import Any, Callable, Dict, Mapping
 
 import torch.nn as nn
 
+from ..loading.expert_shards import local_expert_buffers
 from .variants import ComponentVariantRegistry
 
 AUXILIARY_MEMBER_PREFIX = "__aux__"
@@ -147,6 +148,9 @@ class ModelBundle(nn.Module):
                     f"got {type(module).__name__}."
                 )
         self.members = nn.ModuleDict(members)
+        # DDP synchronizes buffers both during initialization and before each forward.
+        if local_buffers := set(local_expert_buffers(self)):
+            self._ddp_params_and_buffers_to_ignore = local_buffers
 
     def primary_members(self) -> Dict[str, nn.Module]:
         """Return non-auxiliary backbone component members keyed by logical member name."""

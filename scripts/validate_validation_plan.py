@@ -87,6 +87,53 @@ def indexed(items: Any, where: str, *, allow_empty: bool = False) -> dict:
     return result
 
 
+MAGI_EP = "magi2-lora-ep-v1"
+
+
+def validate_magi_ep(case: dict, world: int) -> None:
+    """EP partitions the expert bank across physical ranks of the existing mesh."""
+    name, topo = case["id"], case["topology"]
+    degree = topo["ep"]
+    require(
+        case.get("execution_scope", "runtime") == "runtime"
+        and case["backend"] in {"ddp", "fsdp2"}
+        and case["qa"] in {"Q2", "Q3"},
+        f"{name}: MAGI-2 EP requires DDP or FSDP2 training",
+    )
+    require(
+        degree > 1 and world % degree == 0 and 256 % degree == 0,
+        f"{name}: MAGI-2 EP must divide both the placement and the expert count",
+    )
+    require(
+        case.get("ep_backend") in ("torch", "deep_ep", "deep_ep_hybrid"),
+        f"{name}: missing EP transport",
+    )
+    if case["ep_backend"] == "deep_ep":
+        require(topo["ranks_per_node"] % degree == 0, f"{name}: deep_ep groups must be node-local")
+    if case["ep_backend"] == "deep_ep_hybrid":
+        width = topo["ranks_per_node"]
+        require(
+            1 < width < degree and degree % width == 0, f"{name}: hybrid EP requires complete nodes"
+        )
+    require(
+        type(case.get("sequence_parallel")) is bool
+        and (not case["sequence_parallel"] or topo["tp"] > 1),
+        f"{name}: SP requires TP",
+    )
+    if topo["cp"] > 1:
+        require(
+            case["backend"] == "fsdp2" and topo["dp_replicate"] == 1 and 8 % topo["cp"] == 0,
+            f"{name}: MAGI-2 CP requires FSDP2 and a divisor of the KV head count",
+        )
+    oracle = case.get("oracle")
+    require(
+        isinstance(oracle, dict)
+        and oracle.get("kind") == "numerical"
+        and oracle.get("reward") in ("none", "varying", "real"),
+        f"{name}: MAGI-2 EP requires a numerical oracle",
+    )
+
+
 def validate_topology(case: dict) -> None:
     name, backend, qa = case["id"], case.get("backend"), case.get("qa")
     require(
@@ -103,8 +150,13 @@ def validate_topology(case: dict) -> None:
         f"{name}: topology dimensions must be positive integers",
     )
     world = topo["nodes"] * topo["ranks_per_node"]
+    magi_ep = case.get("execution_capability") == MAGI_EP
+    axes = AXES
+    if magi_ep:
+        validate_magi_ep(case, world)
+        axes = tuple(axis for axis in AXES if axis != "ep")
     require(
-        world == math.prod(topo[axis] for axis in AXES), f"{name}: mesh does not match placement"
+        world == math.prod(topo[axis] for axis in axes), f"{name}: mesh does not match placement"
     )
     execution_scope = case.get("execution_scope", "runtime")
     require(
@@ -261,7 +313,7 @@ def validate_topology(case: dict) -> None:
             and oracle.get("reward") == "none",
             f"{name}: model_probe requires a numerical oracle without reward execution",
         )
-    else:
+    elif not magi_ep:
         require(
             topo["ep"] == 1, f"{name}: CP/EP execution requires a declared supported capability"
         )
@@ -617,6 +669,16 @@ def validate_observations(case: dict, result: dict) -> None:
         require(
             observed.get("execution_capability") == case["execution_capability"],
             f"{name}: observed execution_capability disagrees with plan",
+        )
+    if case.get("execution_capability") == MAGI_EP:
+        require(
+            observed.get("ep_backend") == case["ep_backend"]
+            and observed.get("sequence_parallel") is case["sequence_parallel"]
+            and type(observed.get("ep_size")) is int
+            and observed["ep_size"] == case["topology"]["ep"]
+            and observed.get("expert_ownership") is True
+            and observed.get("optimizer_update") is True,
+            f"{name}: missing or mismatched MAGI-2 expert ownership, transport or update",
         )
     require(
         type(observed.get("exit_code")) is int and observed["exit_code"] == 0,

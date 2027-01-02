@@ -1,0 +1,238 @@
+# Expert parallelism with MAGI-2
+
+The experimental `magi2` adapter trains the [SandAI MAGI-2](https://github.com/SandAI-org/MAGI-2)
+base denoiser on a text prompt and a joint video/audio target. Start with
+[LoRA SFT](../../examples/sft/lora/magi2/default.yaml). The other entry points are
+[offline DPO](../../examples/offline_dpo/lora/magi2/default.yaml) and
+[GRPO](../../examples/grpo/lora/magi2/default.yaml).
+The [combined SFT configuration](../../examples/sft/lora/magi2/tp_sp_cp_ep.yaml)
+enables FSDP2, TP, SP, CP and EP together. The examples start with two eight-GPU nodes.
+Size the job for the actual sequence lengths, reward model and hardware.
+
+## Choose a layout
+
+| Setting | Ownership and training scope |
+|---|---|
+| `ep_size: 1`, `ep_backend: torch` | Every rank owns every expert. LoRA and full tuning use the ordinary parameter and checkpoint paths. Full tuning includes the router and expert matrices. |
+| `ep_size: P` with P > 1 | Each rank holds 1/P of the routed weights in each head. Use LoRA on replicated projections. Routed matrices stay frozen and reload from the same base. |
+| `ep_backend: torch` | PyTorch collectives use the process group's backend. Use Gloo for CPU controls or NCCL on CUDA. |
+| `ep_backend: deep_ep` | Optional [DeepEP](https://github.com/deepseek-ai/DeepEP) normal-mode `Buffer` transport for node-local groups. Requires CUDA, NCCL and BF16 activations. |
+| `ep_backend: deep_ep_hybrid` | NCCL between nodes, then DeepEP normal mode within each node. Use two or more whole nodes per group with contiguous, node-major ranks. |
+
+`P` must divide both the world size and 256. Groups contain consecutive ranks. Under DDP with 16
+processes and P = 8, ranks 0–7 form one expert group, ranks 8–15 form another, and the
+global microbatch at batch size one contains **16 different samples**. The EP group reuses
+the data ranks. Accelerate's mesh, seed assignment, sampler and optimizer accumulation
+continue to count all 16 data replicas. Keep the number and order of model calls equal
+on group peers, including replays and checkpoint recomputation. Sequence lengths may differ.
+Start with reward overlap disabled.
+
+For FSDP2 the world size is `dp_replicate_size × dp_shard_size × cp_size × tp_size`.
+EP partitions the expert bank across these **physical** ranks. SP reuses TP peers.
+For example, DP4 × CP2 × TP2 with SP and EP16 uses 16 GPUs, four independent
+samples per microbatch and 16 experts per head on each GPU.
+
+- TP shards the inputs of the QKV, attention output, split and merge projections.
+  SP reduce-scatters the split projection. Routing consumes local token rows and
+  the merge projection receives the gathered rows. Padding is removed at the boundary.
+- CP splits the packed video/audio/text sequence. Ulysses exchanges sequence rows
+  for heads and removes padding before attention. The attention sink, grouped
+  query layout and rotary positions follow those heads. The native base has eight KV
+  heads, so CP must divide eight. Use the native attention backend.
+- Keep `target_materialization: replicated`. The MAGI-2 loader slices the routed
+  matrices at read time. Dense projections use the framework's normal preparation.
+  EP supports LoRA under DDP or FSDP2. Use FSDP2 when enabling TP or CP.
+  ZeRO and FSDP1 lack a contract for excluding these local buffers from synchronization.
+
+### Weight budget
+
+The released base has 482,259,313,024 parameters. The 36 MoE layers account for 864 GiB
+of routed weights. Under DDP the original BF16/FP32 checkpoint requires approximately
+`34.8065 + 864 / P` GiB per process, including buffers.
+
+| P | Experts per head on a rank | DiT weights per rank |
+|---:|---:|---:|
+| 1 | 256 | 898.81 GiB |
+| 8 | 32 | 142.81 GiB |
+| 16 | 16 | 88.81 GiB |
+| 32 | 8 | 61.81 GiB |
+
+Budget separately for activations, Qwen, VAEs, adapters, optimizer, reward models,
+communication buffers and temporary initialization copies. Eight 80 GiB GPUs cannot
+hold an EP8 DDP job. Larger groups may cross node boundaries and need the
+matching transport, network and launcher configuration. FSDP2 changes dense weight
+residency and its FP32 master storage can increase the initialization peak.
+
+## How routing works
+
+The upstream inference implementation uses one shared context and assigns whole MoE
+heads to peers. Training here keeps attention within each sample's CP group. Every MoE head has
+its own 256 experts, with 512 input features per head. On each source rank the router
+selects eight experts using the biased sigmoid score. It normalizes the **unbiased**
+selected scores and multiplies by 5.16. Every assignment contributes. There is no
+capacity truncation, token dropping or added load-balancing loss. Shared and
+modality-specific MLPs stay on the source.
+
+1. For global expert `e`, the owner is `e // (256 / P)` and its local ID is
+   `e % (256 / P)`. Each owner maps exactly that contiguous interval in every head
+   from the native flattened `[head, expert]` bank. The loader validates all tensor
+   names, shapes and dtypes on meta before assigning any values.
+2. The PyTorch path sorts assignments by destination, exchanges uneven counts, IDs
+   and activations, evaluates local experts, and reverses the exchange. The source
+   applies the routing weights in FP32 and sums by original token. Autograd reverses
+   the all-to-all operations, including empty receive sets.
+3. DeepEP sends one token per destination. The destination skips masked `-1` slots,
+   multiplies by the local router probabilities, then returns BF16 partial sums.
+   Dispatch backward uses combine for activation and probability gradients. Combine
+   backward redispatches through the saved handle. Partial-sum rounding can differ
+   from the PyTorch path. Each group uses one synchronous workspace per model.
+4. For the hybrid transport, each source sends assignments to the same local rank
+   on each destination node through NCCL. DeepEP routes node-relative IDs with
+   unit coefficients. The original source restores the top-k order and weights in
+   FP32. Empty receivers still participate in the two backward exchanges. This
+   transport transfers one activation per assignment across nodes. Measure the
+   traffic for your routing distribution.
+5. Token gradients are summed through the inverse permutation. DDP averages the
+   replicated trainable gradients once. Each rank's immutable expert buffers move
+   with the model and stay outside replica broadcasts, master casts, optimizer and
+   LoRA files. Training-state identity records the enabled EP size and transport.
+   Keep the original native base available when reloading a LoRA checkpoint.
+
+Training routed weights under EP would also require an expert replica group for each
+owner across data groups, correct normalization over source samples, global clipping
+without counting duplicates, and per-owner optimizer, EMA, reference and checkpoint
+state. A rank-zero dense export would omit experts. This combination is rejected.
+
+## Prepare the components and data
+
+Use the Flow-Factory environment and the official MAGI-2 Python source on `PYTHONPATH`.
+The integration targets SandAI revision [7d76568](https://github.com/SandAI-org/MAGI-2/tree/7d76568).
+The native text encoder checks `transformers==5.17.0`. Its audio VAE imports
+`flash-attn`. Keep Flow-Factory's Torch and Diffusers requirements. Install a FlashAttention
+build compatible with the local Torch/CUDA combination. Use trusted weights from the
+[base release](https://huggingface.co/sand-ai/MAGI-2) and
+[TurboVAED](https://huggingface.co/sand-ai/MAGI-2-TurboVAED) under their respective terms.
+
+Set `model.model_name_or_path` to the local component root. The examples expect this layout.
+
+```text
+checkpoints/MAGI-2/
+  base/config.json
+  base/model.safetensors.index.json
+  base/model-*.safetensors
+  base/audio_latent_stats.safetensors
+  text_encoder/
+  vae/Wan2.2_VAE.pth
+  turbo_vae/
+  ear_vae/pretrained_weight/ear_vae_44k.pyt
+```
+
+Use `target_components: [transformer]` and `target_modules: default` for LoRA. The
+default projections are `linear_qkv`, `linear_proj`, `split_linear` and `merge_linear`.
+Leave `component_load_dtypes` and `frozen_parameters_dtype` unset to preserve FP32
+normalization, gating and routing. Use `trainable_parameters_dtype: fp32` for master
+weights. The native transformer exposes video, audio and text block features.
+
+The SFT example keeps every prompt with `condition_dropout: 0.0`.
+Keep training and evaluation batches at one per process. Use `guidance_scale: 1.0`
+and omit negative prompts. Only text conditioning is implemented. First-frame
+conditioning and ordered references need their own conditioning and loss masks.
+Use spatial dimensions divisible by 16. At 25 FPS use `4*k + 2` saved frames.
+The encoder consumes the first `4*k + 1` frames and the decoder repeats its last
+frame. At 12.5 FPS use `4*k + 1` frames without a repeated tail. Stereo audio is
+resampled to 44.1 kHz, trimmed to the video duration and padded to a 1024-sample
+boundary. Supply enough source audio to cover the clip. Decoding returns complete
+audio hops. Offline supervision uses the deterministic VAE means.
+
+Place [V2 records](../training/datasets.md#offline-v2-records) in `train.jsonl`.
+Each demonstration or preference arm must supply video followed by audio. The media
+must match the configured frame rate, frame count and resolution at the codec boundary.
+
+```jsonl
+{"schema_version":2,"input":{"prompt":"Rain falling on a tin roof.","media":[]},"supervision":{"type":"demonstration","target":{"media":[{"type":"video","path":"rain.mp4","fps":25.0},{"type":"audio","path":"rain.wav","sample_rate":44100}]}}}
+```
+
+For GRPO use a prompt dataset. The example scores audio/text alignment only.
+The two schedules use shifts 7 and 3 on one uniform clock. For video noise level
+`v` the audio level is `3*v/(7-4*v)`. Sampling and replay use the same exact
+component boundaries and the joint log probability weights components by their
+latent element counts. Use FP32 latent storage when comparing to native Euler.
+
+```bash
+export PYTHONPATH="/path/to/MAGI-2:$PWD:$PWD/src:$PYTHONPATH"
+# Supply the launcher settings for each node as described in the distributed setup.
+ff-train examples/sft/lora/magi2/default.yaml
+```
+
+## Verify a deployment
+
+```bash
+export MAGI2_CKPT_ROOT="$PWD/checkpoints/MAGI-2"
+python -m pytest -q tests/models/magi2 tests/distributed/test_expert_parallel.py
+torchrun --standalone --nproc-per-node=2 tests/gpu/test_magi2_ep_cuda.py
+torchrun --standalone --nproc-per-node=2 tests/gpu/test_magi2_ep_cuda.py --deep-ep
+```
+
+The CPU tests use a small trainable checkpoint with fixture media components. Setting
+`MAGI2_CKPT_ROOT` also checks the released safetensor headers. On a host with sufficient
+RAM and fast local checkpoint storage, `MAGI2_RUN_LARGE_EP=1` enables a separate
+two-process comparison using all 40 released blocks and synthetic latent inputs.
+Set `MAGI2_RUN_CPU_STEP=1` to include the real text encoder, VAEs and a full LoRA
+update on a synthetic 16 × 16 clip. The CPU test substitutes PyTorch SDPA for the
+ear VAE FlashAttention call. Run these opt-in checks only on a large host. The
+single-process smoke run can touch hundreds of GiB of file-backed pages.
+
+The CUDA check exercises grouped GEMM, uneven routing, empty destinations, activation,
+expert and router gradients. Use a DeepEP build exposing `Buffer.get_dispatch_layout`,
+`dispatch`, `combine` and normal-mode buffer sizing. Low-latency inference mode and
+the newer elastic-only API have no training path here. Before scaling up, compare
+an optimizer update and a fresh-process resume at the same topology, check all ranks
+for correct expert ownership, then record tokens/s, dispatch and combine time,
+per-rank token imbalance, and peak allocated memory for both transports.
+
+### Exercise the trainer
+
+Run these commands from the repository root with the checkout and `src` on
+`PYTHONPATH`. Use a fresh output directory per run. The default test uses small
+MAGI-2 blocks and fixture codecs. It loads the registered trainer, generates local
+inputs, checks checkpoint slices on every rank after preparation and checks finite
+nonzero gradient norms and parameter updates. For distillation it checks both
+generator and fake adapters. The GRPO test checks initial replay ratios and the
+DPO test compares the initial policy and reference errors.
+
+```bash
+for algo in sft offline_dpo grpo nft refl dmd2 tdm; do
+  torchrun --standalone --nproc-per-node=8 tests/gpu/test_magi2_training.py \
+    "$algo" --layout combo --transport torch --output "runs/$algo" || exit 1
+done
+torchrun --standalone --nproc-per-node=8 tests/gpu/test_magi2_training.py \
+  sft --transport deep_ep --epochs 2 --save-state --output runs/baseline
+torchrun --standalone --nproc-per-node=8 tests/gpu/test_magi2_training.py \
+  sft --transport deep_ep --epochs 2 --save-state --output runs/restarted \
+  --resume runs/baseline/runs/magi2/checkpoints/checkpoint-1 --compare runs/baseline
+```
+
+The last command compares every final local LoRA tensor exactly in a fresh process.
+For a native checkpoint smoke test, set `MAGI2_CKPT_ROOT` on every host and run the
+following command on each of two nodes. Use a shared filesystem for multi-node
+checkpointing. The `--node-local` option below builds input files and caches per node.
+
+```bash
+torchrun --nnodes=2 --nproc-per-node=8 --node-rank="$NODE_RANK" \
+  --master-addr="$MASTER_ADDR" --master-port="$MASTER_PORT" \
+  tests/gpu/test_magi2_training.py sft --layout combo --transport torch \
+  --native --node-local --output runs/native-sft
+```
+
+The native smoke test uses the released weights and codecs with six frames at
+16 × 16 and rank-two LoRA. GRPO and NFT use a deterministic varying test reward.
+ReFL differentiates through a test media reward. Test full-resolution data and
+your production reward service separately.
+
+To use both transports in one job, set `--transport deep_ep_hybrid` in the
+multi-node command. Run `tests/gpu/test_magi2_ep_cuda.py --hybrid` under the same
+launcher first. It compares output, input, router and expert gradients against
+a local reference, including routing all tokens to one rank. The node width
+comes from `LOCAL_WORLD_SIZE` and is part of the resume identity. Both DeepEP
+modes fail explicitly if their dependencies or placement are missing. The
+native inter-node NVSHMEM dispatch path is outside this contract.

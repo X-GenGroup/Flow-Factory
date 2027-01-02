@@ -43,6 +43,11 @@ class ParallelismArguments(ArgABC):
       rank in a tensor-parallel group consumes the *same* sample, so the
       data-parallel world is ``num_processes / (tp_size * cp_size)``.
 
+    ``ep_size`` overlays contiguous groups of physical ranks. It never reduces
+    sample count or adds an Accelerate mesh dimension. The ``ep_backend``
+    dispatcher uses PyTorch all-to-all, DeepEP normal mode, or NCCL between
+    nodes with DeepEP within each node (deep_ep_hybrid).
+
     Every size is optional and defaults to ``None``. An omitted ``dp_shard_size``
     uses ``world_size / (dp_replicate_size * tp_size * cp_size)``; other omitted
     dimensions mean one. YAML ``null`` also means omitted. Explicit sizes are
@@ -124,6 +129,8 @@ class ParallelismArguments(ArgABC):
     dp_shard_size: Optional[int] = None
     tp_size: Optional[int] = None
     cp_size: Optional[int] = None
+    ep_size: int = 1
+    ep_backend: str = "torch"
     sequence_parallel: Optional[bool] = None
     verify_replicated_inputs: bool = False
     target_materialization: Optional[str] = None
@@ -142,6 +149,16 @@ class ParallelismArguments(ArgABC):
                 raise ValueError(
                     f"parallelism.{name} must be at least 1 when set, received {value}."
                 )
+        if type(self.ep_size) is not int or self.ep_size < 1:
+            raise ValueError(
+                f"parallelism.ep_size must be a positive integer, received {self.ep_size!r}"
+            )
+        if self.ep_backend not in ("torch", "deep_ep", "deep_ep_hybrid"):
+            raise ValueError(
+                f"parallelism.ep_backend must be torch, deep_ep or deep_ep_hybrid, received {self.ep_backend!r}"
+            )
+        if self.ep_backend != "torch" and self.ep_size == 1:
+            raise ValueError(f"parallelism.ep_backend={self.ep_backend} requires ep_size > 1")
         if self.sequence_parallel is not None and not isinstance(self.sequence_parallel, bool):
             raise ValueError(
                 "parallelism.sequence_parallel must be a boolean when set, received "
@@ -227,6 +244,10 @@ class ParallelismArguments(ArgABC):
 
     def resolve_topology(self, world_size: int) -> ParallelTopology:
         """Resolve the configured dimensions before any backend allocation."""
+        if world_size % self.ep_size:
+            raise ValueError(
+                f"parallelism.ep_size={self.ep_size} must divide the launched world size {world_size}"
+            )
         return ParallelTopology.resolve(
             world_size,
             dp_replicate_size=self.dp_replicate_size,
@@ -239,6 +260,9 @@ class ParallelismArguments(ArgABC):
         sizes = {name: getattr(self, name) for name in _SIZE_FIELDS}
         return {
             **sizes,
+            **(
+                {"ep_size": self.ep_size, "ep_backend": self.ep_backend} if self.ep_size > 1 else {}
+            ),
             "sequence_parallel": self.sequence_parallel,
             "verify_replicated_inputs": self.verify_replicated_inputs,
             "target_materialization": self.target_materialization,

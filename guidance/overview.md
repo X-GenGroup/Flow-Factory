@@ -30,7 +30,7 @@ roles rather than constructing extra models in a launcher.
 
 The [README model catalog](../README.md#-supported-models) lists checkpoints and registry keys.
 Image and editing models include SD3.5, FLUX, Qwen Image, Z-Image, Bagel and SenseNova; Wan covers
-video, and LTX-2/MiniMax H3 cover joint audio-video workflows. One family may have several adapters
+video, and LTX-2, MiniMax H3 and MAGI-2 cover joint audio-video workflows. One family may have several adapters
 or conditioning variants, so a family count is not an adapter count.
 
 Use [V2 demonstrations/preferences](training/datasets.md) for offline training and the declared
@@ -65,8 +65,8 @@ hidden. Ready scheduling may change accumulation order without changing the obje
 
 [Training-state resume](configuration/loading-and-resume.md) restores optimizer and runtime
 state at the admitted safe boundary and topology. Loading weights to start another run is a
-different operation. EP expert placement and EP checkpoint semantics remain
-[planned work](../roadmap/milestones/v0.6-v0.7.md).
+different operation. See [MAGI-2 expert placement](parallelism/expert_parallelism.md)
+for frozen expert ownership, LoRA checkpoints and GPU qualification limits.
 
 ## Read support and evidence together
 

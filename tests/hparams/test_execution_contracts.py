@@ -308,7 +308,7 @@ def test_registered_algorithm_finetune_orthogonality_matrix() -> None:
 
 
 def test_registered_models_declare_shared_parallelism_and_capability_contracts() -> None:
-    """Every registered model adapter reuses shared TP/SP/CP, sharded loading, and codec hooks."""
+    """Check the declared mesh, loading and codec contracts for each registered adapter."""
     models = sorted(list_registered_models())
     has_flash_attn = importlib.util.find_spec("flash_attn") is not None
 
@@ -318,6 +318,8 @@ def test_registered_models_declare_shared_parallelism_and_capability_contracts()
             continue
 
         adapter_cls = get_model_adapter_class(model_type)
+        if model_type == "magi2":
+            assert adapter_cls.supports_expert_parallel
         # TP / SP shared hooks
         assert (
             adapter_cls.tensor_parallel_plan is not BaseAdapter.tensor_parallel_plan
@@ -340,8 +342,8 @@ def test_registered_models_declare_shared_parallelism_and_capability_contracts()
             is not BaseAdapter.compose_context_parallel_sequence_boundaries
         ), f"{model_type} must declare compose_context_parallel_sequence_boundaries()"
         # Sharded FSDP2 materialization, differentiable decoding, and offline output codec
-        assert (
-            adapter_cls.supports_sharded_target_materialization is True
+        assert adapter_cls.supports_sharded_target_materialization is (
+            model_type != "magi2"
         ), f"{model_type} must declare supports_sharded_target_materialization=True"
         assert (
             adapter_cls.differentiable_decode_fields
@@ -441,3 +443,36 @@ def test_registered_trainers_declare_parallelism_and_no_ad_hoc_backend_gates(
                 f"Leaf trainer {path.relative_to(REPOSITORY_ROOT)} contains a direct "
                 "DistributedType.FSDP gate; use shared backend validation instead."
             )
+
+
+@pytest.mark.parametrize(
+    "plan,mode,backend,reason",
+    [
+        ({"tp_size": 2}, "lora", "MULTI_GPU", "TP and CP require FSDP2"),
+        ({"cp_size": 2}, "lora", "MULTI_GPU", "TP and CP require FSDP2"),
+        ({"target_materialization": "sharded"}, "lora", "FSDP", "replicated target"),
+        ({"ep_size": 2}, "full", "MULTI_GPU", "routed experts frozen"),
+        ({"ep_size": 2}, "lora", "DEEPSPEED", "DDP or FSDP2"),
+        ({"ep_size": 2}, "lora", "FSDP", "DDP or FSDP2"),
+    ],
+)
+def test_magi2_rejects_incompatible_layout_before_reading_weights(
+    monkeypatch, plan, mode, backend, reason
+):
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    data = _minimal_preload_config("sft", "magi2", finetune_type=mode)
+    data["parallelism"] = plan
+    config = Arguments.from_dict(data)
+    cls = get_model_adapter_class("magi2")
+    with pytest.raises(ValueError, match=reason):
+        cls(config, SimpleNamespace(distributed_type=backend))
+
+
+def test_ep_rejects_unimplemented_adapter_before_construction(monkeypatch):
+    from flow_factory.models.loader import load_model
+
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    data = _minimal_preload_config("sft", "sd3-5")
+    data["parallelism"] = {"ep_size": 2}
+    with pytest.raises(ValueError, match="no expert-parallel implementation"):
+        load_model(Arguments.from_dict(data), SimpleNamespace())

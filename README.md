@@ -14,7 +14,7 @@ Choose an objective and a model first, then a compatible tuning method and GPU l
 
 | Choose | Available paths | Start here |
 |---|---|---|
-| Model and modality | SD3.5, FLUX, Qwen Image, Z-Image, Wan, LTX-2, Bagel, SenseNova and MiniMax H3 families | [Model catalog](#-supported-models) |
+| Model and modality | SD3.5, FLUX, Qwen Image, Z-Image, Wan, LTX-2, Bagel, SenseNova, MiniMax H3 and MAGI-2 families | [Model catalog](#-supported-models) |
 | Training paradigm | Offline demonstrations/preferences, online reward optimization, differentiable feedback, and distillation | [Feature overview](guidance/overview.md) |
 | Algorithm | 22 registered trainers, including SFT, DPO, GRPO/Guard, FlowRDM, DiffusionART, iTDM, ReFL, DRaFT-K and DRTune | [Algorithm catalog](#-supported-algorithms) |
 | Tuning | Full weights or LoRA, within the selected algorithm/model contract | [Algorithm guide](guidance/training/algorithms.md) |
@@ -22,11 +22,11 @@ Choose an objective and a model first, then a compatible tuning method and GPU l
 | Parallel layout | Model-owned TP/SP and Ulysses CP, composed with FSDP2 | [4/4/8-GPU quickstart](guidance/parallelism/quickstart.md) |
 | Feedback and state | Async reward/optimization overlap, reference/EMA state, fixed-topology resume | [Workflow](guidance/training/workflow.md) · [Resume](guidance/configuration/loading-and-resume.md) |
 
-All 19 registered model adapters declare TP/SP/CP paths; admission still depends on the exact
-variant, algorithm, geometry and backend. This is not a promise that every combination has been
-measured. [Model coverage](guidance/parallelism/models.md) and
-[algorithm coverage](guidance/parallelism/algorithms.md) describe those boundaries.
-EP/DeepEP are [planned for v0.7/v0.8](roadmap/milestones/v0.6-v0.7.md), not current features.
+Twenty adapters declare TP/SP/CP layouts. The experimental
+[MAGI-2 adapter](guidance/parallelism/expert_parallelism.md) adds expert parallelism for
+LoRA, with PyTorch and optional DeepEP transports. Check [model coverage](guidance/parallelism/models.md)
+and [algorithm coverage](guidance/parallelism/algorithms.md) for the allowed combinations
+and the [EP roadmap](roadmap/milestones/v0.6-v0.7.md) for remaining qualification work.
 
 # 🔥 News
 
@@ -149,6 +149,7 @@ acceleration:
   <tr><td rowspan="2">Image-to-Audio-Video</td><td><a href="https://huggingface.co/Lightricks/LTX-2">LTX-2</a></td><td>19B</td><td>ltx2_i2av</td></tr>
   <tr><td><a href="https://huggingface.co/diffusers/LTX-2.3-Diffusers">LTX-2.3 (Diffusers)</a></td><td>22B</td><td>ltx2_i2av</td></tr>
   <tr><td>Text-to-Audio-Video</td><td><a href="https://huggingface.co/MiniMaxAI/MiniMax-H3">MiniMax H3 T2VA</a></td><td>33B</td><td>minimax-h3-t2va</td></tr>
+  <tr><td>Text-to-Audio-Video</td><td><a href="guidance/parallelism/expert_parallelism.md">MAGI-2 (experimental)</a></td><td>482B MoE</td><td>magi2</td></tr>
   <tr><td>First/Last-Frame-to-Audio-Video</td><td><a href="https://huggingface.co/MiniMaxAI/MiniMax-H3">MiniMax H3 FL2VA</a></td><td>33B</td><td>minimax-h3-fl2va</td></tr>
   <tr><td>Ordered-Reference-to-Audio-Video</td><td><a href="https://huggingface.co/MiniMaxAI/MiniMax-H3">MiniMax H3 Ref2VA</a></td><td>33B</td><td>minimax-h3-ref2va</td></tr>
 </table>

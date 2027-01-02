@@ -2,7 +2,8 @@
 
 Parallelism helps you process more independent samples or fit one sample's model computation
 across several GPUs. Flow-Factory combines data parallelism (DP), tensor parallelism (TP),
-sequence parallelism (SP) and context parallelism (CP).
+sequence parallelism (SP), context parallelism (CP) and experimental
+[expert parallelism (EP)](expert_parallelism.md).
 
 For a runnable entry point, use the [4/4/8-GPU quickstart](quickstart.md).
 Start with the concepts below, then [configure a layout](configuration.md), check your
@@ -15,6 +16,7 @@ Start with the concepts below, then [configure a layout](configuration.md), chec
 | DDP | Different samples | Time to process a global batch | Each rank holds the model and optimizer; gradients synchronize |
 | ZeRO-2 | Different samples; optimizer state and gradients are partitioned | Optimizer and gradient memory | Model weights remain replicated |
 | FSDP2 | Different samples; parameters, gradients and optimizer state are sharded | Persistent training state | Needed weights are gathered for computation |
+| EP | Routed expert weights and computation | Expert memory per process | Data replicas retain distinct samples and exchange selected tokens |
 | TP | Matrix contractions within one model | Weight residency and selected matrix work per rank | Peers process the same sample and exchange activations |
 | SP | Selected token activations over the **same TP group** | Residual, normalization and modulation activation memory | Attention and MLP inputs are gathered where required |
 | CP | One sample's context over a separate group | Long-context attention and sequence activation memory | Attention exchanges context; the adapter restores complete predictions |
@@ -51,7 +53,7 @@ CP is an independent axis. With TP2 × CP2, four ranks work on one logical sampl
 context partitions; TP divides matrix work within each partition; SP can further divide eligible
 residual tokens over those same TP peers. Attention still sees the required full context.
 
-All 19 registered model adapters currently declare **Ulysses** CP, using the native attention
+Twenty adapters declare **Ulysses** CP, using the native attention
 backend. Ulysses exchanges sequence and head layouts. The shared runtime also has transport
 machinery for Ring, but no current registered model declares Ring training support. Model-specific
 masks, positions, caches and padding remain part of the [admitted layout](models.md).

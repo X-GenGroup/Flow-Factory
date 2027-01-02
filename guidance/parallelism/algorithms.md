@@ -98,9 +98,9 @@ under a changed TP/CP topology. The [configuration guide](configuration.md) expl
 
 ## Differentiable reward-gradient training (ReFL, DRaFT-K, DRTune)
 
-ReFL, DRaFT-K, and DRTune use optimization-stage differentiable feedback across all
-19 registered image, video and audiovisual adapters. The policy retains each model's
-existing parallel layouts (TP/SP/CP and DDP/FSDP2/DeepSpeed ZeRO-1/2). Reward and
+ReFL, DRaFT-K, and DRTune use optimization-stage differentiable feedback across
+image, video and audiovisual adapters. The policy retains each model's
+[admitted layouts](models.md). Reward and
 decoder components are frozen and retain input gradients. Replication is the default.
 [Sharded auxiliary placement](../configuration/loading-and-resume.md#auxiliary-component-execution)
 requires data-only FSDP2 and explicit component support.

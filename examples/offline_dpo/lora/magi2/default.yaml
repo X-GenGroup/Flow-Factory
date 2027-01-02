@@ -1,0 +1,74 @@
+# Experimental. Each EP16 rank holds ~89 GiB of base DiT weights before activations.
+# See guidance/parallelism/expert_parallelism.md for the native checkout and data layout.
+launcher: accelerate
+config_file: config/accelerate_configs/multi_gpu.yaml
+num_processes: 16
+num_machines: 2
+mixed_precision: bf16
+
+parallelism:
+  ep_size: 16
+  ep_backend: torch
+  target_materialization: replicated
+
+data:
+  datasets:
+    - name: magi2_offline_dpo
+      dataset_dir: dataset/magi2_offline_dpo
+      train: {weight: 1}
+  enable_preprocess: true
+  preprocessing_batch_size: 1
+  dataloader_num_workers: 2
+  sampler_type: auto
+  cache_dir: ~/.cache/flow_factory/datasets
+
+model:
+  model_type: magi2
+  model_name_or_path: checkpoints/MAGI-2
+  finetune_type: lora
+  target_components: [transformer]
+  target_modules: default
+  lora_rank: 16
+  lora_alpha: 32
+  trainable_parameters_dtype: fp32
+
+train:
+  trainer_type: offline-dpo
+  max_epochs: 1
+  resolution: [256, 448]
+  num_frames: 26
+  frame_rate: 25.0
+  guidance_scale: 1.0
+  num_inference_steps: 16
+  latent_storage_dtype: fp32
+  per_device_batch_size: 1
+  enable_gradient_checkpointing: true
+  ema_decay: 0.0
+  seed: 42
+  gradient_accumulation_steps: 1
+  weighting_scheme: logit_normal
+  num_train_timesteps: 1
+  timestep_range: 0.99
+  time_shift: 7.0
+  beta: 2000.0
+  ref_param_device: cpu
+
+scheduler:
+  dynamics_type: ODE
+
+eval:
+  eval_freq: 0
+
+log:
+  logging_backend: none
+  save_dir: saves/
+  save_freq: 1
+  save_model_only: true
+
+optimizers:
+  - name: default
+    learning_rate: 1.0e-5
+    weight_decay: 1.0e-4
+    betas: [0.9, 0.999]
+    eps: 1.0e-8
+    max_grad_norm: 1.0

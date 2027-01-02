@@ -69,7 +69,17 @@ complete TP2/CP2/DP4 logical membership proof. These are distinct required oblig
 case cannot replace the multiple-subgroup cases. This plan does not qualify native 16-GPU training
 or cross-node placement.
 
-Runtime cases reject smaller FSDP2 sharding, DDP/ZeRO-2 TP and EP. CP requires the explicit
+Runtime cases reject smaller FSDP2 sharding and DDP/ZeRO-2 TP. EP requires
+`execution_capability: magi2-lora-ep-v1` on a DDP or FSDP2 Q2/Q3 run. The EP degree must
+divide the physical world and 256. Declare `ep_backend` and `sequence_parallel` explicitly.
+For `deep_ep`, the group must fit entirely within a node. For `deep_ep_hybrid`,
+it must span at least two whole multi-GPU nodes. SP requires TP.
+Combined CP and EP require FSDP2 with replicated-DP=1 and CP dividing
+the eight KV heads. Record observations of the placement, transport, local expert
+ownership and an optimizer update alongside a numerical oracle. See the
+[MAGI-2 checks](../../../guidance/parallelism/expert_parallelism.md#verify-a-deployment).
+
+For Wan, CP requires the explicit
 `execution_capability: wan-sft-ulysses-bf16-v1`: FSDP2 Q2, TP=1, replicated-DP=1, sharded-DP>=2,
 a numerical oracle and no rewards. `wan-sft-tp-ulysses-bf16-fp32-sdpa-v1` admits TP>=2 with the same
 remaining constraints. Results must repeat the observed capability. SP follows the

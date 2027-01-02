@@ -22,6 +22,7 @@ from typing import Callable, Dict, Mapping, Optional, Sequence, Union
 import torch
 
 from ..loading.checkpoint_slices import checkpoint_reader, retype_checkpoint_parameter
+from ..loading.expert_shards import local_expert_buffers
 
 DTypePolicy = Optional[Union[torch.dtype, Mapping[str, Optional[torch.dtype]]]]
 
@@ -357,8 +358,11 @@ def cast_module_role_dtypes(
     buffer_dtype = force_uniform_dtype or frozen_dtype
     if buffer_dtype is not None and not quantized:
         patterns = protected_by_dtype[buffer_dtype]
+        # FSDP2's uniform master dtype applies to its parameters. Frozen local
+        # experts keep the checkpoint dtype used by their grouped GEMMs.
+        local_buffers = set(local_expert_buffers(module))
         for name, buffer in module.named_buffers():
-            if not buffer.is_floating_point():
+            if name in local_buffers or not buffer.is_floating_point():
                 continue
             target_dtype = (
                 torch.float32 if _matches_parameter_path(name, patterns) else buffer_dtype

@@ -40,6 +40,7 @@ MODELS = {
     "wan2_i2v": ("wan_i2v_expanded_coupled_fixture", {}),
     "bagel": ("bagel_coupled_fixture", {}),
     "sensenova": ("sensenova_u15_coupled_fixture", {}),
+    "magi2": ("magi2_fixture", {}),
     "ltx2_t2av": ("ltx20_t2av_coupled_fixture", {}),
     "ltx2_i2av": ("ltx23_i2av_coupled_fixture", {}),
     "minimax-h3-t2va": ("h3_coupled_fixture", {}),
@@ -338,7 +339,13 @@ def train_model(
 def worker(root, model):
     torch.cuda.set_device(0)
     build_model_fixture(root / "fixture", model)
-    result = train_model(root, model)
+    if model == "magi2":
+        from magi2_fixture import media_components
+
+        with patch("flow_factory.models.magi2.adapter.load_media", media_components):
+            result = train_model(root, model)
+    else:
+        result = train_model(root, model)
     (root / "result.json").write_text(json.dumps(result))
 
 
