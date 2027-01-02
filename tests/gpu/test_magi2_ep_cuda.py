@@ -103,6 +103,17 @@ def _check_grouped_gemm() -> None:
         torch.testing.assert_close(lhs, rhs, rtol=0.03, atol=0.015)
 
 
+def check_kernels(*, deep_ep: bool) -> None:
+    """Compare transport and kernel adjoints on the active single-node NCCL world."""
+    _check_attention_replay()
+    _check_grouped_gemm()
+    for backend in (("torch", "deep_ep") if deep_ep else ("torch",)):
+        ep = ExpertParallel(dist.get_world_size(), backend)
+        for skewed in (False, True):
+            _check_dispatch(ep, skewed)
+        print(f"rank {ep.rank} {backend} passed", flush=True)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--deep-ep", action="store_true")
@@ -123,13 +134,7 @@ def main() -> None:
             return
         if dist.get_world_size() != 2:
             raise ValueError("Launch this check with two GPUs")
-        _check_attention_replay()
-        _check_grouped_gemm()
-        for backend in (("torch", "deep_ep") if args.deep_ep else ("torch",)):
-            ep = ExpertParallel(2, backend)
-            for skewed in (False, True):
-                _check_dispatch(ep, skewed)
-            print(f"rank {ep.rank} {backend} passed", flush=True)
+        check_kernels(deep_ep=args.deep_ep)
     finally:
         dist.destroy_process_group()
 

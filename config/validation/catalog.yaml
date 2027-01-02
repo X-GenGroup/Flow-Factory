@@ -19890,3 +19890,109 @@ cases:
     packages: [pytest, torch, accelerate, diffusers, transformers, peft, numpy, Pillow]
     environment: {OMP_NUM_THREADS: '1', TOKENIZERS_PARALLELISM: 'false'}
     model_paths: []
+- id: magi2-adapter
+  covers: [magi2.adapter]
+  facets: [model_adapter, trajectory, loading]
+  owners: [src/flow_factory/models/magi2/**, dataset/offline_smoke/profiles.py, examples/*/lora/magi2/*.yaml]
+  command:
+  - python3
+  - -m
+  - pytest
+  - -q
+  - tests/dataset/test_offline_smoke_profiles.py
+  - tests/models/magi2/test_training.py
+  - -k
+  - not native_checkpoint_headers and not released and not ep_magi2_matches_unsharded_lora_with_checkpointing
+  fixture: Generated MAGI-2 checkpoint and media codecs, with native profile and example parsing.
+  fixture_kind: model_structure
+  qa: Q0
+  backend: cpu
+  topology: {nodes: 1, ranks_per_node: 1, dp_replicate: 1, dp_shard: 1, tp: 1, cp: 1, ep: 1}
+  oracle:
+    kind: assertions
+    description: Check native keys and shapes, packed attention derivatives, AV trajectories, offline updates and GRPO replay.
+    reward: varying
+  artifacts:
+  - tests/dataset/test_offline_smoke_profiles.py
+  - dataset/offline_smoke/profiles.py
+  - tests/models/magi2/test_training.py
+  - tests/distributed/magi2_fixture.py
+  - examples/sft/lora/magi2/default.yaml
+  - examples/sft/lora/magi2/tp_sp_cp_ep.yaml
+  - examples/offline_dpo/lora/magi2/default.yaml
+  - examples/grpo/lora/magi2/default.yaml
+  cost_seconds: 15
+  resources:
+    gpus: 0
+    packages: [pytest, torch, accelerate, diffusers, transformers, peft, numpy, Pillow, av, safetensors]
+    environment: {CUDA_VISIBLE_DEVICES: '-1', OMP_NUM_THREADS: '1', MKL_NUM_THREADS: '1'}
+    model_paths: []
+- id: magi2-routing
+  covers: [magi2.routing]
+  facets: [distributed, model_runtime]
+  owners: [src/flow_factory/models/parallelism/expert.py, src/flow_factory/models/parallelism/deep_ep.py,
+           src/flow_factory/loading/expert_shards.py, src/flow_factory/models/magi2/**]
+  command:
+  - python3
+  - -m
+  - pytest
+  - -q
+  - tests/distributed/test_expert_parallel.py
+  - tests/models/magi2/test_training.py::test_ep_magi2_matches_unsharded_lora_with_checkpointing
+  fixture: CPU controller spawning two and four Gloo workers with a generated checkpoint.
+  fixture_kind: model_structure
+  qa: Q0
+  backend: cpu
+  topology: {nodes: 1, ranks_per_node: 1, dp_replicate: 1, dp_shard: 1, tp: 1, cp: 1, ep: 1}
+  oracle:
+    kind: assertions
+    description: Compare local gradients and updates to unsharded references, including empty receivers and odd CP lengths.
+    reward: none
+  artifacts: [tests/distributed/test_expert_parallel.py, tests/models/magi2/test_training.py,
+              tests/distributed/magi2_fixture.py]
+  cost_seconds: 35
+  resources:
+    gpus: 0
+    packages: [pytest, torch, accelerate, diffusers, transformers, peft, numpy, Pillow, av, safetensors]
+    environment: {CUDA_VISIBLE_DEVICES: '-1', OMP_NUM_THREADS: '1', MKL_NUM_THREADS: '1'}
+    model_paths: []
+- id: magi2-prepared
+  covers: [magi2.prepared]
+  facets: [distributed, loading, model_runtime]
+  owners: [src/flow_factory/models/magi2/**, src/flow_factory/models/parallelism/expert.py,
+           src/flow_factory/models/parallelism/deep_ep.py, src/flow_factory/loading/expert_shards.py]
+  command:
+  - python3
+  - -m
+  - torch.distributed.run
+  - --standalone
+  - --nproc-per-node=8
+  - tests/gpu/test_magi2_training.py
+  - sft
+  - --layout
+  - combo
+  - --transport
+  - deep_ep
+  - --check-kernels
+  - --output
+  - .scratch/validation/magi2-sft
+  fixture: Two-block MAGI-2 SFT step with fixture codecs and independent CUDA transport controls on eight ranks.
+  fixture_kind: model_structure
+  qa: Q2
+  backend: fsdp2
+  execution_capability: magi2-lora-ep-v1
+  ep_backend: deep_ep
+  sequence_parallel: true
+  topology: {nodes: 1, ranks_per_node: 8, dp_replicate: 1, dp_shard: 2, tp: 2, cp: 2, ep: 8}
+  oracle:
+    kind: numerical
+    description: Check prepared expert slices, LoRA change and gradients, then compare Torch and DeepEP adjoints to a local oracle.
+    reward: none
+  artifacts: [tests/gpu/test_magi2_training.py, tests/gpu/test_magi2_ep_cuda.py, tests/distributed/magi2_fixture.py,
+              examples/sft/lora/magi2/default.yaml]
+  cost_seconds: 75
+  resources:
+    gpus: 8
+    packages: [torch, accelerate, diffusers, transformers, peft, numpy, Pillow, av, safetensors, deep_ep]
+    environment: {OMP_NUM_THREADS: '1', MKL_NUM_THREADS: '1', TOKENIZERS_PARALLELISM: 'false'}
+    model_paths: []

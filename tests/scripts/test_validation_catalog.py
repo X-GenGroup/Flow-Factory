@@ -231,3 +231,33 @@ def test_immutable_reader_does_not_consult_worktree_targets(document, tmp_path):
     data.pop(document["cases"][0]["artifacts"][0])
     with pytest.raises(ValueError, match="missing or external"):
         catalog.validate_catalog(document, root=tmp_path, source=data.get)
+
+
+def test_magi2_paths_require_placement_routing_and_training_evidence(document):
+    from test_validation_planner import planner
+
+    policy = yaml.safe_load((ROOT / planner.POLICY).read_text())
+    for path, expected in (
+        ("examples/sft/lora/magi2/tp_sp_cp_ep.yaml", {"magi2-adapter"}),
+        ("dataset/offline_smoke/profiles.py", {"magi2-adapter"}),
+        (
+            "src/flow_factory/models/magi2/moe.py",
+            {"magi2-adapter", "magi2-routing", "magi2-prepared"},
+        ),
+        ("src/flow_factory/models/parallelism/deep_ep.py", {"magi2-routing", "magi2-prepared"}),
+        ("tests/gpu/test_magi2_ep_cuda.py", {"magi2-prepared"}),
+    ):
+        scope = dict(
+            paths=[path], facets=[], docs_only_paths=[], logging_only_paths=[], scope_complete=True
+        )
+        requirements = planner.requirements_for(scope, {}, document, policy)
+        cases, missing = planner.select_cases(document, requirements, [])
+        assert not missing, path
+        selected = {case["id"]: case for case in cases if case["selected"]}
+        assert expected <= set(selected), path
+        if "magi2-prepared" in expected:
+            case = selected["magi2-prepared"]
+            assert case["execution_capability"] == "magi2-lora-ep-v1"
+            assert case["sequence_parallel"] is True
+            assert case["ep_backend"] == "deep_ep"
+            assert "--check-kernels" in case["command"]

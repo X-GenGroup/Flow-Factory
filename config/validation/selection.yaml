@@ -9,6 +9,16 @@ static_paths:
   - .dockerignore
   - assets/**
 owners:
+  - paths: [dataset/offline_smoke/profiles.py, examples/*/lora/magi2/*.yaml]
+    requires: [magi2.adapter]
+    reason: Validate the offline profile inventory, YAML admission and registered AV training paths.
+  - paths: [src/flow_factory/models/magi2/**]
+    requires: [magi2.adapter, magi2.routing, magi2.prepared]
+    reason: Verify native loading and AV trajectory contracts, EP adjoints and a real FSDP2 optimizer update.
+  - paths: [src/flow_factory/models/parallelism/expert.py,
+            src/flow_factory/models/parallelism/deep_ep.py, src/flow_factory/loading/expert_shards.py]
+    requires: [magi2.routing, magi2.prepared]
+    reason: Check rank-local ownership, empty destinations and the registered consumer under combined parallelism.
   - paths:
     - src/flow_factory/models/trajectory_bridge/noising.py
     - src/flow_factory/scheduler/minimax_h3.py

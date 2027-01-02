@@ -37,6 +37,7 @@ from flow_factory.models.flux.flux2_klein import Flux2KleinAdapter
 from flow_factory.models.flux.flux3 import Flux3Adapter
 from flow_factory.models.ltx2.ltx2_i2av import LTX2_I2AV_Adapter
 from flow_factory.models.ltx2.ltx2_t2av import LTX2_T2AV_Adapter
+from flow_factory.models.magi2.adapter import Magi2Adapter
 from flow_factory.models.minimax_h3.adapters import (
     MiniMaxH3FL2VAAdapter,
     MiniMaxH3Ref2VAAdapter,
@@ -71,6 +72,7 @@ from flow_factory.trainers.common.runtime_identity import _schema_digest
         ("qwen-image-edit-plus", "qwen_edit_ordered_reference_image_text", True, None),
         ("sensenova", "sensenova_prefix_spatial_flow", True, None),
         ("qwen-image-2.1", "qwen21_prefix_block_causal", True, None),
+        ("magi2", "magi2_video_audio_text", True, None),
         ("minimax-h3-t2va", "minimax_h3_packed_audio_video_text", True, None),
         ("minimax-h3-fl2va", "minimax_h3_packed_audio_video_text", True, None),
         ("minimax-h3-ref2va", "minimax_h3_packed_audio_video_text", True, None),
@@ -131,6 +133,7 @@ def test_registered_models_explicitly_own_any_sequence_boundary_override(model_t
         LTX2_T2AV_Adapter,
         LTX2_I2AV_Adapter,
         Flux3Adapter,
+        Magi2Adapter,
         MiniMaxH3T2VAAdapter,
         MiniMaxH3FL2VAAdapter,
         MiniMaxH3Ref2VAAdapter,

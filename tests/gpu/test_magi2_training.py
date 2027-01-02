@@ -383,6 +383,11 @@ def main():
     )
     parser.add_argument("--epochs", type=int, default=1)
     parser.add_argument("--save-state", action="store_true")
+    parser.add_argument(
+        "--check-kernels",
+        action="store_true",
+        help="Also run the standalone CUDA transport oracles after the single-node step.",
+    )
     parser.add_argument("--resume", type=Path)
     parser.add_argument(
         "--compare", type=Path, help="Directory containing the uninterrupted run's rank files."
@@ -391,6 +396,8 @@ def main():
     rank, local, world = (int(os.environ[k]) for k in ("RANK", "LOCAL_RANK", "WORLD_SIZE"))
     torch.cuda.set_device(local)
     ep = options.ep or world
+    if options.check_kernels and int(os.environ["LOCAL_WORLD_SIZE"]) != world:
+        parser.error("Use --check-kernels on a single node or run the standalone --hybrid oracle.")
     dp = world // 4 if options.layout == "combo" else world
     if ep < 2 or world % ep or dp < 2 or (options.layout == "combo" and world % 4):
         parser.error(
@@ -432,6 +439,10 @@ def main():
         trainer = load_trainer(config)
     try:
         _run(trainer, options, config)
+        if options.check_kernels:
+            from tests.gpu.test_magi2_ep_cuda import check_kernels
+
+            check_kernels(deep_ep=options.transport == "deep_ep")
     finally:
         trainer.cleanup(wait=True)
 
