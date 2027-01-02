@@ -138,6 +138,18 @@ def test_separable_jump_integer_fast_path_exact_identity():
     torch.testing.assert_close(x_fine_lifted, x_fine_expected, atol=1e-5, rtol=1e-5)
 
 
+def test_integer_jump_adjoint_sums_each_repeated_block():
+    """A factor-two lift repeats each cell. Its input derivative adds four upstream values."""
+    jump = get_separable_jump((2, 3), (4, 6), JumpOperatorSpec(upsample="area"))
+    coarse = torch.arange(12, dtype=torch.float32).view(1, 2, 2, 3).requires_grad_()
+    probe = torch.arange(1, 49, dtype=torch.float32).view(1, 2, 4, 6)
+    fine = jump.up(coarse)
+    (gradient,) = torch.autograd.grad(fine, coarse, probe)
+    expected = probe.reshape(1, 2, 2, 2, 3, 2).sum(dim=(3, 5))
+    torch.testing.assert_close(gradient, expected, rtol=0, atol=0)
+    assert gradient.min() > 0
+
+
 def test_rational_area_tight_frame_beta_preservation_and_non_exact_grid():
     # Closed-form 2 -> 3 tight frame tile from jump-renoise-general-ratio Example 5.2.
     a = (2.0 + math.sqrt(6.0)) / 4.0

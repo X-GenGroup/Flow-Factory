@@ -26,7 +26,7 @@ from flow_factory.hparams.optimizer_args import (
     AdamWOptimizerArguments,
     MuonOptimizerArguments,
 )
-from flow_factory.hparams.training_args import TrainingArguments
+from flow_factory.hparams.training_args import TrainingArguments, get_training_args_class
 from flow_factory.trainers import loader
 from flow_factory.trainers.abc import (
     BaseTrainer,
@@ -425,7 +425,7 @@ def test_tdm_r1_fsdp1_disables_incompatible_activation_checkpointing() -> None:
             distributed_type=DistributedType.FSDP,
             state=SimpleNamespace(fsdp_plugin=plugin),
         ),
-        training_args=SimpleNamespace(
+        training_args=get_training_args_class("tdm-r1")(
             trainer_type="tdm-r1",
             enable_gradient_checkpointing=True,
         ),
@@ -967,11 +967,14 @@ def test_unset_materialization_falls_back_to_replicated_outside_its_boundary(
     adapter_cls: object,
     pattern: str,
     caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import logging
 
-    from flow_factory.trainers.multirole.backend import resolve_target_materialization
+    from flow_factory.trainers.multirole.backend import logger, resolve_target_materialization
 
+    # Framework loggers have their own stream handlers. Let pytest capture this one.
+    monkeypatch.setattr(logger, "propagate", True)
     args = ParallelismArguments()
     with caplog.at_level(logging.INFO):
         assert resolve_target_materialization(accelerator, adapter_cls, args) == "replicated"

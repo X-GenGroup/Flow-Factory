@@ -342,6 +342,9 @@ def test_sharded_auxiliary_validation_is_orthogonal_across_reward_decoder_and_pr
         raw["log"]["run_name"] = f"orthogonal-{trainer_type}"
         raw["model"]["model_type"] = "flux1"
         raw["train"]["trainer_type"] = trainer_type
+        if trainer_type != "refl":
+            # The ReFL example selects a replay position. Other objectives own their steps.
+            raw["scheduler"] = {"dynamics_type": "ODE"}
         raw["component_execution"] = {
             "model": {"vae": {"placement": "fsdp2", "shard_group": "data"}},
             "rewards": {"alignment": {"placement": "fsdp2", "shard_group": "data"}},
